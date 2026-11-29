@@ -24,6 +24,30 @@ fn parse(value: &Value) -> Config {
     Config::from_json(&value.to_string()).unwrap()
 }
 
+/// 断言端口已回收时的有界重试。
+///
+/// 这些断言验的是「产品在失败路径上 drop 了句柄」，不是「内核零延迟交接
+/// 端口」。`cargo test --all-targets` 并行跑多个测试二进制，另一个
+/// `bind(":0")` 可能恰好在 drop 与我们重绑之间拿到同一枚端口，于是直接
+/// 重绑会偶发 `AddrInUse`（CI `ubuntu-24.04` 实测）。
+///
+/// 只重试 `AddrInUse`；端口确实泄漏时仍会在期限内失败。
+async fn bind_or_retry(address: SocketAddr) -> io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => return Ok(listener),
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[tokio::test]
 async fn paired_ephemeral_binding_retries_only_udp_address_conflicts() {
     let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -49,18 +73,21 @@ async fn paired_ephemeral_binding_retries_only_udp_address_conflicts() {
     // 首次失败的TCP句柄已经回收，不把联合准备错误变成端口泄漏。
     let failed = attempts.lock().unwrap()[0];
     if failed != address {
-        TcpListener::bind(failed).await.unwrap();
+        bind_or_retry(failed).await.unwrap();
     }
     drop(tcp);
     drop(udp);
-    TcpListener::bind(address).await.unwrap();
+    bind_or_retry(address).await.unwrap();
     UdpSocket::bind(address).await.unwrap();
 
     let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let fixed = occupied.local_addr().unwrap();
     let error = bind_tcp_udp(fixed).await.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
-    TcpListener::bind(fixed)
+    // 这里断言的是「失败路径回收了已准备的 TCP」，不是「内核零延迟交接」。
+    // 并行跑多个测试二进制时，另一个 bind(":0") 可能在 drop 与本次重绑之间
+    // 拿到这枚端口；有界重试保留了「回收」语义，端口真泄漏时仍会失败。
+    bind_or_retry(fixed)
         .await
         .expect("固定端口错误也须回收已准备的TCP");
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
