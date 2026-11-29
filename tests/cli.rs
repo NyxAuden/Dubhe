@@ -261,6 +261,28 @@ fn bind_released(address: std::net::SocketAddr) -> StdListener {
     }
 }
 
+/// UDP 版 [`bind_released`]。
+///
+/// 服务端停机只是同步放弃所有权，内核回收监听仍有延迟；并行的其他测试
+/// 二进制也可能在这期间拿到同一端口（`reserve_port` 的 HashSet 只在单个
+/// 二进制内去重）。直接 `bind` 会偶发 `AddrInUse`——CI 的
+/// `ubuntu-24.04` 实测在 `shadowsocks_failed_joint_start_...` 上如此。
+fn bind_released_udp(address: std::net::SocketAddr) -> std::net::UdpSocket {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::net::UdpSocket::bind(address) {
+            Ok(socket) => return socket,
+            Err(error) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "UDP 端口 {address} 未被释放：{error}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 /// 导出与转换结果里有密码/私钥，文件必须是 0600。
 #[cfg(unix)]
 #[tokio::test]
@@ -518,8 +540,8 @@ async fn shadowsocks_failed_joint_start_has_no_ready_and_releases_earlier_ports(
     )));
     assert!(!process.output().contains(CONFIG_PASSWORD));
     let _tcp = bind_released(first_address);
-    let _udp = std::net::UdpSocket::bind(first_address).unwrap();
-    let _second_tcp = StdListener::bind(occupied.local_addr().unwrap()).unwrap();
+    let _udp = bind_released_udp(first_address);
+    let _second_tcp = bind_released(occupied.local_addr().unwrap());
 }
 
 #[cfg(unix)]
