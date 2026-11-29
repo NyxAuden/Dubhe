@@ -117,6 +117,13 @@
 `readelf -dW` 无 `DT_NEEDED`。该判据已用动态链接的 `/bin/ls` 做对照
 （`INTERP` 1、`NEEDED` 2），确认具备区分能力，不是恒真判断。
 
+**`static-pie` 会被 `file` 误报为 `dynamically linked`。** CI 的
+`x86_64-unknown-linux-musl` 工件类型是 `ET_DYN`（PIE，支持 ASLR），
+带 `.dynamic` 段但**不含任何 `DT_NEEDED` 条目**，所以仍是自包含的。
+`file` 按 `ET_DYN` + 有 `.dynamic` 判为动态，属启发式误判。判据以
+`INTERP`/`NEEDED` 均为 0 或 `ldd` 报 `statically linked` 为准，
+`env -i ./dubhe version` 可再确认不依赖环境。
+
 覆盖：`version`、`config check`、启动监听、允许路径转发、出口拒绝生效（SOCKS
 应答非 0）、拒绝目标未收到连接、SIGTERM 停机 `exit=0`。
 
@@ -142,7 +149,7 @@
 已作废。已改为：同一进程在发信号前取单调时间、写配置失败即退出、
 并先确认被测进程已监听。本项不升级为发布门槛。
 
-### 发布工作流的构建目标（待 CI 验证）
+### 发布工作流的构建目标（已 CI 验证）
 
 发布工作流此前用 `cargo build --locked --release`（无 `--target`），在
 `ubuntu-24.04` 上产出的是 **glibc 动态链接**二进制，与上节冒烟的静态 musl ELF
@@ -152,17 +159,38 @@
 
 | 资产 | target | 链接方式 |
 |---|---|---|
-| `linux-x86_64-musl` | `x86_64-unknown-linux-musl` | 静态（ELF 属性检查放行） |
+| `linux-x86_64-musl` | `x86_64-unknown-linux-musl` | 自包含（`static-pie`） |
 | `linux-aarch64-gnu` | 宿主默认 | GNU 动态；运行基线与验证状态单列 |
 | `darwin-arm64` | 宿主默认 | 平台惯用 |
 
 同时新增两项门禁：打包前用 `readelf` 确认 x86_64 工件无 `PT_INTERP` / `DT_NEEDED`；
 包内写入 `dubhe.sha256`，使验收结果可绑定到具体 ELF。
 
-> **状态：改动未经 CI 验证。** 本机是 macOS，没有 `musl-gcc`，无法验证
-> `musl-tools` 能否编过 `aws-lc-rs`、`ring`、`blake3` 等项目的原生依赖。
-> 该链路须以首次干净 CI 构建结果为准；在此之前不得声称 CI 可产出静态 musl 工件。
-> 另：`workflow_dispatch` 与 `v*` tag 是两次独立构建，演练包通过不代表 tag 包相同，
+**演练结果（`workflow_dispatch`，run `46253285668`，head `21c279d`）：**
+
+| job | 结果 |
+|---|---|
+| `build (linux-x86_64-musl)` | success |
+| `build (linux-aarch64-gnu)` | success |
+| `build (darwin-arm64)` | success |
+| `publish` | **skipped**（演练不发布） |
+
+**`musl-tools` 能编过 `aws-lc-rs`、`ring`、`blake3` 等原生依赖**，此前的
+不确定性已消除。产物核对：
+
+- 压缩包哈希与包内 `dubhe.sha256` 双层校验通过；包内 `._` 幽灵文件 0 个。
+- 包内 ELF SHA-256 `1e0b0d722ec026478c396bfaa96b24c2d6aa9c8712ce2223b0548402cd034368`，
+  40,144,744 字节，比本机 Zig 交叉编译的 `a716c89b…`（39,369,336 字节）大 775 KB。
+- `ldd` 报 `statically linked`；`PT_INTERP` 与 `DT_NEEDED` 均为 0；
+  `env -i ./dubhe version` 成功。
+- 包内还带 `docs/fail-closed-matrix.md`、`docs/trial-boundary.md`、
+  `examples/trojan.json`，比本机手工打包完整。
+
+> **两个 ELF 不同，验收不能互相顶替。** CI 产物是 `static-pie`（`ET_DYN`，
+> 支持 ASLR），本机产物是普通 `static`。上节 7/7 归属 `a716c89b…`；
+> CI 产物需按自身 SHA 另行记录。
+>
+> `workflow_dispatch` 与 `v*` tag 是两次独立构建，演练包通过不代表 tag 包相同，
 > 正式包仍需比对包内 ELF 的 SHA，不同则补验。
 
 ### 官方对端互通（x86_64，单独一节）
