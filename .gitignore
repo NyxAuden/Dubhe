@@ -45,3 +45,7 @@ config.local.json
 *.log
 !vendor/**/evidence/*.log
 /tmp/
+
+# Python 字节码（tools/ 下的辅助脚本）
+__pycache__/
+*.pyc
