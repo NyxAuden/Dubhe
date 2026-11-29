@@ -165,7 +165,7 @@ print("REJECTED" if len(r) >= 2 and r[1] != 0 else "ALLOWED")
 s.close()
 PY
 )
-    if [ "$rej" = "REJECTED" ]; then ok "出口拒绝生效（SOCKS 应答非 0）"; else bad "出口拒绝生效（得到 $rej）"; fi
+    if [ "$rej" = "REJECTED" ]; then ok "出口拒绝生效（SOCKS 应答非 0）"; else bad "出口拒绝生效（得到 ${rej}）"; fi
     # 目标侧判定：必须完成观察窗口且未收到连接。
     wait "$REJ_LISTENER" 2>/dev/null
     rej_target=$(tr -d '\n' < "$REJ_RESULT" 2>/dev/null)

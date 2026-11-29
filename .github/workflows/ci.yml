@@ -72,6 +72,42 @@ jobs:
       - name: Deny advisories, licenses, sources
         run: cargo deny check
 
+  script-guards:
+    name: script-guards
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # `$VAR）` 这类「变量紧跟非 ASCII 字符」会让 bash 把全角标点并进变量名，
+      # 报 `VAR）: unbound variable`。中文文档里写脚本时极易踩到，且只在
+      # 真正执行到该行才暴露（release-smoke.sh 曾因此失败）。
+      - name: Reject shell variables glued to non-ASCII
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+          pat = re.compile(r'\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]')
+          bad = []
+          for p in pathlib.Path('tools').rglob('*.sh'):
+              for i, line in enumerate(p.read_text(errors='replace').splitlines(), 1):
+                  if pat.search(line):
+                      bad.append(f"{p}:{i}: {line.strip()}")
+          if bad:
+              print("变量名后紧跟非 ASCII 字符，请改用 ${VAR} 形式：", file=sys.stderr)
+              for b in bad:
+                  print("  " + b, file=sys.stderr)
+              sys.exit(1)
+          print("ok: no shell variable glued to non-ASCII")
+          PY
+      - name: Syntax-check shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in tools/*.sh; do
+            bash -n "$f"
+          done
+          echo "ok: bash -n on tools/*.sh"
+
   geo-real:
     name: geo-real
     # 真实地理数据集的兼容性只在 ubuntu 上验一次：数据与平台无关。
