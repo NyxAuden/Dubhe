@@ -38,6 +38,30 @@ pub async fn rebind_udp(addr: SocketAddr) -> UdpSocket {
     .expect("UDP 端口未在期限内释放")
 }
 
+/// 关闭监听后，断言旧 TCP 端口可重新绑定。
+///
+/// 与 [`rebind_udp`] 同一原因：`drop` 只是同步放弃所有权，内核与运行时
+/// 回收监听仍有延迟。更常见的情形是并行的另一个测试二进制在 `drop` 之后、
+/// 重绑之前用 `bind(":0")` 恰好拿到这枚端口，于是直接重绑会得到
+/// `AddrInUse`——CI 的 `ubuntu-24.04-arm` 实测如此。
+///
+/// 期限只是「多久内必须重绑成功」，不是性能断言；端口确实泄漏时仍会失败。
+pub async fn rebind_tcp(addr: SocketAddr) -> TcpListener {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match TcpListener::bind(addr).await {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(error) => panic!("重新绑定 {addr} 失败: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("TCP 端口未在期限内释放")
+}
+
 /// 多数测试共用的基线配置。
 ///
 /// `handshake_timeout_ms` 保持 300：多个用例依赖它来验证「非法握手在有限

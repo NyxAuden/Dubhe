@@ -245,7 +245,10 @@ async fn prepared_templates_pass_real_cli_check_without_binding_or_accepting() {
         assert_eq!(occupied.local_addr().unwrap(), address);
     }
     drop(occupied);
-    let _rebound = StdListener::bind(address).unwrap();
+    // 端口释放不是瞬时的：并行的另一个测试二进制可能在 drop 之后、重绑之前
+    // 用 bind(":0") 恰好拿到这枚端口。直接重绑会偶发 AddrInUse
+    // （CI ubuntu-24.04-arm 实测），与既有 rebind_udp 同理，改用有界重试。
+    let _rebound = common::rebind_tcp(address).await;
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
