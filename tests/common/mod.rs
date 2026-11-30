@@ -264,17 +264,29 @@ impl Drop for Running {
 }
 pub struct Echo {
     pub address: SocketAddr,
+    /// 累计被接受的 TCP 连接数；UDP 目标恒为 0。
+    ///
+    /// 用于区分「代理接受了 CONNECT」与「出站真的把连接送到了目标」——
+    /// 客户端 SOCKS 就绪不代表出站可用，后者只能靠目标侧观测。
+    accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: JoinHandle<()>,
 }
 impl Echo {
+    /// 该目标累计接受到的 TCP 连接数。
+    pub fn accepts(&self) -> usize {
+        self.accepts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn tcp(ip: &str, after_eof: bool) -> Self {
         let listener = TcpListener::bind(format!("{ip}:0")).await.unwrap();
         let address = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted=listener.accept()=>{let (mut s,_)=accepted.unwrap();tasks.spawn(async move {
+                    accepted=listener.accept()=>{let (mut s,_)=accepted.unwrap();counter.fetch_add(1,std::sync::atomic::Ordering::SeqCst);tasks.spawn(async move {
                         if after_eof {let mut b=Vec::new();s.read_to_end(&mut b).await.unwrap();s.write_all(&b).await.unwrap();s.shutdown().await.unwrap();}
                         else {let (mut r,mut w)=s.split();let _=tokio::io::copy(&mut r,&mut w).await;}
                     });},
@@ -282,7 +294,11 @@ impl Echo {
                 }
             }
         });
-        Self { address, task }
+        Self {
+            address,
+            accepts,
+            task,
+        }
     }
     pub async fn udp(ip: &str) -> Self {
         let socket = UdpSocket::bind(format!("{ip}:0")).await.unwrap();
@@ -293,7 +309,11 @@ impl Echo {
                 socket.send_to(&b[..n], p).await.unwrap();
             }
         });
-        Self { address, task }
+        Self {
+            address,
+            accepts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            task,
+        }
     }
 }
 impl Drop for Echo {

@@ -530,9 +530,17 @@ async fn run_scenarios(client: &ReferenceClient, mode: Mode, artifacts: &Path) -
             &serde_json::to_vec_pretty(&config)?,
         )?;
         let mut server = Running::start(config).await?;
-        let mut process =
-            ClientProcess::start_shadowsocks(client, mode, scenario, &directory, server.address)
-                .await?;
+        // 探针目标：服务端 direct 出站能到达，用来确认客户端出站真的可用。
+        let probe = Echo::tcp("127.0.0.1", false).await;
+        let mut process = ClientProcess::start_shadowsocks(
+            client,
+            mode,
+            scenario,
+            &directory,
+            server.address,
+            &probe,
+        )
+        .await?;
         let traffic = if scenario.accepted() {
             positive_traffic(process.address, &server).await
         } else {

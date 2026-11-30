@@ -1321,6 +1321,12 @@ struct ClientProcess {
 }
 
 impl ClientProcess {
+    /// 启动参考客户端并处理「新进程第一次出站会被 reset」。
+    ///
+    /// `probe` 是一个由服务端正常转发出去的回显目标：
+    /// - `wait` 为真（正向场景）：等到探针目标**真的被连上**才返回；
+    /// - `wait` 为假（负向场景）：凭据本就错误，等不到目标被连上，
+    ///   只发一次请求把「第一次」消耗掉。调用方须在此之后取 rejected 基线。
     async fn start(
         client: &ReferenceClient,
         protocol: Protocol,
@@ -1329,8 +1335,10 @@ impl ClientProcess {
         trust_path: &Path,
         credential: &str,
         fingerprint: &str,
+        probe: &Echo,
+        wait: bool,
     ) -> Result<Self> {
-        Self::start_configured(
+        let process = Self::start_configured(
             client,
             directory,
             |listen| {
@@ -1346,7 +1354,11 @@ impl ClientProcess {
             },
             |command| protocol.configure_command(&client.name, command),
         )
-        .await
+        .await?;
+        if wait {
+            process.wait_outbound(probe).await?;
+        }
+        Ok(process)
     }
 
     async fn start_shadowsocks(
@@ -1355,8 +1367,9 @@ impl ClientProcess {
         scenario: shadowsocks_reference::Scenario,
         directory: &Path,
         server: SocketAddr,
+        probe: &Echo,
     ) -> Result<Self> {
-        Self::start_configured(
+        let process = Self::start_configured(
             client,
             directory,
             |listen| {
@@ -1364,7 +1377,13 @@ impl ClientProcess {
             },
             |_| {},
         )
-        .await
+        .await?;
+        // 只在正向场景等出站就绪；负向场景凭据本就错误，等不到目标被连上，
+        // 由 `negative_traffic` 的「服务端未参与」重试兜底。
+        if scenario.accepted() {
+            process.wait_outbound(probe).await?;
+        }
+        Ok(process)
     }
 
     // 旧协议和 SS 必须共用同一条端口预留、私有配置、最小环境与进程守卫路径。
@@ -1451,12 +1470,39 @@ impl ClientProcess {
             );
             sleep(Duration::from_millis(20)).await;
         }
-        // SOCKS 探针只证明 inbound 就绪；出站（如 SS 的 2022 密钥表）可能在
-        // 之后才完成初始化，期间请求会被 reset 且服务端看不到任何连接。
-        // A/B 实测（VPS）：无此窗口时 SS2022-EIH 13/20、ChaCha20 14/20 通过；
-        // 加 150ms 后累计 130/130 通过且重试零触发。
-        sleep(Duration::from_millis(150)).await;
         Ok(process)
+    }
+
+    /// 等待出站链路真正可用；`probe` 是被服务端转发到的探针目标。
+    ///
+    /// SOCKS greeting 只证明 inbound 监听就绪，**不证明出站可用**。实测
+    /// （mihomo，SS2022-EIH 与 ChaCha20-Poly1305）：greeting 已应答后出站仍
+    /// 可能在初始化（如 2022 密钥表），此期间发来的 CONNECT 会被客户端自己
+    /// reset，服务端从头到尾收不到连接。固定等待只是按估出来的时长碰运气，
+    /// 换台机器就不够；这里改用**真实出站链路探测**：反复发起一次到探针
+    /// 目标的 CONNECT，直到目标真的被连上，或到达 deadline 明确报错。
+    async fn wait_outbound(&self, probe: &Echo) -> Result<()> {
+        let baseline = probe.accepts();
+        let deadline = Instant::now() + DEADLINE;
+        let mut last = None;
+        loop {
+            match socks_connect(self.address, probe.address).await {
+                // CONNECT 被接受但目标尚未收到连接：出站仍在初始化。
+                Ok(()) => last = None,
+                Err(error) => last = Some(error),
+            }
+            if probe.accepts() > baseline {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "参考客户端出站未就绪（SOCKS 已应答但探针目标未被连接），日志: {}{}",
+                self.log_path.display(),
+                last.map(|error| format!("；最后一次探测：{error:#}"))
+                    .unwrap_or_default()
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     fn assert_running(&mut self) -> Result<()> {
@@ -1735,6 +1781,45 @@ async fn positive_traffic_once(
     result["tcp"] = json!("passed");
     result["server_stats"] = json!(snapshot);
     Ok(result)
+}
+
+/// 发起一次 SOCKS CONNECT 并读到应答；失败返回错误而不是 panic。
+///
+/// 供出站就绪探测使用：`socks()` 内部全是 `unwrap`，在「客户端还没准备好」
+/// 这个正常中间态上会直接 panic。
+async fn socks_connect(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
+    let mut stream = timeout(DEADLINE, TcpStream::connect(proxy))
+        .await
+        .context("SOCKS 探测连接超时")?
+        .context("SOCKS 探测连接失败")?;
+    stream
+        .write_all(&[5, 1, 0])
+        .await
+        .context("SOCKS 探测写入 greeting 失败")?;
+    let mut greeting = [0; 2];
+    timeout(Duration::from_millis(500), stream.read_exact(&mut greeting))
+        .await
+        .context("SOCKS 探测 greeting 超时")?
+        .context("SOCKS 探测读取 greeting 失败")?;
+    ensure!(greeting == [5, 0], "SOCKS 探测 greeting 被拒绝");
+    let mut request = vec![5, 1, 0];
+    request.extend(address(target));
+    stream
+        .write_all(&request)
+        .await
+        .context("SOCKS 探测写入 CONNECT 失败")?;
+    let mut header = [0; 4];
+    timeout(Duration::from_millis(500), stream.read_exact(&mut header))
+        .await
+        .context("SOCKS 探测 CONNECT 超时")?
+        .context("SOCKS 探测读取 CONNECT 应答失败")?;
+    ensure!(header[0] == 5, "SOCKS 探测应答版本无效");
+    ensure!(
+        header[1] == 0,
+        "SOCKS 探测 CONNECT 被拒绝：code={}",
+        header[1]
+    );
+    Ok(())
 }
 
 async fn tcp_denied(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
@@ -2098,6 +2183,9 @@ async fn run_scenarios(
             &serde_json::to_vec_pretty(&config)?,
         )?;
         let server = Running::start(config).await;
+        // 新客户端进程的第一次出站连接会被它自己 reset，因此正向场景等
+        // 真实出站就绪，负向场景消耗掉这一次（之后才取 rejected 基线）。
+        let probe = Echo::tcp("127.0.0.1", false).await;
         let mut process = ClientProcess::start(
             client,
             protocol,
@@ -2108,6 +2196,8 @@ async fn run_scenarios(
             // 指纹必须跟随客户端实际信任的那张证书：不信任场景下客户端配的是
             // `unrelated`，若仍传服务端证书指纹就等于绕过该负向用例。
             &certificate_fingerprint(trust),
+            &probe,
+            matches!(scenario, Scenario::Valid),
         )
         .await?;
         let udp = protocol.udp_supported(&client.name);
