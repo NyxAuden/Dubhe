@@ -377,10 +377,31 @@ pub async fn read_exact<R: AsyncRead + Unpin>(r: &mut R, b: &mut [u8]) {
         .unwrap();
 }
 pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, data: &[u8]) {
-    s.write_all(data).await.unwrap();
+    // 写入失败与读取失败要分开报告：前者说明认证/承载没建立，
+    // 后者才是「连上了但在拿回显时被打断」。原实现两边共用 unwrap，
+    // 失败时只看得到 panic 行号，分不清方向。
+    if let Err(error) = s.write_all(data).await {
+        panic!(
+            "exchange 写入失败 len={} kind={:?}: {error}",
+            data.len(),
+            error.kind()
+        );
+    }
     let mut b = vec![0; data.len()];
-    read_exact(s, &mut b).await;
-    assert_eq!(b, data);
+    match timeout(Duration::from_secs(10), s.read_exact(&mut b)).await {
+        Err(_) => panic!(
+            "exchange 读取超时（10 秒）len={}，连接未关闭也未返回",
+            data.len()
+        ),
+        Ok(Err(error)) => panic!(
+            "exchange 读取错误 len={} 已读={:?} kind={:?}: {error}",
+            data.len(),
+            &b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())],
+            error.kind()
+        ),
+        Ok(Ok(_)) => {}
+    }
+    assert_eq!(b, data, "exchange 回显内容不一致 len={}", data.len());
 }
 pub fn trojan_header(command: u8, target: Vec<u8>, password: &str) -> Vec<u8> {
     use sha2::{Digest, Sha224};
