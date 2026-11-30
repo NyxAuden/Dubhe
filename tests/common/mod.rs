@@ -13,6 +13,34 @@ use tokio_util::sync::CancellationToken;
 
 pub const PASSWORD: &str = "test-only-not-a-production-secret";
 
+/// 按 `DUBHE_TEST_LOG` 打开进程内服务的 tracing 输出。
+///
+/// 互通测试里的服务端是进程内 `Server`，不经过 `main.rs`——那里的
+/// `DUBHE_LOG` 初始化对测试无效，所有 `tracing::warn!(event =
+/// "connection_closed", reason = ...)` 都会被丢弃。排查「连接为何被关闭」
+/// 时这正是最需要的信息，因此提供这个开关：
+///
+///   DUBHE_TEST_LOG=debug cargo test --test reference_clients -- --ignored ...
+///
+/// 默认不初始化，保持现有测试输出的可读性。`OnceLock` 保证多次调用只装一次。
+pub fn init_test_logging() {
+    use std::sync::OnceLock;
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let level = match std::env::var("DUBHE_TEST_LOG").as_deref() {
+            Ok("trace") => tracing::Level::TRACE,
+            Ok("debug") => tracing::Level::DEBUG,
+            Ok("info") => tracing::Level::INFO,
+            _ => return,
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_test_writer()
+            .try_init();
+    });
+}
+
 /// 等待服务端任务结束的上限。
 ///
 /// 这不是性能断言，而是防止停机挂死时测试永久阻塞。单核机器上 QUIC
@@ -186,6 +214,7 @@ pub struct Running {
 }
 impl Running {
     pub async fn start(value: Value) -> Self {
+        init_test_logging();
         let config = Config::from_json(&value.to_string()).unwrap();
         let tags: Vec<_> = config.inbounds.iter().map(|x| x.tag().to_owned()).collect();
         let server = Server::bind(config).await.unwrap();
@@ -376,32 +405,48 @@ pub async fn read_exact<R: AsyncRead + Unpin>(r: &mut R, b: &mut [u8]) {
         .unwrap()
         .unwrap();
 }
-pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, data: &[u8]) {
-    // 写入失败与读取失败要分开报告：前者说明认证/承载没建立，
-    // 后者才是「连上了但在拿回显时被打断」。原实现两边共用 unwrap，
-    // 失败时只看得到 panic 行号，分不清方向。
-    if let Err(error) = s.write_all(data).await {
-        panic!(
-            "exchange 写入失败 len={} kind={:?}: {error}",
-            data.len(),
-            error.kind()
-        );
-    }
+/// 写入 `data` 并读回等长回显，比对内容。
+///
+/// 返回 `Err` 而不是 panic：调用方需要在失败后仍能读取服务端统计，
+/// panic 会跳过这些观测点，把「读失败」变成「无数据」。
+pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    data: &[u8],
+) -> std::io::Result<()> {
+    s.write_all(data).await.map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("exchange 写入失败 len={}: {error}", data.len()),
+        )
+    })?;
     let mut b = vec![0; data.len()];
     match timeout(Duration::from_secs(10), s.read_exact(&mut b)).await {
-        Err(_) => panic!(
-            "exchange 读取超时（10 秒）len={}，连接未关闭也未返回",
-            data.len()
-        ),
-        Ok(Err(error)) => panic!(
-            "exchange 读取错误 len={} 已读={:?} kind={:?}: {error}",
-            data.len(),
-            &b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())],
-            error.kind()
-        ),
-        Ok(Ok(_)) => {}
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "exchange 读取超时（10 秒）len={}，连接未关闭也未返回",
+                data.len()
+            ),
+        )),
+        Ok(Err(error)) => Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "exchange 读取错误 len={} 已读={:?} kind={:?}: {error}",
+                data.len(),
+                &b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())],
+                error.kind()
+            ),
+        )),
+        Ok(Ok(_)) => {
+            if b != data {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("exchange 回显内容不一致 len={}", data.len()),
+                ));
+            }
+            Ok(())
+        }
     }
-    assert_eq!(b, data, "exchange 回显内容不一致 len={}", data.len());
 }
 pub fn trojan_header(command: u8, target: Vec<u8>, password: &str) -> Vec<u8> {
     use sha2::{Digest, Sha224};

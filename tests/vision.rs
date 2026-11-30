@@ -545,7 +545,7 @@ async fn shared_connection_handshake_and_udp_limits_recover() {
     drop(s);
     wait_for(&server, |v| v.connections == 0).await;
     let (mut recovered, _) = socks(1, address(echo.address), server.addresses[1]).await;
-    exchange(&mut recovered, b"recovered").await;
+    exchange(&mut recovered, b"recovered").await.unwrap();
     drop(recovered);
     server.shutdown().await;
 

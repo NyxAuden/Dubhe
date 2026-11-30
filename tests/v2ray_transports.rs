@@ -124,7 +124,7 @@ async fn vless_tcp_and_udp_over_http1() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"http1-tcp").await;
+    exchange(&mut stream, b"http1-tcp").await.unwrap();
 
     let mut packets = TcpStream::connect(server.address).await.unwrap();
     packets

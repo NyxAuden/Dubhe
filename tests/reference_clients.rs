@@ -484,6 +484,21 @@ fn project() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// 参考客户端的日志级别。
+///
+/// 默认 `warn`：互通测试的输出已经很长，客户端的逐连接日志只在排查时有用。
+/// 设 `DUBHE_INTEROP_LOG=debug`（或 `info`）可提高级别，用于观察 SOCKS
+/// 连接的建立与关闭时序——例如判断「测试读不到回显」是客户端没转发，
+/// 还是服务端没写回。
+fn interop_log_level() -> &'static str {
+    match std::env::var("DUBHE_INTEROP_LOG").as_deref() {
+        Ok("trace") => "trace",
+        Ok("debug") => "debug",
+        Ok("info") => "info",
+        _ => "warn",
+    }
+}
+
 /// ShadowTLS 需要一个真实的外部 TLS 服务器完成握手伪装。
 ///
 /// `tests/shadowtls.rs` 用只回 ServerHello 的假服务器覆盖服务端行为，但真实
@@ -1086,7 +1101,9 @@ fn client_config(
                 outbound.as_object_mut().expect("对象").remove("tls");
             }
             json!({
-                "log": {"level": "warn", "timestamp": false},
+                // 默认 warn：调试互通时用 DUBHE_INTEROP_LOG=debug 提高级别，
+                // 便于观察 mihomo 的 SOCKS 连接建立与关闭事件。
+                "log": {"level": interop_log_level(), "timestamp": false},
                 "inbounds": [{"type": "socks", "tag": "local", "listen": "127.0.0.1",
                     "listen_port": listen.port()}],
                 "outbounds": [outbound], "route": {"final": "kernel"}
@@ -1576,18 +1593,49 @@ async fn positive_traffic(
             started.elapsed().as_millis()
         );
     };
+    // 记录每个阶段前后的服务端统计，用于判断「数据是否真的过 relay」。
+    // 只看单次 snapshot 无法区分「本连接转发」与「上一次残留」。
+    let snap_stage =
+        |tag: &str, before: &dubhe::telemetry::Snapshot, after: &dubhe::telemetry::Snapshot| {
+            eprintln!(
+                "[stats] {} protocol={} up+{} down+{} conns {}->{}",
+                tag,
+                protocol.name(),
+                after.uplink.saturating_sub(before.uplink),
+                after.downlink.saturating_sub(before.downlink),
+                before.connections,
+                after.connections,
+            );
+        };
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let payload = format!("official-client-{}-tcp", protocol.name());
     let payload = [payload.as_bytes(), b"\0\xff"].concat();
+    let before_socks = server.stats.snapshot();
     stage("begin: socks connect");
     let (mut stream, _) = socks(1, address(tcp.address), proxy).await;
+    let after_socks = server.stats.snapshot();
+    snap_stage("socks", &before_socks, &after_socks);
     stage("begin: tcp echo");
-    exchange(&mut stream, &payload).await;
-    stage("end: tcp echo");
+    // 失败时也要读一次统计：这是判断「数据是否过了 relay」的唯一依据。
+    let echo_result = exchange(&mut stream, &payload).await;
+    // 给服务端计数一个短暂的可见窗口——上行在写入时就记账，下行要等
+    // relay 的 poll_write 完成；两者都不与客户端收到回显同步。
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after_echo = server.stats.snapshot();
+    snap_stage("tcp-echo", &after_socks, &after_echo);
+    // 只有回显真的成功才打 end：这个标记被分型脚本当作判据，
+    // 无条件打印会让「TCP 未完成」与「TCP 完成」混为一类。
+    if echo_result.is_ok() {
+        stage("end: tcp echo");
+    }
     drop(stream);
+    echo_result?;
     let mut result = if udp {
+        let before_udp = server.stats.snapshot();
         stage("begin: udp");
         let value = positive_udp(proxy, protocol).await?;
+        let after_udp = server.stats.snapshot();
+        snap_stage("udp", &before_udp, &after_udp);
         stage("end: udp");
         value
     } else {

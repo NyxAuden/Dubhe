@@ -1683,6 +1683,9 @@ where
 {
     let _flow = stats.enter(Gauge::Tcp);
     let idle = stats.idle_timeout();
+    let probe = stats.clone();
+    // 诊断：区分「relay 搬运了多少」与「写入是否真的被对端接收」。
+    // Counted 的计数发生在 poll_write 成功时，只代表数据进了内核缓冲。
     let client = Counted {
         inner: client,
         stats: stats.clone(),
@@ -1693,8 +1696,20 @@ where
         stats,
         uplink: true,
     };
-    // Tokio 的双向复制在单向 EOF 后关闭对应写端，继续排空另一方向。
-    copy_with_idle_sizes(client, target, idle, uplink, downlink).await
+    let started = std::time::Instant::now();
+    let before = probe.snapshot();
+    let result = copy_with_idle_sizes(client, target, idle, uplink, downlink).await;
+    let after = probe.snapshot();
+    eprintln!(
+        "[relay] elapsed_ms={} err={:?} up+{} down+{} conns {}->{}",
+        started.elapsed().as_millis(),
+        result.as_ref().err().map(|e| e.kind()),
+        after.uplink.saturating_sub(before.uplink),
+        after.downlink.saturating_sub(before.downlink),
+        before.connections,
+        after.connections,
+    );
+    result
 }
 
 /// 带空闲超时的双向复制；供不经 `relay` 的中继路径复用同一语义。

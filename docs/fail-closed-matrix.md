@@ -232,11 +232,36 @@ sing-box 1.14.4 官方二进制的 naive 出站通过 cgo 调用 Cronet C API，
   同一端点先 FIN 后 RST，说明**不是服务端主动拒绝服务**。
 - **RST 数与失败严格对应**：4 次失败 ↔ 8 个 RST（每次 2 个）。
 
-**未能确定责任方。** 判断「FIN 之后那 4 秒里谁还在发数据」需要端口到进程的
-归属记录，本轮抓包未采集到（`ss -tnp` 快照缺失），因此不能断言是 Dubhe 的
-relay 未检测对端关闭，还是客户端的连接池在关闭后仍写入。
+**未能确定责任方（抓包层面）。** 判断「FIN 之后那 4 秒里谁还在发数据」需要
+端口到进程的归属记录，本轮抓包未采集到（`ss -tnp` 快照缺失）。
 
 已确认可排除的假设：服务端主动 RST、认证失败、隧道未建立、传输中途断开。
+
+#### 用服务端统计区分两类失败（2026-11-30，同一用例 20 次）
+
+后续给测试加了每阶段的服务端统计快照（`up/down/conns` 的相邻差值），
+并对 `mihomo_vless_ws_authentication` 跑了 20 次。**失败分成两类，成因不同：**
+
+| 类型 | 判据 | 观测 | 责任归属 |
+|---|---|---|---|
+| **FAIL-in-tcp** | 无 `end: tcp echo`；`[stats] socks conns 0->0` | Dubhe **没有任何新连接**，`up+0 down+0` | **不在 Dubhe**：连接止于测试进程与 mihomo 之间 |
+| FAIL-after-tcp | 有 `end: tcp echo`；`conns 0->1` | TCP 回显成功，失败在 UDP 或后续 | 尚未定位 |
+
+20 次分型结果：PASS 17、FAIL-in-tcp 2、FAIL-after-tcp 1（失败率 15%，
+低于此前抓包轮次的 50%，说明与时序相关而非确定性缺陷）。
+
+**关键证据**：`FAIL-in-tcp` 那两次的 `[stats] socks` 都是
+`up+0 down+0 conns 0->0`——`conns` 在 SOCKS 阶段没有增长，说明
+**Dubhe 从头到尾没有接受过这条连接**。既然 Dubhe 未参与，该类型的
+`ConnectionReset` 不能归因于 Dubhe 的转发或关闭行为。
+
+同轮开启 `DUBHE_TEST_LOG=debug`（新增的测试侧 tracing 开关）后，
+失败与通过的运行都没有产生 `connection_closed` 记录——与「Dubhe 未参与」
+一致，可作为交叉印证。
+
+**仍需注意**：这只覆盖 `mihomo_vless_ws_authentication` 一个用例。其余
+4 项 `ConnectionReset`（ShadowTLS、Trojan、TUIC、VMess）未逐一复测，
+不能直接沿用这个结论。
 
 **这不等于 Naive 服务端实现已验证。** sing-box 是唯一支持 Naive 出站的官方
 客户端，它跑不起来意味着 **Dubhe 的 Naive 入站在官方客户端侧仍未验证**。
