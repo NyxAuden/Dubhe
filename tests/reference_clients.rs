@@ -1575,22 +1575,68 @@ async fn positive_udp_targets(
     )
 }
 
+/// 服务端是否完全没看到这次请求。
+///
+/// 参考客户端（实测 mihomo）的 SOCKS 会先回成功、再异步建上游连接；上游
+/// 拨号失败时它只关掉 SOCKS，服务端零记录。此时服务端没有可断言的行为，
+/// 任何「服务端应如何」的断言都不成立；重试是唯一能推进的动作。
+fn server_unobserved(
+    before: &dubhe::telemetry::Snapshot,
+    after: &dubhe::telemetry::Snapshot,
+) -> bool {
+    after.connections == before.connections
+        && after.uplink == before.uplink
+        && after.downlink == before.downlink
+        && after.rejected == before.rejected
+}
+
 async fn positive_traffic(
     proxy: SocketAddr,
     server: &Running,
     protocol: Protocol,
     udp: bool,
 ) -> Result<Value> {
+    // 参考客户端（实测 mihomo）的 SOCKS 会先回成功、再异步建上游连接；
+    // 上游拨号失败时它只关掉 SOCKS，服务端收不到任何连接
+    // （判据：失败时 `[stats] tcp-echo` 为 `conns 0->0`，Dubhe 日志零记录）。
+    // 这类竞态在服务端不可观测，也没有可断言的服务端行为。只在「Dubhe 完全
+    // 未参与」时重试；一旦 Dubhe 参与过，任何失败都直接上报，不掩盖真缺陷。
+    const ATTEMPTS: usize = 3;
+    let mut last = None;
+    for attempt in 1..=ATTEMPTS {
+        let before = server.stats.snapshot();
+        let result = positive_traffic_once(proxy, server, protocol, udp, attempt).await;
+        let after = server.stats.snapshot();
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) if server_unobserved(&before, &after) && attempt < ATTEMPTS => {
+                eprintln!("[retry] attempt={attempt} 服务端未观察到该连接，重试：{error}");
+                last = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("重试循环至少记录一次错误"))
+}
+
+async fn positive_traffic_once(
+    proxy: SocketAddr,
+    server: &Running,
+    protocol: Protocol,
+    udp: bool,
+    attempt: usize,
+) -> Result<Value> {
     // 阶段标记只打边界与耗时，便于定位「哪一步在等 / 哪一步被重置」。
     // begin 一定要打：panic 时可能没有对应的 end。
     let started = std::time::Instant::now();
     let stage = |name: &str| {
         eprintln!(
-            "[stage] {} protocol={} mode={} at_ms={}",
+            "[stage] {} protocol={} mode={} at_ms={} attempt={}",
             name,
             protocol.name(),
             protocol.mode(),
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            attempt
         );
     };
     // 记录每个阶段前后的服务端统计，用于判断「数据是否真的过 relay」。
@@ -1787,30 +1833,68 @@ async fn tcp_untrusted_certificate_denies(
 ) -> Result<Value> {
     let _ = udp;
     let target = TcpListener::bind("127.0.0.1:0").await?;
-    let before = server.stats.snapshot();
-    // 客户端可能直接关闭 SOCKS，也可能重试到超时；两种都在下面统一断言。
-    let _ = tcp_denied(proxy, target.local_addr()?).await;
-    wait_rejected(server, before.rejected).await?;
-    ensure!(
-        timeout(Duration::from_millis(150), target.accept())
-            .await
-            .is_err(),
-        "证书不受信任时仍连接到 TCP 目标"
-    );
-    let after = server.stats.snapshot();
-    ensure!(
-        after.uplink == before.uplink && after.downlink == before.downlink,
-        "证书不受信任时服务端仍记录了业务字节"
-    );
-    Ok(json!({"scenario": "untrusted-certificate",
-        "assertion": "server rejected; zero business bytes"}))
+    // 与 `negative_traffic` 同一竞态：客户端可能根本没把连接送到服务端。
+    // 只在服务端全程未参与时重试；一旦参与过，下面的断言必须成立。
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        let before = server.stats.snapshot();
+        // 客户端可能直接关闭 SOCKS，也可能重试到超时；两种都在下面统一断言。
+        let _ = tcp_denied(proxy, target.local_addr()?).await;
+        let counted = timeout(
+            Duration::from_secs(5),
+            wait_rejected(server, before.rejected),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        let after = server.stats.snapshot();
+        if !counted && server_unobserved(&before, &after) && attempt < ATTEMPTS {
+            eprintln!("[retry] attempt={attempt} 服务端未观察到该连接，重试");
+            continue;
+        }
+        ensure!(counted, "证书不受信任时服务端未观察到拒绝");
+        ensure!(
+            timeout(Duration::from_millis(150), target.accept())
+                .await
+                .is_err(),
+            "证书不受信任时仍连接到 TCP 目标"
+        );
+        ensure!(
+            after.uplink == before.uplink && after.downlink == before.downlink,
+            "证书不受信任时服务端仍记录了业务字节"
+        );
+        return Ok(json!({"scenario": "untrusted-certificate",
+            "assertion": "server rejected; zero business bytes"}));
+    }
+    unreachable!("循环必然在末次迭代返回")
 }
 
 async fn negative_traffic(proxy: SocketAddr, server: &Running, udp: bool) -> Result<Value> {
     let target = TcpListener::bind("127.0.0.1:0").await?;
-    let before = server.stats.snapshot().rejected;
-    tcp_denied(proxy, target.local_addr()?).await?;
-    wait_rejected(server, before).await?;
+    // mihomo 的 SOCKS 会先回成功、再异步建上游连接；建连失败时客户端侧
+    // 只看到连接被关，而服务端从未收到该请求（实测：失败运行中负向阶段
+    // Dubhe 零日志，通过运行有 `reason=PermissionDenied`）。这种客户端竞态
+    // 无法从服务端观测。有界重试区分它和「服务端真的不计数」：后者每次都
+    // 失败，最终断言仍会挡住。
+    const ATTEMPTS: usize = 3;
+    const PER_ATTEMPT: Duration = Duration::from_secs(5);
+    let mut counted = false;
+    for attempt in 1..=ATTEMPTS {
+        let before = server.stats.snapshot();
+        tcp_denied(proxy, target.local_addr()?).await?;
+        match timeout(PER_ATTEMPT, wait_rejected(server, before.rejected)).await {
+            Ok(Ok(())) => {
+                counted = true;
+                break;
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {}
+        }
+        let after = server.stats.snapshot();
+        if server_unobserved(&before, &after) && attempt < ATTEMPTS {
+            eprintln!("[retry] attempt={attempt} 服务端未观察到该连接，重试");
+        }
+    }
+    ensure!(counted, "负向场景连续 {ATTEMPTS} 次未被服务端计数");
     ensure!(
         timeout(Duration::from_millis(150), target.accept())
             .await

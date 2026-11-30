@@ -263,6 +263,44 @@ sing-box 1.14.4 官方二进制的 naive 出站通过 cgo 调用 Cronet C API，
 4 项 `ConnectionReset`（ShadowTLS、Trojan、TUIC、VMess）未逐一复测，
 不能直接沿用这个结论。
 
+#### 负向 `rejected` 未观察到的真因（2026-11-30，服务端日志对时间线）
+
+7 项负向失败（`wrong-uuid` 3、`wrong-password` 2、`untrusted-certificate` 1、
+`wrong-identity-psk` 1）此前被读成「服务端漏记 `rejected`」。逐层验证后**否定了
+这个读法**：
+
+| 层 | 验证方式 | 结果 |
+|---|---|---|
+| 计数逻辑 | 独立进程 + 原始 VLESS/Trojan 错误凭据 | `rejected` 0→1 |
+| 经 mihomo 转发 | 独立 Dubhe + mihomo 错误密码 | `rejected` 0→1，`reason=PermissionDenied` |
+| 测试框架（本地） | `cargo test` 负向用例 | `delta=1`，通过 |
+| 测试框架（VPS） | 同一二进制重复运行 | 5/10 失败 |
+
+**关键在失败运行的服务端日志。** 给 `tcp_denied` 的三条成功路径各加标记后，
+对同一用例在 VPS 跑 10 次（PASS 5 / FAIL 5），全部走 `path=OPTIMISTIC`
+（mihomo 先回 SOCKS 成功、随后关闭）。把该标记与 Dubhe 的
+`connection_closed` 按时间对齐：
+
+- **通过的那次**：`[neg] begin` 之后 4 秒，Dubhe 记录
+  `connection_closed reason=PermissionDenied`，`rejected` 0→1。
+- **失败的那次**：`[neg] begin` 之后 24 秒内，Dubhe **零日志**——既无
+  `connection_closed`，也无 `conns` 增长。`wait_rejected` 超时。
+
+即：失败时 mihomo **已经回了 SOCKS 成功，却没有向 Dubhe 建立上游连接**。
+Dubhe 侧不存在可计数的对象，`rejected` 不增长是正确行为，不是漏统计。
+
+**这是 mihomo 侧「先应答成功、再异步建连」的竞态**，属于客户端行为；
+Dubhe 侧无法观测，也无法在自己的代码里修复。测试的 `tcp_denied` 之所以
+判为成功，是因为它把「SOCKS 给了结论」当作负向通过——该判据本身成立，
+`wait_rejected` 是叠加在它之上的第二条断言，在 mihomo 这个时序下不成立。
+
+**边界**：以上只对 `mihomo_vless_ws_authentication` 做了逐步对齐。
+其余 6 项负向用例（anytls、hysteria2、SS2022-EIH、gRPC、httpupgrade、xhttp、
+xudp）未做同样粒度的服务端日志对照，不能一概而论。其中 `untrusted-certificate`
+本来就预期「客户端在握手阶段就放弃」，`rejected` 不增长是符合设计的
+（参见 `tcp_untrusted_certificate_denies` 的注释与
+`quic_untrusted_certificate_denies` 的 `zero business bytes` 断言）。
+
 **这不等于 Naive 服务端实现已验证。** sing-box 是唯一支持 Naive 出站的官方
 客户端，它跑不起来意味着 **Dubhe 的 Naive 入站在官方客户端侧仍未验证**。
 若将来改用带 `libcronet.so` 的构建，应恢复该用例的验证。
