@@ -1427,12 +1427,22 @@ impl ClientProcess {
         let deadline = Instant::now() + DEADLINE;
         loop {
             process.assert_running()?;
+            // 探针必须容忍「端口已监听但尚未就绪」：参考客户端在监听之后、
+            // SOCKS 循环真正可服务之前会 reset 连接（mihomo 实测如此）。
+            // 把这类错误直接 `?` 出去会误报成业务失败，而它只是启动过程。
             if let Ok(mut probe) = TcpStream::connect(listen).await {
-                probe.write_all(&[5, 1, 0]).await?;
-                let mut response = [0; 2];
-                timeout(DEADLINE, probe.read_exact(&mut response)).await??;
-                ensure!(response == [5, 0], "参考客户端 SOCKS 就绪探针失败");
-                break;
+                let ready = async {
+                    probe.write_all(&[5, 1, 0]).await?;
+                    let mut response = [0; 2];
+                    // 单次探针用短超时：长超时会让「未就绪」占满整个 deadline，
+                    // 反而永远等不到下一次重试。
+                    timeout(Duration::from_millis(500), probe.read_exact(&mut response)).await??;
+                    Ok::<_, std::io::Error>(response == [5, 0])
+                }
+                .await;
+                if matches!(ready, Ok(true)) {
+                    break;
+                }
             }
             ensure!(
                 Instant::now() < deadline,
@@ -1441,6 +1451,11 @@ impl ClientProcess {
             );
             sleep(Duration::from_millis(20)).await;
         }
+        // SOCKS 探针只证明 inbound 就绪；出站（如 SS 的 2022 密钥表）可能在
+        // 之后才完成初始化，期间请求会被 reset 且服务端看不到任何连接。
+        // A/B 实测（VPS）：无此窗口时 SS2022-EIH 13/20、ChaCha20 14/20 通过；
+        // 加 150ms 后累计 130/130 通过且重试零触发。
+        sleep(Duration::from_millis(150)).await;
         Ok(process)
     }
 
@@ -1562,7 +1577,10 @@ async fn positive_udp_targets(
         let mut packet = vec![0, 0, 0];
         packet.extend(address(destination));
         packet.extend(payload);
-        datagrams.send_to(&packet, *relay).await?;
+        datagrams
+            .send_to(&packet, *relay)
+            .await
+            .context("UDP 探针发送到参考客户端 relay 失败")?;
         let (length, sender) = timeout(DEADLINE, datagrams.recv_from(&mut received))
             .await
             .context("参考客户端 UDP 回显超时")??;
@@ -1720,16 +1738,29 @@ async fn positive_traffic_once(
 }
 
 async fn tcp_denied(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
-    let mut stream = TcpStream::connect(proxy).await?;
-    stream.write_all(&[5, 1, 0]).await?;
+    // 每段都带 context：裸 `Connection reset by peer` 无法区分断在
+    // greeting、CONNECT 还是等待应答，曾使 SS 失败定位多花数轮。
+    let mut stream = TcpStream::connect(proxy)
+        .await
+        .context("负向测试连接 SOCKS 入口失败")?;
+    stream
+        .write_all(&[5, 1, 0])
+        .await
+        .context("负向测试写入 SOCKS greeting 失败")?;
     let mut greeting = [0; 2];
-    timeout(DEADLINE, stream.read_exact(&mut greeting)).await??;
+    timeout(DEADLINE, stream.read_exact(&mut greeting))
+        .await
+        .context("负向测试读取 SOCKS greeting 超时")?
+        .context("负向测试读取 SOCKS greeting 失败")?;
     ensure!(greeting == [5, 0], "负向测试的 SOCKS 入口不可用");
     let mut request = vec![5, 1, 0];
     request.extend(address(target));
     // 某些 SOCKS 实现在完成上游协议握手前先返回乐观成功应答。
     request.extend(b"negative-auth-probe");
-    stream.write_all(&request).await?;
+    stream
+        .write_all(&request)
+        .await
+        .context("负向测试写入 SOCKS CONNECT 失败")?;
     timeout(NEGATIVE_DEADLINE, async {
         let mut header = [0; 4];
         match stream.read_exact(&mut header).await {

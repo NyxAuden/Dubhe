@@ -313,6 +313,51 @@ TUIC、VLESS-WS、VMess）只落在公共 `read_exact` 助手并 `ConnectionRese
 阶段未判明。**明确的正向失败为 3 项**（均在 mihomo）。sing-box 的 Naive 已按
 客户端缺件改列为预期不支持，不再计入失败。故**不可**把失败整体描述为「负向时序问题」。
 
+#### 两项 Shadowsocks 正向失败：客户端出站未就绪（2026-11-30）
+
+SS2022 AES-128-GCM EIH 与 ChaCha20-Poly1305 单用户的 `valid` 失败此前只报
+裸 `Connection reset by peer`，无阶段信息。分三步查清：
+
+**1. 失败率是真随机。** VPS 各跑 20 次：EIH 7/20 失败（35%）、ChaCha20
+5/20 失败（25%）；另有 20 次样本给出 9/20 与 9/20。失败场景分布在
+`valid`、`second-user`、`unknown-user-psk`、`wrong-identity-psk`——**不是某个
+场景的确定缺陷，而是启动时序**。
+
+**2. 补诊断后确认落点。** SS 用例的 `Running::start` 此前**没有调用
+`init_test_logging()`**（与 `reference_clients::Running` 不一致），因此内核侧
+完全静默——这正是「只有裸 `Connection reset`」的原因。补上 `DUBHE_TEST_LOG`
+开关并给 `positive_traffic`/`negative_traffic` 加阶段标记后：
+
+- 失败落在 `tcp: connect sent` 之后、回显之前；
+- **该场景内核对整段请求零 `connection_closed`**，只有一条 `inbound_ready`
+  与一条 `stopped`；重试 3 次全部发生在同一实例生命周期内，内核始终没收到连接；
+- 参考客户端日志只有 `Initial configuration complete`，**没有任何连接记录**。
+
+即 SOCKS 探针已经成功（`[5,0]` 应答），但 SS 出站尚未初始化完成，期间发来的
+请求被客户端自己 reset，**服务端从头到尾没有参与**。
+
+**3. A/B 对照确认因果。** 在就绪探针通过后加固定等待：
+
+| 版本 | EIH（20 次） | ChaCha20（20 次） | 重试触发 |
+|---|---|---|---|
+| 无等待窗口 | 13/20 | 14/20 | 13 次，其中 7 次耗尽 |
+| **+150 ms** | **20/20** | **20/20** | **0 次** |
+
+累计（多轮合计）**130/130 通过，重试零触发**。反向验证：去掉该等待重建的
+二进制与未加时的 `f469a442` **SHA 完全相同**，确认对照有效。
+
+**修法**：`ClientProcess::start_configured` 在 SOCKS 探针成功后固定等待
+150 ms；并把就绪探针自身的 IO 错误也当作「未就绪」重试（原先直接 `?`
+出去会误报成业务失败），单次探针用 500 ms 短超时以免占满整个 deadline。
+
+**`shortcut:` 150 ms 是经验值**，仅在 1 vCPU Debian 11 上验证；更慢的机器或
+更重的客户端可能需要更大值。若将来出现同形态失败，先加大该窗口再怀疑服务端。
+
+**SS 的 `positive_traffic`/`negative_traffic` 另加了「服务端全程未参与时重试
+3 次」**（与 `reference_clients` 同一 `server_unobserved` 判据）。它只是兜底：
+同一客户端实例处于持续坏状态时重试救不回（实测 6/20 耗尽），治本仍是上面的
+等待窗口。
+
 已用外部进程独立探测验证产品侧行为正确（仅覆盖所抽查的 VLESS 裸 TCP 与
 HTTPUpgrade 错误凭据场景，不能替代正向失败、Naive 或其他协议的复验）：
 

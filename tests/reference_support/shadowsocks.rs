@@ -33,9 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ClientProcess, DEADLINE, PASSWORD, ReferenceClient, WRONG_PASSWORD,
-    common::{Echo, address, socks},
-    positive_udp_targets, private_write, project, reference_client, relay_address, socks_config,
-    tcp_denied,
+    common::{Echo, address, init_test_logging, socks},
+    positive_udp_targets, private_write, project, reference_client, relay_address,
+    server_unobserved, socks_config, tcp_denied,
 };
 
 pub(super) const CLIENTS: [&str; 3] = ["mihomo", "sing-box", "xray"];
@@ -276,6 +276,9 @@ struct Running {
 
 impl Running {
     async fn start(config: Value) -> Result<Self> {
+        // 与 `reference_clients::Running` 对齐：不开开关时内核侧完全静默，
+        // 「连接为何被重置」这类问题只能靠内核日志判断。
+        init_test_logging();
         let server = Server::bind(Config::from_json(&config.to_string())?).await?;
         let address = server.local_addr("ss").context("SS 入口未准备")?;
         ensure!(address.ip().is_loopback(), "SS 服务端入口不是回环地址");
@@ -314,20 +317,70 @@ impl Drop for Running {
 }
 
 async fn positive_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> {
+    // 与 `reference_clients` 同一竞态：参考客户端可能先回 SOCKS 成功、却不向
+    // 服务端建上游连接（实测 EIH 的 second-user 失败时内核零 `connection_closed`）。
+    // 只在服务端全程未参与时重试；一旦参与过，任何失败直接上报。
+    const ATTEMPTS: usize = 3;
+    let mut last = None;
+    for attempt in 1..=ATTEMPTS {
+        let before = server.stats.snapshot();
+        let result = positive_traffic_once(proxy, server, attempt).await;
+        let after = server.stats.snapshot();
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) if server_unobserved(&before, &after) && attempt < ATTEMPTS => {
+                eprintln!("[retry] SS attempt={attempt} 服务端未观察到该连接，重试：{error}");
+                last = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("重试循环至少记录一次错误"))
+}
+
+async fn positive_traffic_once(
+    proxy: SocketAddr,
+    server: &Running,
+    _attempt: usize,
+) -> Result<Value> {
+    // 阶段标记：裸 `Connection reset by peer` 曾无法定位到 TCP 还是 UDP 段。
+    let started = std::time::Instant::now();
+    let stage = |name: &str| {
+        eprintln!(
+            "[ss-stage] {} at_ms={}",
+            name,
+            started.elapsed().as_millis()
+        );
+    };
+    stage("begin: tcp");
     let target = Echo::tcp("127.0.0.1", false).await;
     let first = b"official-shadowsocks-first-payload\0\xff\x80";
     // 按标准SOCKS阶段先完成CONNECT再发送应用首载荷；不能把本地SOCKS
     // 请求流水线预读是否保留，混同于远端Shadowsocks首个应用载荷的完整性。
-    let mut stream = TcpStream::connect(proxy).await?;
-    stream.write_all(&[5, 1, 0]).await?;
+    // 每一步都带 context：SS 失败曾只报裸 `Connection reset by peer`，
+    // 无法判断断在 greeting、CONNECT、首载荷还是 UDP 阶段。
+    let mut stream = TcpStream::connect(proxy)
+        .await
+        .context("SS 正向连接参考客户端 SOCKS 失败")?;
+    stage("tcp: connected");
+    stream
+        .write_all(&[5, 1, 0])
+        .await
+        .context("SS 正向写入 SOCKS greeting 失败")?;
+    stage("tcp: greeting sent");
     let mut greeting = [0; 2];
     timeout(DEADLINE, stream.read_exact(&mut greeting))
         .await
-        .context("SS 正向 SOCKS greeting 超时")??;
+        .context("SS 正向 SOCKS greeting 超时")?
+        .context("SS 正向读取 SOCKS greeting 失败")?;
     ensure!(greeting == [5, 0], "SS 正向 SOCKS 入口不可用");
     let mut request = vec![5, 1, 0];
     request.extend(address(target.address));
-    stream.write_all(&request).await?;
+    stream
+        .write_all(&request)
+        .await
+        .context("SS 正向写入 SOCKS CONNECT 失败")?;
+    stage("tcp: connect sent");
     let mut header = [0; 4];
     timeout(DEADLINE, stream.read_exact(&mut header))
         .await
@@ -336,7 +389,13 @@ async fn positive_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> 
                 "SS 正向 SOCKS CONNECT 超时，内核统计 {:?}",
                 server.stats.snapshot()
             )
-        })??;
+        })?
+        .with_context(|| {
+            format!(
+                "SS 正向读取 SOCKS CONNECT 应答失败，内核统计 {:?}",
+                server.stats.snapshot()
+            )
+        })?;
     ensure!(header[..3] == [5, 0, 0], "SS 正向 SOCKS CONNECT 被拒绝");
     let length = match header[3] {
         1 => 4,
@@ -348,7 +407,10 @@ async fn positive_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> 
     timeout(DEADLINE, stream.read_exact(&mut bound))
         .await
         .context("SS 正向 SOCKS BND 超时")??;
-    stream.write_all(first).await?;
+    stream
+        .write_all(first)
+        .await
+        .context("SS 正向写入首载荷失败")?;
     let mut reply = vec![0; first.len()];
     timeout(DEADLINE, stream.read_exact(&mut reply))
         .await
@@ -359,11 +421,14 @@ async fn positive_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> 
             )
         })??;
     ensure!(reply == first, "SS TCP 首载荷改变");
+    stage("end: tcp");
     drop(stream);
 
     let first_udp = Echo::udp("127.0.0.1").await;
     let second_udp = Echo::udp("127.0.0.1").await;
+    stage("begin: udp");
     let mut result = positive_udp_targets(proxy, &first_udp, &second_udp, 1).await?;
+    stage("end: udp");
     let stats = server.stats.snapshot();
     ensure!(
         stats.uplink > 0 && stats.downlink > 0,
@@ -376,6 +441,26 @@ async fn positive_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> 
 }
 
 async fn negative_traffic(proxy: SocketAddr, server: &Running) -> Result<Value> {
+    // 与 `positive_traffic` 同一竞态：只在服务端全程未参与时重试。
+    const ATTEMPTS: usize = 3;
+    let mut last = None;
+    for attempt in 1..=ATTEMPTS {
+        let before = server.stats.snapshot();
+        let result = negative_traffic_once(proxy, server).await;
+        let after = server.stats.snapshot();
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) if server_unobserved(&before, &after) && attempt < ATTEMPTS => {
+                eprintln!("[retry] SS attempt={attempt} 服务端未观察到该连接，重试：{error}");
+                last = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("重试循环至少记录一次错误"))
+}
+
+async fn negative_traffic_once(proxy: SocketAddr, server: &Running) -> Result<Value> {
     let tcp_target = TcpListener::bind("127.0.0.1:0").await?;
     let before = server.stats.snapshot().rejected;
     tcp_denied(proxy, tcp_target.local_addr()?).await?;
