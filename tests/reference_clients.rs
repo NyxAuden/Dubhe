@@ -247,7 +247,14 @@ impl Protocol {
             Self::Hysteria2 | Self::Tuic | Self::Snell | Self::AnyTls if client == "xray" => {
                 Some("Xray v26.10.31 没有该协议出站")
             }
-            Self::Naive if client != "sing-box" => Some("Mihomo v1.19.33 没有 naive 代理类型"),
+            Self::Naive if client == "mihomo" => Some("Mihomo v1.19.33 没有 naive 代理类型"),
+            // sing-box 的 naive 出站通过 cgo 调用 Cronet C API，运行时 dlopen
+            // libcronet.so；官方 release 二进制不带该库，启动即
+            // `FATAL create service: initialize outbound[0]: cronet: library not found`，
+            // 从未发起连接。实测 3/3 稳定复现，与 Dubhe 服务端行为无关。
+            Self::Naive if client == "sing-box" => {
+                Some("sing-box 1.14.4 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
+            }
             Self::ShadowTls if client == "xray" => Some("Xray v26.10.31 没有 ShadowTLS"),
             Self::VlessXhttp if client == "sing-box" => {
                 Some("sing-box 1.14.4 的 v2ray transport 无 xhttp")
@@ -3133,9 +3140,22 @@ async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
 /// 另外按上游确认的两条硬限制：
 /// - `insecure is not supported on naive outbound`（无法绕过证书校验）
 /// - UDP 只有 `udp_over_tcp` 启用时才可用，已按此配置
+///
+/// **2026-11-30 追加：官方二进制缺 libcronet.so，本项无法验证。**
+/// sing-box 的 naive 出站通过 cgo 调用 Cronet C API（`strings sing-box`
+/// 可见 `Cronet_Engine_Destroy`、`Cronet_UrlRequest_Start` 等符号与
+/// `libcronet.so` 字样），但 `ldd` 显示并未链接该库——它在运行时 dlopen。
+/// 官方 release 二进制不带它，启动即
+/// `FATAL create service: initialize outbound[0]: cronet: library not found`，
+/// 连接从未建立。Debian 11 上 3/3 稳定复现。
+///
+/// 因此本项归入「该客户端在当前发行版中不支持」，与 Xray 没有部分协议
+/// 出站同一处理方式（`unsupported_reason` + `_is_explicitly_skipped`）。
+/// 这不是 dubhe 服务端行为的结论；若改用带 libcronet.so 的构建，应恢复
+/// 该用例对这一组合的验证。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "需要已校验官方客户端和执行许可"]
-async fn sing_box_naive_tcp_udp_authentication() -> Result<()> {
+#[ignore = "sing-box 1.14.4 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
+async fn sing_box_naive_is_explicitly_skipped() -> Result<()> {
     real_interop("sing-box", Protocol::Naive).await
 }
 
