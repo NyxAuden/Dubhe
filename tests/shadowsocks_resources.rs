@@ -101,13 +101,17 @@ async fn shared_tcp_connection_and_per_inbound_handshake_limits_recover() {
         config["limits"]["max_connections"] = json!(1);
         let server = Running::start(config).await;
         let (mut incumbent, _) = socks(1, address(target.address), server.address).await;
-        exchange(&mut incumbent, b"socks occupies slot").await;
+        exchange(&mut incumbent, b"socks occupies slot")
+            .await
+            .expect("回显失败：socks occupies slot");
         let mut denied = TcpStream::connect(server.addresses[1]).await.unwrap();
         assert!(matches!(denied.read(&mut [0]).await, Ok(0) | Err(_)));
         drop(incumbent);
         wait(&server, |s| s.connections == 0).await;
         let mut ss = ss_tcp(&server, target.address).await;
-        exchange(&mut ss, b"ss reuses slot").await;
+        exchange(&mut ss, b"ss reuses slot")
+            .await
+            .expect("回显失败：ss reuses slot");
         drop(ss);
         wait(&server, |s| s.connections == 0).await;
         server.shutdown().await;
@@ -121,11 +125,15 @@ async fn shared_tcp_connection_and_per_inbound_handshake_limits_recover() {
         assert!(matches!(denied.read(&mut [0]).await, Ok(0) | Err(_)));
         // 握手许可按入口分离，SS半握手不应占用SOCKS握手许可。
         let (mut other, _) = socks(1, address(target.address), server.address).await;
-        exchange(&mut other, b"independent gate").await;
+        exchange(&mut other, b"independent gate")
+            .await
+            .expect("回显失败：independent gate");
         drop((incomplete, other));
         wait(&server, |s| s.connections == 0).await;
         let mut ss = ss_tcp(&server, target.address).await;
-        exchange(&mut ss, b"gate recovered").await;
+        exchange(&mut ss, b"gate recovered")
+            .await
+            .expect("回显失败：gate recovered");
         drop(ss);
         wait(&server, |s| s.connections == 0).await;
         server.shutdown().await;

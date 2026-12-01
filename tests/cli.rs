@@ -1185,7 +1185,9 @@ mod unix {
             assert_eq!(status, [1, 0]);
             request(&mut stream, 1, tcp.address).await;
             let payload = b"private-business-payload-do-not-log-963";
-            exchange(&mut stream, payload).await;
+            exchange(&mut stream, payload)
+                .await
+                .expect("回显失败：payload");
             let (mut control, status) = login(socks_address, CONFIG_PASSWORD).await;
             assert_eq!(status, [1, 0]);
             let relay = request(&mut control, 3, "0.0.0.0:0".parse().unwrap()).await;

@@ -146,18 +146,24 @@ async fn global_connection_limit_spans_inbounds_and_recovers_after_close() {
     config["limits"]["max_connections"] = 1.into();
     let server = Running::start(config).await;
     let (mut first, _) = socks(1, address(target.address), server.address).await;
-    exchange(&mut first, b"first-slot").await;
+    exchange(&mut first, b"first-slot")
+        .await
+        .expect("回显失败：first-slot");
     wait_stats(&server.stats, |s| s.connections == 1 && s.tcp_flows == 1).await;
 
     let mut denied = TcpStream::connect(server.addresses[1]).await.unwrap();
     closed(&mut denied).await;
     wait_stats(&server.stats, |s| s.rejected >= 1).await;
-    exchange(&mut first, b"incumbent-remains-active").await;
+    exchange(&mut first, b"incumbent-remains-active")
+        .await
+        .expect("回显失败：incumbent-remains-active");
     drop(first);
     wait_stats(&server.stats, empty).await;
 
     let (mut recovered, _) = socks(1, address(target.address), server.addresses[1]).await;
-    exchange(&mut recovered, b"reused-global-slot").await;
+    exchange(&mut recovered, b"reused-global-slot")
+        .await
+        .expect("回显失败：reused-global-slot");
     drop(recovered);
     wait_stats(&server.stats, empty).await;
     server.shutdown().await;
@@ -172,7 +178,9 @@ async fn default_handshake_limits_recover_after_deadline() {
     let server = Running::start(config).await;
     let probe = || async {
         let (mut client, _) = socks(1, address(echo.address), server.address).await;
-        exchange(&mut client, b"available").await;
+        exchange(&mut client, b"available")
+            .await
+            .expect("回显失败：available");
     };
     probe().await;
     wait_stats(&server.stats, empty).await;
@@ -414,7 +422,9 @@ async fn forced_shutdown_closes_live_tcp_and_udp_for_both_protocols() {
     let server = Running::start(config).await;
     let addresses = server.addresses.clone();
     let (mut socks_tcp, _) = socks(1, address(tcp.address), addresses[0]).await;
-    exchange(&mut socks_tcp, b"socks-tcp").await;
+    exchange(&mut socks_tcp, b"socks-tcp")
+        .await
+        .expect("回显失败：socks-tcp");
     let (mut socks_udp, relay) =
         socks(3, address("0.0.0.0:0".parse().unwrap()), addresses[0]).await;
     let datagrams = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -424,7 +434,9 @@ async fn forced_shutdown_closes_live_tcp_and_udp_for_both_protocols() {
         .write_all(&trojan_header(1, address(tcp.address), PASSWORD))
         .await
         .unwrap();
-    exchange(&mut trojan_tcp, b"trojan-tcp").await;
+    exchange(&mut trojan_tcp, b"trojan-tcp")
+        .await
+        .expect("回显失败：trojan-tcp");
     let mut trojan_udp_stream = certificate.connect(addresses[1]).await;
     trojan_udp_stream
         .write_all(&trojan_header(3, address(udp_address), PASSWORD))
@@ -494,7 +506,9 @@ async fn five_second_local_tcp_udp_churn_recovers_slots_and_counts_payload_only(
     while cycles < 3 && started.elapsed() < Duration::from_secs(60) {
         let payload = format!("controlled-cycle-{cycles:05}");
         let (mut stream, _) = socks(1, address(tcp.address), server.address).await;
-        exchange(&mut stream, payload.as_bytes()).await;
+        exchange(&mut stream, payload.as_bytes())
+            .await
+            .expect("回显失败：payload.as_bytes()");
         stream.shutdown().await.unwrap();
         let mut remainder = Vec::new();
         timeout(WAIT, stream.read_to_end(&mut remainder))

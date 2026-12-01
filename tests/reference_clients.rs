@@ -1326,9 +1326,10 @@ impl ClientProcess {
     /// 启动参考客户端并处理「新进程第一次出站会被 reset」。
     ///
     /// `probe` 是一个由服务端正常转发出去的回显目标：
-    /// - `wait` 为真（正向场景）：等到探针目标**真的被连上**才返回；
-    /// - `wait` 为假（负向场景）：凭据本就错误，等不到目标被连上，
-    ///   只发一次请求把「第一次」消耗掉。调用方须在此之后取 rejected 基线。
+    /// - `Some`（正向场景）：等到探针目标**真的被连上**才返回；
+    /// - `None`（负向场景）：凭据本就错误，等不到目标被连上，直接启动；
+    ///   调用方须自行取 rejected 基线。
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         client: &ReferenceClient,
         protocol: Protocol,
@@ -1337,8 +1338,7 @@ impl ClientProcess {
         trust_path: &Path,
         credential: &str,
         fingerprint: &str,
-        probe: &Echo,
-        wait: bool,
+        probe: Option<&Echo>,
     ) -> Result<Self> {
         let process = Self::start_configured(
             client,
@@ -1357,7 +1357,7 @@ impl ClientProcess {
             |command| protocol.configure_command(&client.name, command),
         )
         .await?;
-        if wait {
+        if let Some(probe) = probe {
             process.wait_outbound(probe).await?;
         }
         Ok(process)
@@ -1486,13 +1486,10 @@ impl ClientProcess {
     async fn wait_outbound(&self, probe: &Echo) -> Result<()> {
         let baseline = probe.accepts();
         let deadline = Instant::now() + DEADLINE;
-        let mut last = None;
+        let mut last: Option<anyhow::Error>;
         loop {
-            match socks_connect(self.address, probe.address).await {
-                // CONNECT 被接受但目标尚未收到连接：出站仍在初始化。
-                Ok(()) => last = None,
-                Err(error) => last = Some(error),
-            }
+            // CONNECT 被接受但目标尚未收到连接：出站仍在初始化。
+            last = socks_connect(self.address, probe.address).await.err();
             if probe.accepts() > baseline {
                 return Ok(());
             }
@@ -2214,7 +2211,7 @@ async fn run_scenarios(
         )?;
         let server = Running::start(config).await;
         // 新客户端进程的第一次出站连接会被它自己 reset，因此正向场景等
-        // 真实出站就绪，负向场景消耗掉这一次（之后才取 rejected 基线）。
+        // 真实出站就绪；负向场景凭据本就错误，等不到目标被连上，故不探测。
         let probe = Echo::tcp("127.0.0.1", false).await;
         let mut process = ClientProcess::start(
             client,
@@ -2226,8 +2223,7 @@ async fn run_scenarios(
             // 指纹必须跟随客户端实际信任的那张证书：不信任场景下客户端配的是
             // `unrelated`，若仍传服务端证书指纹就等于绕过该负向用例。
             &certificate_fingerprint(trust),
-            &probe,
-            matches!(scenario, Scenario::Valid),
+            matches!(scenario, Scenario::Valid).then_some(&probe),
         )
         .await?;
         let udp = protocol.udp_supported(&client.name);

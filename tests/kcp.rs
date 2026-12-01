@@ -648,8 +648,9 @@ async fn plaintext_vless_tcp_and_udp_over_legacy_kcp() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"kcp-tcp").await;
-
+    exchange(&mut stream, b"kcp-tcp")
+        .await
+        .expect("回显失败：kcp-tcp");
     let mut packets = Client::connect(server.address, CONV + 1, Wire::legacy())
         .await
         .into_stream();
@@ -684,7 +685,9 @@ async fn tls_vless_over_kcp() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"kcp-tls").await;
+    exchange(&mut stream, b"kcp-tls")
+        .await
+        .expect("回显失败：kcp-tls");
     drop(stream);
     server.shutdown().await;
 }
@@ -706,7 +709,9 @@ async fn srtp_header_and_seeded_aead_are_accepted_but_wrong_keys_are_not() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"seeded").await;
+    exchange(&mut stream, b"seeded")
+        .await
+        .expect("回显失败：seeded");
     drop(stream);
 
     // 错误 seed：服务端无法解包，不会建立会话。
@@ -744,7 +749,7 @@ async fn raw_security_matches_new_xray_default() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"raw").await;
+    exchange(&mut stream, b"raw").await.expect("回显失败：raw");
     drop(stream);
     server.shutdown().await;
 }
@@ -768,12 +773,14 @@ async fn conversations_are_isolated_and_terminate_closes_only_one_session() {
             .await
             .unwrap();
         response(stream).await;
-        exchange(stream, b"conv").await;
+        exchange(stream, b"conv").await.expect("回显失败：conv");
     }
     // 第一条流关闭（发送 Terminate）不影响第二条。
     drop(first);
     sleep(Duration::from_millis(150)).await;
-    exchange(&mut second, b"still-alive").await;
+    exchange(&mut second, b"still-alive")
+        .await
+        .expect("回显失败：still-alive");
     drop(second);
     server.shutdown().await;
 }
@@ -796,7 +803,9 @@ async fn lost_downlink_segment_is_retransmitted() {
         .unwrap();
     response(&mut stream).await;
     let started = Instant::now();
-    exchange(&mut stream, b"retransmitted").await;
+    exchange(&mut stream, b"retransmitted")
+        .await
+        .expect("回显失败：retransmitted");
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "重传应在 3 秒内完成"
@@ -896,7 +905,9 @@ async fn shutdown_ends_sessions_and_releases_udp_port() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"before-stop").await;
+    exchange(&mut stream, b"before-stop")
+        .await
+        .expect("回显失败：efore-stop");
     server.shutdown().await;
     // 服务端停机发送 Terminate，客户端流应看到 EOF。
     let mut trailing = [0u8; 1];

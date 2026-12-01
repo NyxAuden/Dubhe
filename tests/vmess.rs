@@ -876,7 +876,9 @@ async fn shared_global_connections_reject_old_listener_then_recover_after_auth_t
     idle(&server).await;
     let echo = Echo::tcp("127.0.0.1", false).await;
     let (mut old, _) = common::socks(1, common::address(echo.address), server.addresses[1]).await;
-    exchange(&mut old, b"recovered").await;
+    exchange(&mut old, b"recovered")
+        .await
+        .expect("回显失败：recovered");
     drop(old);
     server.shutdown().await;
 }

@@ -11,7 +11,9 @@ async fn documented_examples_check_start_and_transfer() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(socks).await;
     let (mut client, _) = common::socks(1, address(echo.address), server.address).await;
-    exchange(&mut client, b"documented-socks").await;
+    exchange(&mut client, b"documented-socks")
+        .await
+        .expect("回显失败：documented-socks");
     drop(client);
     server.shutdown().await;
     let cert = Certificate::new();
@@ -41,7 +43,9 @@ async fn documented_examples_check_start_and_transfer() {
         .write_all(&trojan_header(1, address(echo.address), PASSWORD))
         .await
         .unwrap();
-    exchange(&mut client, b"documented-trojan").await;
+    exchange(&mut client, b"documented-trojan")
+        .await
+        .expect("回显失败：documented-trojan");
     drop(client);
     server.shutdown().await;
 }

@@ -22,7 +22,9 @@ async fn tcp_is_forwarded_to_the_fixed_target() {
     }]);
     let server = Running::start(config).await;
     let mut stream = TcpStream::connect(server.address).await.unwrap();
-    exchange(&mut stream, b"dokodemo").await;
+    exchange(&mut stream, b"dokodemo")
+        .await
+        .expect("回显失败：dokodemo");
     server.shutdown().await;
 }
 
@@ -93,7 +95,9 @@ async fn tcp_and_udp_can_share_the_listened_port() {
     }]);
     let server = Running::start(config).await;
     let mut stream = TcpStream::connect(server.address).await.unwrap();
-    exchange(&mut stream, b"tcp-half").await;
+    exchange(&mut stream, b"tcp-half")
+        .await
+        .expect("回显失败：tcp-half");
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.send_to(b"udp-half", server.address).await.unwrap();
     let mut buffer = [0u8; 64];

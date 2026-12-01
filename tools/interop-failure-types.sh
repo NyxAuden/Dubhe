@@ -47,7 +47,7 @@ done
 
 {
     echo
-    echo "=== 分型统计（$RUNS 次，$PROTO）==="
+    echo "=== 分型统计（${RUNS} 次，${PROTO}）==="
     for k in "${!COUNT[@]}"; do echo "  $k = ${COUNT[$k]}"; done
     echo "日志: $OUT"
 } | tee -a "$OUT"

@@ -273,7 +273,9 @@ async fn forced_stop_reclaims_udp_socket_and_tcp_flow() {
         .await
         .unwrap();
     response(&mut tcp_stream).await;
-    exchange(&mut tcp_stream, b"live").await;
+    exchange(&mut tcp_stream, b"live")
+        .await
+        .expect("回显失败：live");
     server.shutdown().await;
     closed(&mut stream).await;
     closed(&mut tcp_stream).await;
@@ -298,7 +300,9 @@ async fn ipv6_vless_tcp_and_udp_when_available() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"ipv6").await;
+    exchange(&mut stream, b"ipv6")
+        .await
+        .expect("回显失败：ipv6");
     let mut packets = cert.connect(server.address).await;
     packets
         .write_all(&request(2, udp.address, false))
@@ -327,7 +331,9 @@ async fn vless_example_checks_and_starts_with_test_credentials() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"example").await;
+    exchange(&mut stream, b"example")
+        .await
+        .expect("回显失败：example");
     drop(stream);
     server.shutdown().await;
 }
@@ -350,8 +356,9 @@ async fn plaintext_vless_tcp_and_udp_without_tls() {
         .await
         .unwrap();
     response(&mut stream).await;
-    exchange(&mut stream, b"plain-tcp").await;
-
+    exchange(&mut stream, b"plain-tcp")
+        .await
+        .expect("回显失败：plain-tcp");
     let mut packets = TcpStream::connect(server.address).await.unwrap();
     packets
         .write_all(&request(2, udp.address, false))

@@ -90,9 +90,13 @@ async fn trojan_tcp_coalesced_and_fragmented_header() {
     for byte in trojan_header(1, address(echo.address), PASSWORD) {
         fragmented.write_all(&[byte]).await.unwrap();
     }
-    exchange(&mut fragmented, b"fragmented").await;
+    exchange(&mut fragmented, b"fragmented")
+        .await
+        .expect("fragmented 回显失败");
     let (mut socks_client, _) = socks(1, address(echo.address), server.address).await;
-    exchange(&mut socks_client, b"simultaneous").await;
+    exchange(&mut socks_client, b"simultaneous")
+        .await
+        .expect("simultaneous 回显失败");
     server.shutdown().await;
 }
 
@@ -199,7 +203,9 @@ async fn handshake_limit_timeout_and_recovery() {
     assert!(matches!(result, Ok(0) | Err(_)));
     let echo = Echo::tcp("127.0.0.1", false).await;
     let (mut next, _) = socks(1, address(echo.address), server.address).await;
-    exchange(&mut next, b"recovered").await;
+    exchange(&mut next, b"recovered")
+        .await
+        .expect("recovered 回显失败");
     server.shutdown().await;
 }
 
@@ -236,7 +242,7 @@ async fn ipv6_tcp_udp_when_available() {
     let udp = Echo::udp("[::1]").await;
     let server = Running::start(socks_config()).await;
     let (mut client, _) = socks(1, address(tcp.address), server.address).await;
-    exchange(&mut client, b"ipv6").await;
+    exchange(&mut client, b"ipv6").await.expect("ipv6 回显失败");
     let (_control, relay) = socks(3, address("0.0.0.0:0".parse().unwrap()), server.address).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut packet = vec![0, 0, 0];
