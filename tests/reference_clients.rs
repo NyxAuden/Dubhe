@@ -5,7 +5,9 @@ mod common;
 mod shadowsocks_reference;
 
 use anyhow::{Context, Result, bail, ensure};
-use common::{Certificate, Echo, PASSWORD, Running, address, exchange, socks, socks_config};
+use common::{
+    Certificate, Echo, PASSWORD, Running, address, exchange, socks, socks_config, try_socks,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1606,7 +1608,9 @@ async fn positive_udp_targets(
     );
     let mut associations = Vec::new();
     for _ in 0..association_count {
-        let (control, relay) = socks(3, address("0.0.0.0:0".parse()?), proxy).await;
+        let (control, relay) = try_socks(3, address("0.0.0.0:0".parse()?), proxy)
+            .await
+            .context("UDP 探针的 SOCKS ASSOCIATE 失败")?;
         associations.push((
             control,
             relay_address(relay)?,
@@ -1722,7 +1726,15 @@ async fn positive_traffic_once(
     let payload = [payload.as_bytes(), b"\0\xff"].concat();
     let before_socks = server.stats.snapshot();
     stage("begin: socks connect");
-    let (mut stream, _) = socks(1, address(tcp.address), proxy).await;
+    let (mut stream, _) = try_socks(1, address(tcp.address), proxy)
+        .await
+        .with_context(|| {
+            format!(
+                "SOCKS CONNECT 失败（客户端 {}），内核统计 {:?}",
+                protocol.name(),
+                before_socks
+            )
+        })?;
     let after_socks = server.stats.snapshot();
     snap_stage("socks", &before_socks, &after_socks);
     stage("begin: tcp echo");
@@ -2069,36 +2081,54 @@ async fn shadowtls_wrong_password_falls_back(
     handshake: &TlsHandshakeTarget,
 ) -> Result<Value> {
     let target = TcpListener::bind("127.0.0.1:0").await?;
-    let before = handshake.connections();
-    // 客户端会为这个 TCP 请求完成 SOCKS 握手并尝试内层协议；
-    // 期望在 SOCKS 层就失败或被关闭，绝不产生目标流量。
-    let _ = tcp_denied(proxy, target.local_addr()?).await;
-    // 回落是异步的：等到伪装目标确实被拨号。
-    timeout(DEADLINE, async {
-        while handshake.connections() <= before {
-            sleep(Duration::from_millis(10)).await;
+    // 与 `negative_traffic` 同一竞态：参考客户端可能先回 SOCKS 成功却不向上游
+    // 建连，此时既无回落连接、内核也零记录。只在「服务端全程未参与」时重试；
+    // 一旦服务端参与过，下面的断言必须成立。
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        let before_stats = server.stats.snapshot();
+        let before_conns = handshake.connections();
+        // 客户端会为这个 TCP 请求完成 SOCKS 握手并尝试内层协议；
+        // 期望在 SOCKS 层就失败或被关闭，绝不产生目标流量。
+        let _ = tcp_denied(proxy, target.local_addr()?).await;
+        // 回落是异步的：等到伪装目标确实被拨号。
+        let fell_back = timeout(DEADLINE, async {
+            while handshake.connections() <= before_conns {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let after_stats = server.stats.snapshot();
+        if !fell_back
+            && server_unobserved(&before_stats, &after_stats)
+            && handshake.connections() == before_conns
+            && attempt < ATTEMPTS
+        {
+            eprintln!("[retry] attempt={attempt} 服务端与握手目标均未观察到该连接，重试");
+            continue;
         }
-    })
-    .await
-    .context("错误密码时未观察到到伪装握手目标的回落连接")?;
-    ensure!(
-        timeout(Duration::from_millis(200), target.accept())
-            .await
-            .is_err(),
-        "错误密码仍连接到业务 TCP 目标"
-    );
-    let snapshot = server.stats.snapshot();
-    ensure!(
-        snapshot.uplink == 0 && snapshot.downlink == 0,
-        "错误密码场景产生了项目转发载荷"
-    );
-    Ok(json!({
-        "scenario": "wrong-password",
-        "behavior": "shadowtls v3 fallback to handshake target",
-        "fallback_observed": true,
-        "inner_target_untouched": true,
-        "server_stats": snapshot
-    }))
+        ensure!(fell_back, "错误密码时未观察到到伪装握手目标的回落连接");
+        ensure!(
+            timeout(Duration::from_millis(200), target.accept())
+                .await
+                .is_err(),
+            "错误密码仍连接到业务 TCP 目标"
+        );
+        let snapshot = server.stats.snapshot();
+        ensure!(
+            snapshot.uplink == 0 && snapshot.downlink == 0,
+            "错误密码场景产生了项目转发载荷"
+        );
+        return Ok(json!({
+            "scenario": "wrong-password",
+            "behavior": "shadowtls v3 fallback to handshake target",
+            "fallback_observed": true,
+            "inner_target_untouched": true,
+            "server_stats": snapshot
+        }));
+    }
+    unreachable!("循环必然在末次迭代返回")
 }
 
 async fn run_scenarios(

@@ -260,8 +260,46 @@ sing-box 1.14.4 官方二进制的 naive 出站通过 cgo 调用 Cronet C API，
 一致，可作为交叉印证。
 
 **仍需注意**：这只覆盖 `mihomo_vless_ws_authentication` 一个用例。其余
-4 项 `ConnectionReset`（ShadowTLS、Trojan、TUIC、VMess）未逐一复测，
-不能直接沿用这个结论。
+4 项 `ConnectionReset`（ShadowTLS、Trojan、TUIC、VMess）已按同一方法复测，
+见下节。
+
+#### 4 项「阶段未判明」已定性（2026-12-01）
+
+此前 4 项只报 `tests/common/mod.rs:353` 的 `ConnectionReset` panic，无任何阶段
+标记，故一直「阶段未判明」。原因是测试 helper 会吞掉观测点：
+
+- `common::read_exact` 内部是 `timeout(…).await.unwrap().unwrap()`；
+- `common::socks` 在连接、greeting、CONNECT 应答三处全是 `unwrap`。
+
+只要参考客户端在这些阶段 reset，panic 就会跳过其后的全部观测（服务端统计、
+阶段标记），把「哪一步失败」变成「什么都不知道」。
+
+**先修测试再测**（不是先跑用例）：
+
+- 新增 `common::try_socks`，与 `socks()` 并列，任一阶段失败返回 `io::Result`；
+- `positive_traffic` 的 SOCKS 连接与 `positive_udp_targets` 的 ASSOCIATE
+  改用 `try_socks`，失败时带上内核统计。
+
+修完后复测（VPS，每项 15 次）：
+
+| 用例 | 结果 | 失败形态 |
+|---|---|---|
+| Trojan | **15/15** | — |
+| TUIC | **15/15** | — |
+| VMess | **15/15** | — |
+| ShadowTLS | 13/15 → **15/15** | 见下 |
+
+**Trojan/TUIC/VMess 一次未复现**，此前那轮属于偶发，不能据此判为产品缺陷。
+
+**ShadowTLS 的 2 次失败已经定位到具体场景**：`wrong-password`，`last-stage`
+为 `cleanup … scenario=wrong-password`，内核**零 `connection_closed`**，
+错误为「未观察到到伪装握手目标的回落连接」。即客户端在错密码时没有向上游
+建立连接，回落自然无从发生——与负向场景同一竞态。该用例原无重试，
+现按同一 `server_unobserved` 判据加有界重试后 **15/15**。
+
+**边界**：TUIC 是 QUIC 承载，仍在 SOCKS TCP 入口阶段失败，说明该竞态发生在
+SOCKS 入口而非某条具体承载；但这 3 项的「零复现」只是 15 次样本，
+不等于缺陷不存在。
 
 #### 负向 `rejected` 未观察到的真因（2026-11-30，服务端日志对时间线）
 

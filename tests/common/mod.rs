@@ -382,6 +382,108 @@ pub async fn read_socks_reply<R: AsyncRead + Unpin>(r: &mut R) -> (u8, SocketAdd
     (code, bound)
 }
 
+/// `socks()` 的可失败版本：任一阶段失败都返回错误而不是 panic。
+///
+/// `socks()` 在 `TcpStream::connect`、greeting、CONNECT 应答三处都是 `unwrap`，
+/// 一旦参考客户端在该阶段 reset，panic 会跳过其后的全部观测点（服务端统计、
+/// 阶段标记），使「哪一步失败」无从判断。互通用例需要区分「客户端未就绪」
+/// 与「服务端拒绝」，因此用这个版本。
+pub async fn try_socks(
+    command: u8,
+    target: Vec<u8>,
+    addr: SocketAddr,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let mut s = timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS 连接超时"))??;
+    s.write_all(&[5, 1, 0]).await?;
+    let mut reply = [0; 2];
+    timeout(Duration::from_secs(10), s.read_exact(&mut reply))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS greeting 超时"))??;
+    if reply != [5, 0] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("SOCKS greeting 被拒绝：{reply:?}"),
+        ));
+    }
+    let mut request = vec![5, command, 0];
+    request.extend(target);
+    s.write_all(&request).await?;
+    let head = read_socks_reply_unchecked(&mut s).await?;
+    Ok((s, head))
+}
+
+/// 读 SOCKS5 应答并校验，失败返回错误。
+async fn read_socks_reply_unchecked<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> std::io::Result<SocketAddr> {
+    let mut head = [0u8; 4];
+    timeout(Duration::from_secs(10), r.read_exact(&mut head))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS 应答超时"))??;
+    if head[0] != 5 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "无效 SOCKS 回复版本",
+        ));
+    }
+    let code = head[1];
+    let bound = match head[3] {
+        1 => {
+            let mut b = [0; 4];
+            timeout(Duration::from_secs(10), r.read_exact(&mut b))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS 应答超时")
+                })??;
+            let mut port = [0; 2];
+            r.read_exact(&mut port).await?;
+            SocketAddr::new(std::net::IpAddr::from(b), u16::from_be_bytes(port))
+        }
+        4 => {
+            let mut b = [0; 16];
+            timeout(Duration::from_secs(10), r.read_exact(&mut b))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS 应答超时")
+                })??;
+            let mut port = [0; 2];
+            r.read_exact(&mut port).await?;
+            SocketAddr::new(std::net::IpAddr::from(b), u16::from_be_bytes(port))
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            r.read_exact(&mut length).await?;
+            let mut name = vec![0u8; length[0] as usize];
+            r.read_exact(&mut name).await?;
+            let mut port = [0; 2];
+            r.read_exact(&mut port).await?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "SOCKS 应答使用域名地址（不适用于本测试）：{}:{} code={code}",
+                    String::from_utf8_lossy(&name),
+                    u16::from_be_bytes(port)
+                ),
+            ));
+        }
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SOCKS 应答地址类型无效",
+            ));
+        }
+    };
+    if code != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("SOCKS 拒绝：code={code}"),
+        ));
+    }
+    Ok(bound)
+}
+
 pub async fn socks(command: u8, target: Vec<u8>, addr: SocketAddr) -> (TcpStream, SocketAddr) {
     let mut s = TcpStream::connect(addr).await.unwrap();
     s.write_all(&[5, 1, 0]).await.unwrap();
