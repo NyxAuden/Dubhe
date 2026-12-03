@@ -22,4 +22,12 @@ echo "batch $tag: $(( ${#args[@]} / 2 )) targets"
 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_STRIP=symbols \
 cargo test --locked --no-run --target x86_64-unknown-linux-musl -j 1 \
     "${args[@]}" --message-format=json > "/tmp/art-$tag.jsonl" 2>"/tmp/art-$tag.err"
-echo "cargo_exit=$?"
+cargo_exit=$?
+echo "cargo_exit=$cargo_exit"
+
+# 构建侧留证：把本批每个测试 ELF 的路径与 SHA-256 记下来。
+# Astra 验收指出「没有逐批记录工件 SHA-256，无法证明 78 个套件的执行文件
+# 来自同一棵树」；这一步补上该证据，同时记录源码 HEAD 与工作区是否干净。
+python3 tools/manifest-artifacts.py "/tmp/art-$tag.jsonl" \
+    --out "/tmp/manifest-$tag.tsv" --cargo-exit "$cargo_exit" 2>/dev/null \
+    || echo "manifest 生成失败（不阻塞构建）"
