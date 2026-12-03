@@ -148,7 +148,8 @@
 
 - **多核**、p99 延迟与握手率、并发连接数上限（单流与 8 并发 WAN 数据见
   `throughput-baseline.md`，但均为 1 vCPU）
-- 超过 2 小时的稳定性（72h soak 进行中，未完成）
+- **超过 47 小时**的稳定性（47h soak 已完成：16.5 万连接零失败、RSS/FD 无泄漏、
+  SIGTERM 200 ms 优雅退出；**未达成 72h**，见 `throughput-baseline.md` 的说明）
 - 其他协议与承载（WAN 下已测 VLESS/Trojan/SS2022/Reality/AnyTLS/HY2/TUIC，
   但**竞品服务端只对比了 VLESS**）
 - ARM64 当前候选、glibc 工件、Windows、macOS x86_64
