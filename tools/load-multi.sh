@@ -1,14 +1,14 @@
 #!/bin/bash
 # 多并发 + 多协议的负载生成器。
 #
-# 用法：load-multi.sh <socks端口> <并发数> <持续秒数> <标签>
+# 用法：load-multi.sh <socks端口> <并发数> <持续秒数> <标签> <下载URL>
 # 会在后台起 N 个 curl 循环下载，持续指定时间，输出统计。
 set -u
 PORT=$1
 CONC=$2
 DUR=$3
 TAG=$4
-URL="http://127.0.0.1:45003/big.bin"
+URL=${5:?需要下载 URL}
 
 END=$(( $(date +%s) + DUR ))
 pids=()

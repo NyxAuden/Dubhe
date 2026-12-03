@@ -1,13 +1,13 @@
 #!/bin/bash
 # 对比三家服务端在同负载下的资源开销。
 #
-# 用法：cmp-res.sh <客户端socks端口> <标签> <轮数>
-# 每次跑 100 MiB 下载 N 轮，采样服务端进程的 RSS/FD/线程/CPU。
+# 用法：cmp-res.sh <客户端socks端口> <标签> <轮数> <下载URL>
+# 每次下载 N 轮，采样服务端进程的 RSS/FD/线程/CPU。
 set -u
 CPORT=$1
 TAG=$2
 ROUNDS=${3:-3}
-URL="http://191.96.243.71:45003/big.bin"
+URL=${4:?需要下载 URL，例如 http://<服务端>:45003/big.bin}
 
 # 服务端进程 PID：按端口反查（各自监听的入站端口）
 find_pid_by_port() {

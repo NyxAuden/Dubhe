@@ -4,16 +4,17 @@
 # 采集：RSS、FD、线程数、CPU 时间、内核侧 stats（conns/tcp_flows/uplink/downlink）
 # 同时由调用方施压（如下载大文件）。
 #
-# 用法：watch-res.sh <秒> <输出文件>
+# 用法：watch-res.sh <秒> <输出文件> [入站端口] [API地址] [API令牌]
 set -u
 DUR=${1:-60}
 OUT=${2:-/var/tmp/wan/res.csv}
 
-PID=$(ss -lntp 2>/dev/null | grep 45443 | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+PORT=${3:-45443}
+PID=$(ss -lntp 2>/dev/null | grep ":$PORT " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
 [ -z "$PID" ] && { echo "dubhe not running" >&2; exit 1; }
 
-TOKEN="wan-test-token-0123456789"
-API="http://127.0.0.1:39299/stats"
+TOKEN=${5:-wan-test-token-0123456789}
+API="${4:-http://127.0.0.1:39299}/stats"
 
 echo "t_sec,rss_kb,fds,threads,cpu_ticks,conns,tcp_flows,uplink,downlink" > "$OUT"
 START=$(date +%s)
