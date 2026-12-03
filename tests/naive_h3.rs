@@ -17,9 +17,9 @@ type Bidi = <Quic as h3::quic::OpenStreams<Bytes>>::BidiStream;
 type Stream = h3::client::RequestStream<Bidi, Bytes>;
 const WAIT: Duration = Duration::from_secs(3);
 fn config(cert: &Certificate) -> Value {
-    json!({"version":1,
+    json!({"version":2,
     "inbounds":[{"type":"naive","tag":"naive","listen":"127.0.0.1:0","h3":true,
-        "users":[{"name":"u","password":"p"}],"certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+        "users":[{"name":"u","password":"p"}],"security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
     "outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},
     "limits":{"shutdown_timeout_ms":500,"handshake_timeout_ms":500}})
 }

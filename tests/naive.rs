@@ -10,14 +10,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn config(cert: &Certificate) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "naive",
             "tag": "naive",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": "p"}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}

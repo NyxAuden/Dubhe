@@ -27,29 +27,27 @@ use crate::{
     forward::{Context, UdpRelay, dial_udp_relay},
     route::ProxyOutbound,
     session::{Host, Target},
+    sniff::{MAX_SNIFF, Sniffed, http_host, tls_server_name},
     telemetry::Gauge,
-    transport::sniff::{MAX_SNIFF, Sniffed, http_host, tls_server_name},
 };
 
 pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<Inbound>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     deadline: Instant,
 ) -> io::Result<()> {
-    let (tag, target) = match &*config {
-        Inbound::DokodemoDoor {
-            tag, address, port, ..
-        } => {
+    let (tag, target) = match &config.spec {
+        crate::config::InboundSpec::DokodemoDoor(dokodemo) => {
             let target = crate::config::DokodemoDoor {
-                address: address.clone(),
-                port: *port,
+                address: dokodemo.address.clone(),
+                port: dokodemo.port,
                 network: "tcp".to_owned(),
                 sniffing: None,
             }
             .target();
-            (tag.clone(), target)
+            (config.tag.clone(), target)
         }
         _ => return Err(io::Error::other("入口不是 dokodemo-door")),
     };
@@ -57,10 +55,8 @@ pub(crate) async fn serve(
     // 嗅探按 dest_override 改写目标域名（端口不变），与 Xray 的 destOverride
     // 语义一致；它只看首包，不消费业务字节。
     let mut target = target;
-    if let Inbound::DokodemoDoor {
-        sniffing: Some(sniffing),
-        ..
-    } = &*config
+    if let crate::config::InboundSpec::DokodemoDoor(dokodemo) = &config.spec
+        && let Some(sniffing) = &dokodemo.sniffing
         && sniffing.enabled
         && matches!(target.host, Host::Ip(_))
         && let Some(domain) = sniff_server_name(&stream, deadline, &sniffing.dest_override).await
@@ -150,18 +146,16 @@ pub(crate) async fn serve_udp(
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
-    let (tag, target) = match &*config {
-        Inbound::DokodemoDoor {
-            tag, address, port, ..
-        } => {
+    let (tag, target) = match &config.spec {
+        crate::config::InboundSpec::DokodemoDoor(dokodemo) => {
             let target = crate::config::DokodemoDoor {
-                address: address.clone(),
-                port: *port,
+                address: dokodemo.address.clone(),
+                port: dokodemo.port,
                 network: "udp".to_owned(),
                 sniffing: None,
             }
             .target();
-            (tag.clone(), target)
+            (config.tag.clone(), target)
         }
         _ => return Err(io::Error::other("入口不是 dokodemo-door")),
     };
@@ -351,7 +345,7 @@ enum Upstream {
 
 async fn direct_socket(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(crate::udp::wildcard(address.ip())).await?;
-    crate::udp::shadowsocks::prepare_buffers(&socket)?;
+    crate::util::prepare_udp_buffers(&socket)?;
     socket.connect(address).await?;
     Ok(socket)
 }

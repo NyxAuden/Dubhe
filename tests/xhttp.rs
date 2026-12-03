@@ -18,15 +18,15 @@ const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 fn config(mode: &str) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-xhttp",
+            "type": "vless",
             "tag": "xh",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "xudp": false,
             "allow_insecure_transport": true,
-            "xhttp": {"path": "/GunService/Tun", "mode": mode}
+            "transport": {"type": "xhttp", "path": "/GunService/Tun", "mode": mode}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -493,7 +493,7 @@ async fn wrong_path_and_oversized_padding_are_rejected() {
 
     // 配置 Host 后，不匹配的 Host 必须拒绝；响应与错误路径一致（404），不泄露匹配细节。
     let mut value = config("auto");
-    value["inbounds"][0]["xhttp"]["host"] = json!("example.com");
+    value["inbounds"][0]["transport"]["host"] = json!("example.com");
     let running = Running::start(value).await;
     let response = post(&running, "/GunService/Tun/h/0", &body).await;
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
@@ -607,7 +607,7 @@ async fn h2_stream_can_authenticate_after_the_connection_deadline() {
 async fn custom_headers_and_cookie_session_are_supported() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let mut value = config("auto");
-    value["inbounds"][0]["xhttp"]["headers"] = json!({"x-custom": "yes"});
+    value["inbounds"][0]["transport"]["headers"] = json!({"x-custom": "yes"});
     let running = Running::start(value).await;
 
     let mut body = vless_request(echo.address);
@@ -641,14 +641,14 @@ async fn custom_headers_and_cookie_session_are_supported() {
 
 fn trojan_config() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "trojan-xhttp",
+            "type": "trojan",
             "tag": "xt",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": "secret"}],
             "allow_insecure_transport": true,
-            "xhttp": {"path": "/GunService/Tun", "mode": "auto"}
+            "transport": {"type": "xhttp", "path": "/GunService/Tun", "mode": "auto"}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -847,17 +847,20 @@ async fn stream_up_keeps_downlink_open_after_upload_end() {
 
 fn vmess_config(cert: &common::Certificate) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vmess-xhttp",
+            "type": "vmess",
             "tag": "vx",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": vmess_client::UUID}],
-            "xhttp": {"path": "/GunService/Tun", "mode": "auto"},
+            "transport": {"type": "xhttp", "path": "/GunService/Tun", "mode": "auto"},
             "allow_insecure_body": true,
             "allow_authenticated_length": true,
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -1017,9 +1020,10 @@ async fn sessions_are_isolated() {
     }
 }
 
-fn tuned_config(xhttp: Value, limits: Value) -> Value {
+fn tuned_config(mut xhttp: Value, limits: Value) -> Value {
+    xhttp["type"] = json!("xhttp");
     let mut value = config("auto");
-    value["inbounds"][0]["xhttp"] = xhttp;
+    value["inbounds"][0]["transport"] = xhttp;
     value["limits"] = limits;
     value
 }
@@ -1099,8 +1103,11 @@ async fn tls_h2_stream_one_relays() {
     let cert = common::Certificate::new();
     let mut value = config("auto");
     value["inbounds"][0]["allow_insecure_transport"] = json!(false);
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     let tls = cert.connect_alpn(running.address, &[b"h2"]).await;
     let (mut client, connection) = h2::client::handshake(tls).await.unwrap();
@@ -1179,8 +1186,11 @@ async fn tls_xhttp_rejects_unoffered_alpn() {
     let cert = common::Certificate::new();
     let mut value = config("auto");
     value["inbounds"][0]["allow_insecure_transport"] = json!(false);
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     assert!(
         cert.try_connect_alpn(running.address, &[b"nope"])
@@ -1223,7 +1233,7 @@ async fn explicit_packet_up_mode_accepts_downlink_get_without_sequence() {
 async fn h2c_stream_up_and_custom_headers_relay() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let mut value = config("stream-up");
-    value["inbounds"][0]["xhttp"]["headers"] = json!({"x-custom": "h2-yes"});
+    value["inbounds"][0]["transport"]["headers"] = json!({"x-custom": "h2-yes"});
     let running = Running::start(value).await;
     let (mut client, connection) = h2::client::handshake(connect(&running).await)
         .await
@@ -1302,17 +1312,20 @@ async fn vmess_tls_h2_stream_one_relays_tcp() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let cert = common::Certificate::new();
     let value = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vmess-xhttp",
+            "type": "vmess",
             "tag": "xh",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": vmess_client::UUID}],
             "allow_insecure_body": true,
             "allow_authenticated_length": true,
-            "xhttp": {"path": "/GunService/Tun", "mode": "auto"},
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "transport": {"type": "xhttp", "path": "/GunService/Tun", "mode": "auto"},
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -1378,9 +1391,12 @@ async fn vmess_tls_h2_stream_one_relays_tcp() {
 fn h3_config(cert: &common::Certificate, mode: &str) -> Value {
     let mut value = config(mode);
     value["inbounds"][0]["allow_insecure_transport"] = json!(false);
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
-    value["inbounds"][0]["xhttp"]["h3"] = json!(true);
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
+    value["inbounds"][0]["transport"]["h3"] = json!(true);
     value
 }
 
@@ -1958,13 +1974,15 @@ fn xray_extra_conflicts_with_top_level_are_rejected() {
 
     // 完整 Config 嵌套路径同样拒绝，而不只是单独反序列化 Xhttp。
     let mut value = config("auto");
-    value["inbounds"][0]["xhttp"] = json!({
+    value["inbounds"][0]["transport"] = json!({
+        "type": "xhttp",
         "path": "/GunService/Tun",
         "x_padding": {"from": 100, "to": 200},
         "extra": {"xPaddingBytes": "64-64"}
     });
     assert!(dubhe::Config::from_json(&value.to_string()).is_err());
-    value["inbounds"][0]["xhttp"] = json!({
+    value["inbounds"][0]["transport"] = json!({
+        "type": "xhttp",
         "path": "/GunService/Tun",
         "extra": {"downloadSettings": {}}
     });

@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 const WAIT: Duration = Duration::from_secs(4);
 const MAGIC: &str = "sp.v2.udp-over-tcp.arpa:0";
 fn config(cert: &Certificate, padding: bool) -> Value {
-    json!({"version":1,
+    json!({"version":2,
         "inbounds":[{"type":"naive","tag":"up","listen":"127.0.0.1:0","h1_padding":padding,
-            "users":[{"name":"u","password":"p"}],"certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+            "users":[{"name":"u","password":"p"}],"security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},
         "limits":{"shutdown_timeout_ms":300,"handshake_timeout_ms":800,"dial_timeout_ms":800}})
 }
@@ -364,7 +364,7 @@ async fn raw_h1_http_and_mixed_still_reject_uot_zero_port_without_creating_assoc
     assert_eq!(raw.stats.snapshot().udp_associations, 0);
     raw.shutdown().await;
     for kind in ["http", "mixed"] {
-        let value = json!({"version":1,"inbounds":[{"type":kind,"tag":"up","listen":"127.0.0.1:0","users":[{"name":"u","password":"p"}]}],
+        let value = json!({"version":2,"inbounds":[{"type":kind,"tag":"up","listen":"127.0.0.1:0","users":[{"name":"u","password":"p"}]}],
             "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}});
         let up = Running::start(value).await;
         let mut wire = tokio::net::TcpStream::connect(up.address).await.unwrap();
@@ -407,10 +407,10 @@ async fn truncated_padding_closes_target_without_leaking_partial_business() {
 async fn production_h1_outbound_to_padded_inbound_tcp_and_uot_two_targets() {
     let cert = Certificate::new();
     let up = Running::start(config(&cert, true)).await;
-    let down=Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+    let down=Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"naive","tag":"up","endpoint":up.address.to_string(),"username":"u","password":"p",
-            "tls":{"ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
-            "naive":{"http_version":"1.1","h1_padding":true,"udp_over_tcp":true}}],"route":{"default":"up"},"limits":{"shutdown_timeout_ms":300}})).await;
+            "security":{"type":"tls","ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
+            "http_version":"1.1","h1_padding":true,"udp_over_tcp":true}],"route":{"default":"up"},"limits":{"shutdown_timeout_ms":300}})).await;
     let echo = Echo::tcp("127.0.0.1", true).await;
     let (mut stream, _) = common::socks(1, common::address(echo.address), down.address).await;
     stream.write_all(b"production").await.unwrap();

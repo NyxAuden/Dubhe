@@ -11,18 +11,18 @@ use tokio::{
 };
 const WAIT: Duration = Duration::from_secs(4);
 fn upstream(cert: &Certificate) -> Value {
-    json!({"version":1,"inbounds":[{"type":"naive","tag":"naive","listen":"127.0.0.1:0","h3":true,"users":[{"name":"test-user","password":"test-password"}],
-        "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+    json!({"version":2,"inbounds":[{"type":"naive","tag":"naive","listen":"127.0.0.1:0","h3":true,"users":[{"name":"test-user","password":"test-password"}],
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},
         "limits":{"shutdown_timeout_ms":400,"handshake_timeout_ms":1000,"dial_timeout_ms":1000}})
 }
 fn proxy(cert: &Certificate, address: SocketAddr, version: &str, udp: bool) -> Value {
     json!({"type":"naive","tag":"up","endpoint":address.to_string(),"username":"test-user","password":"test-password",
-        "tls":{"ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
-        "naive":{"http_version":version,"h1_padding":version=="1.1" && udp,"udp_over_tcp":udp,"extra_headers":{"x-test":"extra-value"}}})
+        "security":{"type":"tls","ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
+        "http_version":version,"h1_padding":version=="1.1" && udp,"udp_over_tcp":udp,"extra_headers":{"x-test":"extra-value"}})
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],
         "route":{"default":"up"},"limits":{"shutdown_timeout_ms":400,"dial_timeout_ms":1200,"handshake_timeout_ms":1200}})
 }
 async fn associate(address: SocketAddr) -> (TcpStream, UdpSocket) {
@@ -66,7 +66,7 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
     }
     for (padding, udp) in [(false, false), (true, false), (true, true)] {
         let mut value = downstream(proxy(&cert, address, "1.1", udp));
-        value["outbounds"][0]["naive"]["h1_padding"] = json!(padding);
+        value["outbounds"][0]["h1_padding"] = json!(padding);
         let config = Config::from_json(&value.to_string()).unwrap();
         Config::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
         let debug = format!("{:?}", config.outbounds);
@@ -75,11 +75,11 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
     }
     for version in ["2", "3"] {
         let mut value = downstream(proxy(&cert, address, version, false));
-        value["outbounds"][0]["naive"]["h1_padding"] = json!(true);
+        value["outbounds"][0]["h1_padding"] = json!(true);
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     let mut invalid = downstream(proxy(&cert, address, "1.1", true));
-    invalid["outbounds"][0]["naive"]["h1_padding"] = json!(false);
+    invalid["outbounds"][0]["h1_padding"] = json!(false);
     assert!(Config::from_json(&invalid.to_string()).is_err());
     for example in [
         include_str!("../examples/naive-h1-outbound.json"),
@@ -89,16 +89,23 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
         Config::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
     }
     let mut value = downstream(proxy(&cert, address, "2", false));
-    value["outbounds"][0]["naive"] = json!({});
+    for key in [
+        "http_version",
+        "h1_padding",
+        "udp_over_tcp",
+        "extra_headers",
+    ] {
+        value["outbounds"][0].as_object_mut().unwrap().remove(key);
+    }
     let config = Config::from_json(&value.to_string()).unwrap();
-    assert_eq!(
-        config.outbounds[0].naive.as_ref().unwrap().http_version,
-        dubhe::config::NaiveHttpVersion::H2
-    );
-    assert!(!config.outbounds[0].naive.as_ref().unwrap().udp_over_tcp);
+    let dubhe::config::OutboundSpec::Naive(naive) = &config.outbounds[0].spec else {
+        panic!("expected naive outbound");
+    };
+    assert_eq!(naive.http_version, dubhe::config::NaiveHttpVersion::H2);
+    assert!(!naive.udp_over_tcp);
     for invalid in [json!("1"), json!("auto"), json!(2)] {
         let mut value = value.clone();
-        value["outbounds"][0]["naive"]["http_version"] = invalid;
+        value["outbounds"][0]["http_version"] = invalid;
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     for name in [
@@ -112,15 +119,15 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
         "-force-quic",
     ] {
         let mut value = value.clone();
-        value["outbounds"][0]["naive"]["extra_headers"] = json!({name:"bad"});
+        value["outbounds"][0]["extra_headers"] = json!({name:"bad"});
         assert!(Config::from_json(&value.to_string()).is_err(), "{name}");
     }
     for text in ["injected\r\nx: y", "control\0value", "x\u{7f}y"] {
         let mut value = value.clone();
-        value["outbounds"][0]["naive"]["extra_headers"] = json!({"x-test":text});
+        value["outbounds"][0]["extra_headers"] = json!({"x-test":text});
         assert!(Config::from_json(&value.to_string()).is_err());
     }
-    for field in ["tls", "username", "password", "naive"] {
+    for field in ["security", "username", "password"] {
         let mut value = value.clone();
         value["outbounds"][0].as_object_mut().unwrap().remove(field);
         assert!(Config::from_json(&value.to_string()).is_err(), "{field}");
@@ -130,7 +137,7 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
     assert!(Config::from_json(&invalid.to_string()).is_err());
     for (field, contents) in [
         ("snell", json!({"psk":"x","version":4})),
-        ("udp_over_tcp", json!(true)),
+        ("naive", json!({})),
         ("transport", json!({"type":"ws"})),
     ] {
         let mut value = value.clone();
@@ -138,12 +145,13 @@ fn strict_configuration_defaults_redaction_header_bounds_and_protocol_combinatio
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     let mut invalid = value.clone();
-    invalid["outbounds"][0]["naive"]["extra_headers"] = json!({"x-test":"x".repeat(2049)});
+    invalid["outbounds"][0]["extra_headers"] = json!({"x-test":"x".repeat(2049)});
     assert!(Config::from_json(&invalid.to_string()).is_err());
     let mut invalid = value.clone();
-    invalid["outbounds"][0]["naive"]["extra_headers"] = json!({"x-test":"a","X-Test":"b"});
+    invalid["outbounds"][0]["extra_headers"] = json!({"x-test":"a","X-Test":"b"});
     assert!(Config::from_json(&invalid.to_string()).is_err());
     let mut invalid = value;
+    invalid["outbounds"][0]["http_version"] = json!("2");
     invalid["outbounds"][0]["type"] = json!("http");
     assert!(Config::from_json(&invalid.to_string()).is_err());
 }
@@ -272,7 +280,7 @@ async fn wrong_identity_ca_and_root_reject_produce_no_target_traffic() {
         for wrong_ca in [false, true] {
             let mut out = proxy(&cert, up.address, version, true);
             if wrong_ca {
-                out["tls"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
+                out["security"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
             } else {
                 out["password"] = json!("wrong-password");
             }
@@ -367,7 +375,7 @@ async fn udp_disabled_is_rejected_without_opening_naive_connection() {
 async fn h1_h2_chain_either_side_works_and_h3_chain_is_rejected() {
     let cert = Certificate::new();
     let up = Running::start(upstream(&cert)).await;
-    let socks=Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":400}})).await;
+    let socks=Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":400}})).await;
     for (version, last) in [("1.1", true), ("1.1", false), ("2", true), ("2", false)] {
         let mut naive = proxy(&cert, up.address, version, false);
         naive["tag"] = json!(if last { "up" } else { "first" });
@@ -391,7 +399,7 @@ async fn h1_h2_chain_either_side_works_and_h3_chain_is_rejected() {
         assert_eq!(&reply, b"chain");
         drop(stream);
         down.shutdown().await;
-        value["outbounds"][0]["naive"]["http_version"] = json!("3");
+        value["outbounds"][0]["http_version"] = json!("3");
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     socks.shutdown().await;

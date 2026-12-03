@@ -26,19 +26,22 @@ struct Hunk {
 
 fn config(cert: Option<&Certificate>, multi_path: Option<&str>) -> Value {
     let mut value = socks_config();
-    let mut grpc = json!({"path":"/GunService/Tun"});
+    let mut grpc = json!({"type":"grpc","path":"/GunService/Tun"});
     if let Some(multi) = multi_path {
         grpc["multi_path"] = json!(multi);
     }
     let mut inbound = json!({
-        "type":"vless-grpc", "tag":"grpc", "listen":"127.0.0.1:0",
-        "grpc": grpc,
+        "type":"vless", "tag":"grpc", "listen":"127.0.0.1:0",
+        "transport": grpc,
         "users":[{"name":"one","uuid":UUID_ONE}],
         "xudp": true
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else {
         inbound["allow_insecure_transport"] = json!(true);
     }
@@ -443,11 +446,12 @@ async fn multi_hunk_path_is_accepted_when_configured() {
 }
 
 fn grpc_inbound(kind: &str, cert: Option<&Certificate>) -> Value {
+    let base = kind.strip_suffix("-grpc").unwrap_or(kind);
     let mut inbound = json!({
-        "type": kind,
+        "type": base,
         "tag": "grpc",
         "listen": "127.0.0.1:0",
-        "grpc": {"path": "/GunService/Tun"}
+        "transport": {"type": "grpc", "path": "/GunService/Tun"}
     });
     match kind {
         "trojan-grpc" => {
@@ -459,8 +463,11 @@ fn grpc_inbound(kind: &str, cert: Option<&Certificate>) -> Value {
         _ => unreachable!(),
     }
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else {
         inbound["allow_insecure_transport"] = json!(true);
     }
@@ -1685,7 +1692,7 @@ async fn grpc_authentication_failure_never_emits_ok_trailers() {
 
 fn grpc_outbound_config(transport: Value) -> bool {
     let value = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
         "outbounds": [{
             "type":"vless","tag":"up","endpoint":"127.0.0.1:443","uuid":UUID_ONE,

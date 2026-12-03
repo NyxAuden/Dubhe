@@ -20,14 +20,15 @@ const TAIL: &[u8] = b"same-target-after-template\0\xff";
 fn config(target: SocketAddr, mldsa: bool) -> Value {
     let mut value = socks_config();
     value["limits"]["handshake_timeout_ms"] = json!(1000);
-    value["inbounds"] = json!([{"type":"vless-reality","tag":"reality","listen":"127.0.0.1:0",
+    value["inbounds"] = json!([{"type":"vless","tag":"reality","listen":"127.0.0.1:0",
         "users":[{"name":"alice","uuid":peer::UUID}],
-        "reality":{"target":{"host":target.ip().to_string(),"port":target.port()},
+        "security":{"type":"reality","target":{"host":target.ip().to_string(),"port":target.port()},
             "private_key":URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),
             "server_names":["localhost"],"short_ids":["8172635445362718"],
             "fallback_idle_timeout_ms":1000,"fallback_max_duration_ms":3000}}]);
     if mldsa {
-        value["inbounds"][0]["reality"]["mldsa65_seed"] = json!(URL_SAFE_NO_PAD.encode([0x42; 32]));
+        value["inbounds"][0]["security"]["mldsa65_seed"] =
+            json!(URL_SAFE_NO_PAD.encode([0x42; 32]));
     }
     value
 }

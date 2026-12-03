@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "trojan-httpupgrade",
+      "type": "trojan",
       "tag": "trojan-httpupgrade-in",
       "listen": "127.0.0.1:10445",
       "users": [
@@ -12,7 +12,8 @@
         }
       ],
       "allow_insecure_transport": true,
-      "httpupgrade": {
+      "transport": {
+        "type": "httpupgrade",
         "path": "/proxy"
       }
     }

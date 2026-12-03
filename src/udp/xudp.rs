@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::Network;
 use crate::{
     protocol::xudp::{self as wire, Frame, Status},
     telemetry::Guard,
@@ -283,7 +284,7 @@ mod tests {
     fn context() -> Arc<Context> {
         let config = Config::from_json(
             &serde_json::json!({
-                "version":1,"inbounds":[{"type":"socks5","tag":"test","listen":"127.0.0.1:0"}],
+                "version":2,"inbounds":[{"type":"socks5","tag":"test","listen":"127.0.0.1:0"}],
                 "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
                 "limits":{"udp_queue_bytes":4,"udp_queue_packets":1}
             })

@@ -1,27 +1,37 @@
 //! 独立服务端内核：协议处理与共享运行机制分离。
 mod admin;
-pub mod apply;
+pub(crate) use dubhe_core::admission;
+pub use dubhe_core::apply;
 pub mod config;
-pub(crate) mod connections;
+pub(crate) use dubhe_core::connections;
+#[cfg(feature = "tools")]
 pub mod convert;
 pub mod dns;
+#[cfg(feature = "tools")]
 pub mod export;
+pub use dubhe_core::extensions;
+#[cfg(any(feature = "vless", feature = "trojan"))]
 mod fallback;
 pub mod forward;
-pub mod geo;
+#[cfg(feature = "geo")]
+pub use dubhe_geo as geo;
+#[cfg(any(feature = "vless", feature = "vmess"))]
 pub(crate) mod mux;
 pub mod outbound;
+pub(crate) mod plugin;
 pub mod protocol;
+#[cfg(any(feature = "vless", feature = "vmess"))]
 pub(crate) mod reverse;
 pub mod route;
 pub mod runtime;
-pub mod session;
-pub(crate) mod sync;
-pub mod telemetry;
-pub mod tls;
+pub use dubhe_core::session;
+pub(crate) mod sniff;
+pub(crate) use dubhe_core::sync;
+pub use dubhe_core::telemetry;
+pub use dubhe_tls as tls;
 pub(crate) mod transport;
 pub mod udp;
-pub(crate) mod util;
+pub(crate) use dubhe_core::util;
 
 pub use config::Config;
 pub use runtime::Server;

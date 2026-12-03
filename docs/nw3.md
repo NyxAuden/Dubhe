@@ -42,17 +42,20 @@ NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装与转发逻辑**直接�
 
 ## NW3 Egress 出口服务
 
-Egress 是 Nowhere 的另一类独立服务：**没有本地监听**，主动连接远端 Portal、以共享密钥注册为可用出口，然后把 Portal 分配的目标连接直接拨出。它不是入站，因此放在配置顶层：
+Egress 是 Nowhere 的另一类独立服务：**没有本地监听**，主动连接远端 Portal、以共享密钥注册为可用出口，然后把 Portal 分配的目标连接直接拨出。它不是入站，因此在顶层 `services` 中以 `type: "nw3_egress"` 声明：
 
 ```json
 {
-  "nw3_egress": {
-    "tag": "nw3-exit",
-    "endpoint": "portal.example.com:443",
-    "key": "0123456789abcdef0123456789abcdef",
-    "sni": "portal.example.com",
-    "morph": true
-  }
+  "services": [
+    {
+      "type": "nw3_egress",
+      "tag": "nw3-exit",
+      "endpoint": "portal.example.com:443",
+      "key": "0123456789abcdef0123456789abcdef",
+      "sni": "portal.example.com",
+      "morph": true
+    }
+  ]
 }
 ```
 

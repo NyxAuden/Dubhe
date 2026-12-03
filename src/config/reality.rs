@@ -1,205 +1,12 @@
-//! REALITY 的严格配置与纯本地密钥导入；此模块不执行 DNS 或网络 IO。
-use std::{collections::HashSet, net::IpAddr};
-
-use anyhow::{Result, anyhow, ensure};
-use aws_lc_rs::agreement::{PrivateKey, X25519};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Deserializer, Serialize};
-
-use super::Secret;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RealityTarget {
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Reality {
-    pub target: RealityTarget,
-    pub private_key: Secret,
-    pub server_names: Vec<String>,
-    pub short_ids: Vec<Secret>,
-    #[serde(default = "default_window")]
-    pub max_time_diff_ms: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub min_client_version: Option<[u8; 3]>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub max_client_version: Option<[u8; 3]>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub mldsa65_seed: Option<Secret>,
-    #[serde(default = "default_idle")]
-    pub fallback_idle_timeout_ms: u64,
-    #[serde(default = "default_duration")]
-    pub fallback_max_duration_ms: u64,
-}
-
-const fn default_window() -> u64 {
-    120_000
-}
-const fn default_idle() -> u64 {
-    10_000
-}
-const fn default_duration() -> u64 {
-    60_000
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-// 不派生 Debug，防止把导入密钥、shortID 或种子带入上层日志。
-pub(crate) struct PreparedReality {
-    pub static_private: PrivateKey,
-    pub public_key: [u8; 32],
-    pub short_ids: Vec<[u8; 8]>,
-    pub mldsa65_seed: Option<[u8; 32]>,
-}
-
-fn decode_key(value: &str) -> Result<[u8; 32]> {
-    ensure!(value.len() == 43, "REALITY 密钥编码或长度无效");
-    let decoded = URL_SAFE_NO_PAD
-        .decode(value)
-        .map_err(|_| anyhow!("REALITY 密钥编码或长度无效"))?;
-    ensure!(
-        URL_SAFE_NO_PAD.encode(&decoded) == value,
-        "REALITY 密钥编码或长度无效"
-    );
-    decoded
-        .try_into()
-        .map_err(|_| anyhow!("REALITY 密钥编码或长度无效"))
-}
-
-fn dns_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 253
-        && value.is_ascii()
-        && value
-            .strip_suffix('.')
-            .unwrap_or(value)
-            .split('.')
-            .all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-}
-
-fn short_id(value: &str) -> Result<[u8; 8]> {
-    ensure!(
-        value.len() <= 16 && value.len().is_multiple_of(2),
-        "REALITY short_ids 格式无效"
-    );
-    let mut decoded = [0; 8];
-    for (slot, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-        let hex = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        };
-        *slot = (hex(pair[0]).ok_or_else(|| anyhow!("REALITY short_ids 格式无效"))? << 4)
-            | hex(pair[1]).ok_or_else(|| anyhow!("REALITY short_ids 格式无效"))?;
-    }
-    Ok(decoded)
-}
-
-impl Reality {
-    pub(crate) fn prepare(&self) -> Result<PreparedReality> {
-        ensure!(self.target.port != 0, "REALITY target.port 必须非零");
-        ensure!(
-            self.target.host.parse::<IpAddr>().is_ok() || dns_name(&self.target.host),
-            "REALITY target.host 必须为 IP 或 ASCII 域名"
-        );
-        ensure!(
-            (1..=64).contains(&self.server_names.len()),
-            "REALITY server_names 数量必须在1到64之间"
-        );
-        let mut names = HashSet::new();
-        for name in &self.server_names {
-            ensure!(
-                dns_name(name) && name.parse::<IpAddr>().is_err(),
-                "REALITY server_names 必须为 ASCII DNS 名"
-            );
-            ensure!(names.insert(name), "REALITY server_names 重复");
-        }
-        ensure!(
-            (1..=256).contains(&self.short_ids.len()),
-            "REALITY short_ids 数量必须在1到256之间"
-        );
-        let mut unique_ids = HashSet::new();
-        let mut short_ids = Vec::with_capacity(self.short_ids.len());
-        for value in &self.short_ids {
-            let id = short_id(&value.0)?;
-            ensure!(unique_ids.insert(id), "REALITY short_ids 规范化后重复");
-            short_ids.push(id);
-        }
-        ensure!(
-            (1..=600_000).contains(&self.max_time_diff_ms),
-            "REALITY max_time_diff_ms 必须在1到600000之间"
-        );
-        ensure!(
-            (1..=60_000).contains(&self.fallback_idle_timeout_ms),
-            "REALITY fallback_idle_timeout_ms 必须在1到60000之间"
-        );
-        ensure!(
-            (1..=300_000).contains(&self.fallback_max_duration_ms)
-                && self.fallback_max_duration_ms >= self.fallback_idle_timeout_ms,
-            "REALITY fallback_max_duration_ms 必须不小于 idle 且在1到300000之间"
-        );
-        if let (Some(min), Some(max)) = (self.min_client_version, self.max_client_version) {
-            ensure!(min <= max, "REALITY 客户端版本上下界顺序错误");
-        }
-        let private = decode_key(&self.private_key.0)?;
-        ensure!(private != [0; 32], "REALITY 静态私钥无效");
-        let static_private = PrivateKey::from_private_key(&X25519, &private)
-            .map_err(|_| anyhow!("REALITY 静态私钥导入失败"))?;
-        let public_key = static_private
-            .compute_public_key()
-            .map_err(|_| anyhow!("REALITY 静态公钥派生失败"))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| anyhow!("REALITY 静态公钥长度无效"))?;
-        let mldsa65_seed = self
-            .mldsa65_seed
-            .as_ref()
-            .map(|value| decode_key(&value.0))
-            .transpose()?;
-        Ok(PreparedReality {
-            static_private,
-            public_key,
-            short_ids,
-            mldsa65_seed,
-        })
-    }
-}
+//! REALITY 配置类型由 `dubhe-tls` 定义，此处重导出并保留完整 `Config` 级校验测试。
+pub use dubhe_tls::config::{PreparedReality, Reality, RealityTarget};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Inbound};
+    use crate::config::{Config, Secret};
+    use anyhow::Result;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
 
     fn reality() -> Value {
@@ -207,9 +14,12 @@ mod tests {
             "private_key":URL_SAFE_NO_PAD.encode([7;32]),
             "server_names":["example.test"], "short_ids":["1234", ""]})
     }
-    fn config(r: Value) -> Value {
-        json!({"version":1,"inbounds":[{"type":"vless-reality","tag":"reality","listen":"127.0.0.1:0",
-            "users":[{"name":"alice","uuid":"00112233-4455-6677-8899-aabbccddeeff","flow":"xtls-rprx-vision"}],"reality":r}],
+    fn config(mut r: Value) -> Value {
+        if let Some(object) = r.as_object_mut() {
+            object.insert("type".to_owned(), json!("reality"));
+        }
+        json!({"version":2,"inbounds":[{"type":"vless","tag":"reality","listen":"127.0.0.1:0",
+            "users":[{"name":"alice","uuid":"00112233-4455-6677-8899-aabbccddeeff","flow":"xtls-rprx-vision"}],"security":r}],
             "outbounds":[{"tag":"direct","type":"direct"}],"route":{"default":"direct"}})
     }
     fn parse(v: &Value) -> Result<Config> {
@@ -220,10 +30,11 @@ mod tests {
     fn defaults_local_import_and_roundtrip() {
         let cfg = parse(&config(reality())).unwrap();
         assert_eq!(cfg.limits.max_reality_replay_entries, 65536);
-        let Inbound::VlessReality { reality, xudp, .. } = &cfg.inbounds[0] else {
+        let crate::config::InboundSpec::Vless(vless) = &cfg.inbounds[0].spec else {
             panic!()
         };
-        assert!(*xudp);
+        let reality = cfg.inbounds[0].reality().unwrap();
+        assert!(vless.xudp);
         assert_eq!(
             (
                 reality.max_time_diff_ms,
@@ -241,7 +52,8 @@ mod tests {
         );
         assert!(prepared.mldsa65_seed.is_none());
         let roundtrip = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(roundtrip["inbounds"][0]["type"], "vless-reality");
+        assert_eq!(roundtrip["inbounds"][0]["type"], "vless");
+        assert_eq!(roundtrip["inbounds"][0]["security"]["type"], "reality");
         assert!(parse(&roundtrip).is_ok());
         let debug = format!("{cfg:?}");
         for secret in [&reality.private_key.0, &reality.short_ids[0].0] {
@@ -379,12 +191,12 @@ mod tests {
         c["inbounds"][0]["users"].as_array_mut().unwrap().push(user);
         assert!(parse(&c).is_err());
         c = config(reality());
-        c["inbounds"][0]["type"] = json!("vless");
-        c["inbounds"][0].as_object_mut().unwrap().remove("reality");
+        c["inbounds"][0].as_object_mut().unwrap().remove("security");
         assert!(parse(&c).is_err());
-        c["inbounds"][0]["certificate"] = json!("cert.pem");
+        c["inbounds"][0]["security"] = json!({"type":"tls","certificate":"cert.pem"});
         assert!(parse(&c).is_err());
-        c["inbounds"][0]["private_key"] = json!("key.pem");
+        c["inbounds"][0]["security"] =
+            json!({"type":"tls","certificate":"cert.pem","private_key":"key.pem"});
         assert!(parse(&c).is_ok());
     }
 

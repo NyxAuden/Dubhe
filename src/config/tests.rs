@@ -5,13 +5,13 @@ use serde_json::{Value, json};
 
 fn valid_value() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             {"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"},
             {
                 "type": "trojan", "tag": "tls", "listen": "[::1]:0",
                 "users": [{"name": "alice", "password": "test-secret-password"}],
-                "certificate": "test-cert.pem", "private_key": "test-key.pem"
+                "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}
             }
         ],
         "outbounds": [
@@ -71,7 +71,7 @@ fn nw3_occupies_both_tcp_and_udp() {
          "key": "0123456789abcdef0123456789abcdef", "morph": true, "out": "direct"},
         {"type": "hysteria2", "tag": "hy2", "listen": "127.0.0.1:8443", "udp": true,
          "users": [{"name": "u", "password": "test-secret-password"}],
-         "certificate": "test-cert.pem", "private_key": "test-key.pem"}
+         "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}}
     ]);
     let error = parse_value(&value).unwrap_err().to_string();
     assert!(error.contains("UDP 冲突"), "{error}");
@@ -83,10 +83,10 @@ fn nw3_occupies_both_tcp_and_udp() {
 fn xhttp_h3_occupies_udp_only() {
     let mut value = valid_value();
     value["inbounds"] = json!([
-        {"type": "vless-xhttp", "tag": "h3", "listen": "127.0.0.1:8443",
-         "xhttp": {"path": "/x", "h3": true},
+        {"type": "vless", "tag": "h3", "listen": "127.0.0.1:8443",
+         "transport": {"type": "xhttp", "path": "/x", "h3": true},
          "users": [{"name": "u", "uuid": "11111111-1111-1111-1111-111111111111"}],
-         "certificate": "test-cert.pem", "private_key": "test-key.pem"},
+         "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}},
         {"type": "socks5", "tag": "sk", "listen": "127.0.0.1:8443"}
     ]);
     parse_value(&value).expect("XHTTP/3 与 TCP 入口可共用端口号");
@@ -111,7 +111,7 @@ fn tcp_and_udp_may_share_a_port() {
         {"type": "socks5", "tag": "a", "listen": "127.0.0.1:8080"},
         {"type": "hysteria2", "tag": "b", "listen": "127.0.0.1:8080", "udp": true,
          "users": [{"name": "u", "password": "test-secret-password"}],
-         "certificate": "test-cert.pem", "private_key": "test-key.pem"}
+         "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}}
     ]);
     parse_value(&value).expect("TCP 与 UDP 同端口应通过");
 }
@@ -123,10 +123,10 @@ fn duplicate_udp_listen_is_rejected() {
     value["inbounds"] = json!([
         {"type": "hysteria2", "tag": "a", "listen": "127.0.0.1:8080", "udp": true,
          "users": [{"name": "u", "password": "test-secret-password"}],
-         "certificate": "test-cert.pem", "private_key": "test-key.pem"},
+         "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}},
         {"type": "tuic", "tag": "b", "listen": "127.0.0.1:8080",
          "users": [{"name": "u", "uuid": "11111111-1111-1111-1111-111111111111", "password": "test-secret-password"}],
-         "certificate": "test-cert.pem", "private_key": "test-key.pem"}
+         "security": {"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"}}
     ]);
     let error = parse_value(&value).unwrap_err().to_string();
     assert!(error.contains("UDP 冲突"), "{error}");
@@ -146,8 +146,8 @@ fn valid_dual_inbounds_defaults_and_serialization() {
     assert_eq!(config.inbounds[0].tag(), "socks");
     assert_eq!(config.inbounds[1].listen(), "[::1]:0".parse().unwrap());
     assert!(matches!(
-        &config.inbounds[0],
-        Inbound::Socks5 { users, allow_insecure: false, .. } if users.is_empty()
+        &config.inbounds[0].spec,
+        InboundSpec::Socks5(s) if s.users.is_empty() && !s.allow_insecure
     ));
     assert!(config.route.rules.is_empty());
     let expected_limits = json!({
@@ -207,7 +207,8 @@ fn partial_limits_and_rules_keep_defaults() {
 fn invalid_configurations_are_rejected_without_values() {
     let cases = [
         ("/version", json!(0)),
-        ("/version", json!(2)),
+        ("/version", json!(1)),
+        ("/version", json!(3)),
         ("/version", json!(-1)),
         ("/version", json!("sensitive-input")),
         ("/inbounds", json!([])),
@@ -225,8 +226,8 @@ fn invalid_configurations_are_rejected_without_values() {
             "/inbounds/1/users/0/password",
             json!({"sensitive-input": 1}),
         ),
-        ("/inbounds/1/certificate", json!("")),
-        ("/inbounds/1/private_key", json!("")),
+        ("/inbounds/1/security/certificate", json!("")),
+        ("/inbounds/1/security/private_key", json!("")),
         ("/route/default", json!("sensitive-input")),
         ("/route/default", json!("")),
         ("/route/default", json!(null)),
@@ -288,7 +289,15 @@ fn all_nested_objects_reject_unknown_fields_and_extensions() {
         assert!(rendered.contains("line ") && rendered.contains("column "));
         assert!(!rendered.contains("secret-unknown"));
     }
-    for field in ["fallback", "transport", "multiplex", "mux"] {
+    for field in [
+        "fallback",
+        "multiplex",
+        "mux",
+        "websocket",
+        "grpc",
+        "httpupgrade",
+        "xhttp",
+    ] {
         let mut value = base.clone();
         value["inbounds"][1][field] = json!({"secret": "extension-secret"});
         let error = parse_value(&value).unwrap_err().to_string();
@@ -296,7 +305,7 @@ fn all_nested_objects_reject_unknown_fields_and_extensions() {
         assert!(!error.contains("extension-secret"));
     }
     // 已实现的扩展字段按各自类型校验；无论错误类别如何都不得回显配置值。
-    for field in ["fallbacks", "websocket", "grpc", "httpupgrade", "xhttp"] {
+    for field in ["fallbacks", "transport", "security"] {
         let mut value = base.clone();
         value["inbounds"][1][field] = json!({"secret": "extension-secret"});
         let error = parse_value(&value).unwrap_err().to_string();
@@ -318,8 +327,8 @@ fn required_fields_and_explicit_nulls_are_rejected() {
         ("/inbounds/0", "tag"),
         ("/inbounds/0", "listen"),
         ("/inbounds/1", "users"),
-        ("/inbounds/1", "certificate"),
-        ("/inbounds/1", "private_key"),
+        ("/inbounds/1/security", "certificate"),
+        ("/inbounds/1/security", "private_key"),
         ("/inbounds/1/users/0", "name"),
         ("/inbounds/1/users/0", "password"),
         ("/outbounds/0", "type"),
@@ -350,7 +359,7 @@ fn malformed_json_and_duplicate_fields_have_sanitized_locations() {
         String::new(),
         "{\n\"version\": \"syntax-secret\"".to_owned(),
         format!("{valid} syntax-secret"),
-        valid.replacen("\"version\":1", "\"version\":1,\"version\":1", 1),
+        valid.replacen("\"version\":2", "\"version\":2,\"version\":2", 1),
         valid.replacen(
             "\"type\":\"trojan\"",
             "\"type\":\"trojan\",\"type\":\"socks5\"",
@@ -558,7 +567,7 @@ fn valid_vless_value() -> Value {
     value["inbounds"].as_array_mut().unwrap().push(json!({
         "type": "vless", "tag": "vless-tls", "listen": "127.0.0.1:8443",
         "users": [{"name": "alice", "uuid": VLESS_UUID}],
-        "certificate": "vless-cert.pem", "private_key": "vless-key.pem"
+        "security": {"type": "tls", "certificate": "vless-cert.pem", "private_key": "vless-key.pem"}
     }));
     value
 }
@@ -648,9 +657,10 @@ fn vless_flow_defaults_and_mixed_users_roundtrip() {
         {"name": "empty", "uuid": "00000000-0000-0000-0000-000000000000", "flow": ""}
     ]);
     let config = parse_value(&value).unwrap();
-    let Inbound::Vless { users, .. } = &config.inbounds[2] else {
+    let InboundSpec::Vless(vless) = &config.inbounds[2].spec else {
         panic!()
     };
+    let users = &vless.users;
     assert_eq!(VlessFlow::default(), VlessFlow::None);
     assert_eq!(
         users.iter().map(|user| user.flow).collect::<Vec<_>>(),
@@ -762,8 +772,8 @@ fn vless_invalid_credentials_and_paths_never_echo_input() {
             json!({VLESS_UUID: "sensitive-uuid"}),
         ),
         ("/inbounds/2/users/0/uuid", json!(null)),
-        ("/inbounds/2/certificate", json!("")),
-        ("/inbounds/2/private_key", json!("")),
+        ("/inbounds/2/security/certificate", json!("")),
+        ("/inbounds/2/security/private_key", json!("")),
     ] {
         let mut value = valid_vless_value();
         set(&mut value, pointer, replacement);
@@ -779,9 +789,10 @@ fn vless_invalid_credentials_and_paths_never_echo_input() {
         }
     }
     let mut config = parse_value(&valid_vless_value()).unwrap();
-    let Inbound::Vless { users, .. } = &mut config.inbounds[2] else {
+    let InboundSpec::Vless(vless) = &mut config.inbounds[2].spec else {
         panic!()
     };
+    let users = &mut vless.users;
     users[0].uuid = "direct-validation-secret".into();
     let error = config.validate().unwrap_err();
     assert!(!format!("{error:?}").contains("direct-validation-secret"));
@@ -814,13 +825,13 @@ fn vless_xudp_defaults_true_and_requires_boolean() {
     let mut value = valid_vless_value();
     let config = parse_value(&value).unwrap();
     assert!(matches!(
-        config.inbounds[2],
-        Inbound::Vless { xudp: true, .. }
+        &config.inbounds[2].spec,
+        InboundSpec::Vless(v) if v.xudp
     ));
     value["inbounds"][2]["xudp"] = json!(false);
     assert!(matches!(
-        parse_value(&value).unwrap().inbounds[2],
-        Inbound::Vless { xudp: false, .. }
+        &parse_value(&value).unwrap().inbounds[2].spec,
+        InboundSpec::Vless(v) if !v.xudp
     ));
     for invalid in [json!(null), json!("true"), json!(1)] {
         value["inbounds"][2]["xudp"] = invalid;
@@ -849,30 +860,22 @@ fn vless_requires_fields_and_rejects_unknown_extensions() {
             assert!(parse_value(&value).is_err(), "{pointer}/{field}");
         }
     }
-    // 省略证书/私钥即明文 VLESS；只给一半必须拒绝。
+    // 省略 security 即明文 VLESS；只给一半必须拒绝。
     let mut value = valid_vless_value();
     let inbound = value["inbounds"][2].as_object_mut().unwrap();
-    inbound.remove("certificate");
-    inbound.remove("private_key");
+    inbound.remove("security");
+    let parsed_plain = parse_value(&value).unwrap();
     assert!(matches!(
-        parse_value(&value).unwrap().inbounds[2],
-        Inbound::Vless {
-            certificate: None,
-            private_key: None,
-            ..
-        }
+        parsed_plain.inbounds[2].spec,
+        InboundSpec::Vless(_)
     ));
+    assert!(parsed_plain.inbounds[2].security.is_none());
     let mut partial = valid_vless_value();
-    partial["inbounds"][2]
+    partial["inbounds"][2]["security"]
         .as_object_mut()
         .unwrap()
         .remove("private_key");
-    assert!(
-        parse_value(&partial)
-            .unwrap_err()
-            .to_string()
-            .contains("必须成对配置")
-    );
+    assert!(parse_value(&partial).is_err());
     // flow 只属于用户；入口级 flow 仍是未知字段。
     let mut value = valid_vless_value();
     value["inbounds"][2]["flow"] = json!("xtls-rprx-vision");
@@ -884,8 +887,6 @@ fn vless_requires_fields_and_rejects_unknown_extensions() {
     );
     for pointer in ["/inbounds/2", "/inbounds/2/users/0"] {
         for field in [
-            "security",
-            "transport",
             "mux",
             "multiplex",
             "reality",
@@ -894,6 +895,8 @@ fn vless_requires_fields_and_rejects_unknown_extensions() {
             "packet_encoding",
             "websocket",
             "grpc",
+            "certificate",
+            "private_key",
             "password",
             "allow_insecure",
         ] {
@@ -918,11 +921,12 @@ fn listen_conflicts_are_left_to_resource_preparation() {
 }
 
 fn grpc_inbound(kind: &str, tls: bool) -> Value {
+    let base = kind.strip_suffix("-grpc").unwrap_or(kind);
     let mut inbound = json!({
-        "type": kind,
+        "type": base,
         "tag": "grpc",
         "listen": "127.0.0.1:0",
-        "grpc": {"path": "/GunService/Tun", "multi_path": "/GunService/TunMulti"}
+        "transport": {"type": "grpc", "path": "/GunService/Tun", "multi_path": "/GunService/TunMulti"}
     });
     match kind {
         "vless-grpc" => {
@@ -937,8 +941,8 @@ fn grpc_inbound(kind: &str, tls: bool) -> Value {
         _ => unreachable!(),
     }
     if tls {
-        inbound["certificate"] = json!("test-cert.pem");
-        inbound["private_key"] = json!("test-key.pem");
+        inbound["security"] =
+            json!({"type": "tls", "certificate": "test-cert.pem", "private_key": "test-key.pem"});
     } else {
         inbound["allow_insecure_transport"] = json!(true);
     }
@@ -951,10 +955,7 @@ fn grpc_inbounds_parse_paths_and_redact_them_from_debug() {
         let mut value = valid_value();
         value["inbounds"] = json!([grpc_inbound(kind, true)]);
         let config = parse_value(&value).unwrap();
-        let (Inbound::VlessGrpc { grpc, .. }
-        | Inbound::VmessGrpc { grpc, .. }
-        | Inbound::TrojanGrpc { grpc, .. }) = &config.inbounds[0]
-        else {
+        let Some(InboundTransport::Grpc(grpc)) = &config.inbounds[0].transport else {
             panic!("入口类型错误")
         };
         assert_eq!(grpc.path, "/GunService/Tun");
@@ -964,7 +965,10 @@ fn grpc_inbounds_parse_paths_and_redact_them_from_debug() {
         let rendered = format!("{:?}", config.inbounds[0]);
         assert!(!rendered.contains("GunService"), "Debug泄露RPC路径");
         let serialized = serde_json::to_value(&config).unwrap();
-        assert_eq!(serialized["inbounds"][0]["grpc"]["path"], "/GunService/Tun");
+        assert_eq!(
+            serialized["inbounds"][0]["transport"]["path"],
+            "/GunService/Tun"
+        );
     }
 }
 
@@ -983,7 +987,7 @@ fn grpc_inbounds_require_consistent_tls_and_valid_paths() {
 
     let mut value = valid_value();
     let mut inbound = grpc_inbound("vmess-grpc", true);
-    inbound.as_object_mut().unwrap().remove("certificate");
+    inbound.as_object_mut().unwrap().remove("security");
     value["inbounds"] = json!([inbound]);
     assert!(parse_value(&value).is_err(), "VMess gRPC必须要求TLS");
 
@@ -996,14 +1000,14 @@ fn grpc_inbounds_require_consistent_tls_and_valid_paths() {
     ] {
         let mut value = valid_value();
         let mut inbound = grpc_inbound("vless-grpc", false);
-        inbound["grpc"][field] = replacement;
+        inbound["transport"][field] = replacement;
         value["inbounds"] = json!([inbound]);
         assert!(parse_value(&value).is_err(), "{field}应被拒绝");
     }
 
     let mut value = valid_value();
     let mut inbound = grpc_inbound("vless-grpc", false);
-    inbound["grpc"]["service_name"] = json!("GunService");
+    inbound["transport"]["service_name"] = json!("GunService");
     value["inbounds"] = json!([inbound]);
     assert!(parse_value(&value).is_err(), "grpc未知字段必须拒绝");
 }
@@ -1050,8 +1054,8 @@ fn nw3_independent_exit_requires_plain_direct_routing() {
         );
     }
     value["inbounds"][0]["out"] = json!("direct");
-    value["nw3_egress"] = json!({"tag":"exit", "endpoint":"localhost:443",
-        "key":"0123456789abcdef0123456789abcdef"});
+    value["services"] = json!([{"type":"nw3_egress", "tag":"exit", "endpoint":"localhost:443",
+        "key":"0123456789abcdef0123456789abcdef"}]);
     value["route"] = json!({"default":"blocked"});
     assert!(
         parse_value(&value)
@@ -1065,37 +1069,38 @@ fn nw3_independent_exit_requires_plain_direct_routing() {
 fn nw3_egress_defaults_and_validation() {
     const KEY: &str = "0123456789abcdef0123456789abcdef";
     let mut value = valid_value();
-    value["nw3_egress"] = json!({
+    value["services"] = json!([{
+        "type": "nw3_egress",
         "tag": "exit",
         "endpoint": "portal.example.com:443",
         "key": KEY
-    });
+    }]);
     let config = parse_value(&value).unwrap();
-    let egress = config.nw3_egress.as_ref().unwrap();
-    assert_eq!(egress.tag, "exit");
+    let (tag, egress) = config.nw3_egress_services().next().unwrap();
+    assert_eq!(tag, "exit");
     assert!(egress.morph);
     assert!(egress.sni.is_none() && egress.rate.is_none());
 
     for broken in [
-        json!({"tag": "exit", "endpoint": "portal.example.com:443", "key": "0123"}),
-        json!({"tag": "exit", "endpoint": "host:443?x=1", "key": KEY}),
-        json!({"tag": "exit", "endpoint": "", "key": KEY}),
+        json!({"type": "nw3_egress", "tag": "exit", "endpoint": "portal.example.com:443", "key": "0123"}),
+        json!({"type": "nw3_egress", "tag": "exit", "endpoint": "host:443?x=1", "key": KEY}),
+        json!({"type": "nw3_egress", "tag": "exit", "endpoint": "", "key": KEY}),
         json!({
-            "tag": "exit", "endpoint": "host:443", "key": KEY,
+            "type": "nw3_egress", "tag": "exit", "endpoint": "host:443", "key": KEY,
             "dial": "auto", "dial6": "auto"
         }),
-        json!({"tag": "exit", "endpoint": "host:443", "key": KEY, "morph": "yes"}),
+        json!({"type": "nw3_egress", "tag": "exit", "endpoint": "host:443", "key": KEY, "morph": "yes"}),
         json!({
-            "tag": "exit", "endpoint": "host:443", "key": KEY, "unknown": true
+            "type": "nw3_egress", "tag": "exit", "endpoint": "host:443", "key": KEY, "unknown": true
         }),
     ] {
         let mut bad = value.clone();
-        bad["nw3_egress"] = broken;
+        bad["services"] = json!([broken]);
         assert!(parse_value(&bad).is_err(), "{bad} 应被拒绝");
     }
 
     let text = serde_json::to_string(&parse_value(&valid_value()).unwrap()).unwrap();
-    assert!(!text.contains("nw3_egress"), "未配置时不得序列化该字段");
+    assert!(!text.contains("services"), "未配置时不得序列化该字段");
 }
 
 #[test]
@@ -1110,20 +1115,20 @@ fn nw3_portal_out_defaults_to_direct() {
     }]);
     let config = parse_value(&value).unwrap();
     config.validate().unwrap();
-    let Inbound::Nw3 { out, .. } = &config.inbounds[0] else {
+    let InboundSpec::Nw3(nw3) = &config.inbounds[0].spec else {
         panic!("应解析为 NW3 入站");
     };
-    assert_eq!(out, &Nw3Out::Direct);
+    assert_eq!(&nw3.out, &Nw3Out::Direct);
 
     for (raw, expected) in [("direct", Nw3Out::Direct), ("egress", Nw3Out::Egress)] {
         let mut value = value.clone();
         value["inbounds"][0]["out"] = json!(raw);
         let config = parse_value(&value).unwrap();
         config.validate().unwrap();
-        let Inbound::Nw3 { out, .. } = &config.inbounds[0] else {
+        let InboundSpec::Nw3(nw3) = &config.inbounds[0].spec else {
             panic!("应解析为 NW3 入站");
         };
-        assert_eq!(out, &expected);
+        assert_eq!(&nw3.out, &expected);
     }
 
     let mut socks = value.clone();
@@ -1131,11 +1136,14 @@ fn nw3_portal_out_defaults_to_direct() {
     socks["inbounds"][0]["dial4"] = json!("192.0.2.1");
     let config = parse_value(&socks).unwrap();
     config.validate().unwrap();
-    let Inbound::Nw3 { out, dial4, .. } = &config.inbounds[0] else {
+    let InboundSpec::Nw3(nw3) = &config.inbounds[0].spec else {
         panic!("应解析为 NW3 入站");
     };
-    assert_eq!(out, &Nw3Out::Socks("alice:s3cret@127.0.0.1:1080".into()));
-    assert_eq!(dial4.as_deref(), Some("192.0.2.1"));
+    assert_eq!(
+        &nw3.out,
+        &Nw3Out::Socks("alice:s3cret@127.0.0.1:1080".into())
+    );
+    assert_eq!(nw3.dial4.as_deref(), Some("192.0.2.1"));
 
     for invalid in [
         "socks5",
@@ -1168,7 +1176,7 @@ fn proxy_outbounds_validate_and_redact_credentials() {
         "endpoint": "[::1]:1080",
         "username": "alice",
         "password": "s3cret",
-        "tls": {"ca_file": "/tmp/ca.pem", "server_name": "proxy.example"}
+        "security": {"type": "tls", "ca_file": "/tmp/ca.pem", "server_name": "proxy.example"}
     }));
     value["route"]["rules"] = json!([{"outbound": "upstream", "networks": ["tcp"]}]);
     let config = parse_value(&value).unwrap();
@@ -1178,9 +1186,9 @@ fn proxy_outbounds_validate_and_redact_credentials() {
         .iter()
         .find(|outbound| outbound.tag == "upstream")
         .unwrap();
-    assert_eq!(outbound.kind, OutboundKind::Socks5);
-    assert_eq!(outbound.endpoint.as_deref(), Some("[::1]:1080"));
-    assert!(outbound.tls.is_some(), "TLS 参数应被保留");
+    assert_eq!(outbound.kind(), OutboundKind::Socks5);
+    assert_eq!(outbound.endpoint(), Some("[::1]:1080"));
+    assert!(outbound.tls().is_some(), "TLS 参数应被保留");
     let debug = format!("{outbound:?}");
     assert!(
         debug.contains("alice") && !debug.contains("s3cret"),
@@ -1188,7 +1196,7 @@ fn proxy_outbounds_validate_and_redact_credentials() {
     );
 
     for (mutate, expected) in [
-        (json!({"type": "socks5", "tag": "upstream"}), "endpoint"),
+        (json!({"type": "socks5", "tag": "upstream"}), "缺少必填字段"),
         (
             json!({"type": "http", "tag": "upstream", "endpoint": "::1:1080"}),
             "endpoint",
@@ -1202,30 +1210,30 @@ fn proxy_outbounds_validate_and_redact_credentials() {
         ),
         (
             json!({"type": "direct", "tag": "upstream", "endpoint": "127.0.0.1:1080"}),
-            "仅适用于",
+            "未知字段",
         ),
         (
-            json!({"type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080", "tls": {}}),
+            json!({"type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080", "security": {"type": "tls"}}),
             "缺少必填字段",
         ),
         (
             json!({
                 "type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080",
-                "tls": {"ca_file": ""}
+                "security": {"type": "tls", "ca_file": ""}
             }),
             "ca_file",
         ),
         (
             json!({
                 "type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080",
-                "tls": {"ca_file": "/etc/ssl/cert.pem", "server_name": "bad name"}
+                "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem", "server_name": "bad name"}
             }),
             "server_name",
         ),
         (
             json!({
                 "type": "direct", "tag": "upstream",
-                "tls": {"ca_file": "/etc/ssl/cert.pem"}
+                "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
             }),
             "仅适用于",
         ),
@@ -1251,7 +1259,7 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
             "tag": "st",
             "endpoint": endpoint,
             "password": "secret",
-            "tls": {"ca_file": CA, "server_name": "st.example"}
+            "security": {"type": "tls", "ca_file": CA, "server_name": "st.example"}
         })
     };
 
@@ -1289,9 +1297,9 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
         (
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
-                "tls": {"ca_file": CA, "server_name": "st.example"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "st.example"}
             }),
-            "password",
+            "缺少必填字段",
         ),
         (
             json!({
@@ -1303,7 +1311,7 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
         (
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
-                "password": "secret", "tls": {"ca_file": CA}
+                "password": "secret", "security": {"type": "tls", "ca_file": CA}
             }),
             "server_name",
         ),
@@ -1311,7 +1319,7 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
                 "password": "secret",
-                "tls": {"ca_file": CA, "server_name": "192.0.2.1"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "192.0.2.1"}
             }),
             "server_name",
         ),
@@ -1319,7 +1327,7 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
                 "password": "secret",
-                "tls": {"ca_file": CA, "server_name": "[::1]"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "[::1]"}
             }),
             "server_name",
         ),
@@ -1327,15 +1335,15 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
                 "password": "secret", "username": "u",
-                "tls": {"ca_file": CA, "server_name": "st.example"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "st.example"}
             }),
-            "username",
+            "未知字段",
         ),
         (
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
                 "password": "secret", "via": "direct",
-                "tls": {"ca_file": CA, "server_name": "st.example"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "st.example"}
             }),
             "via",
         ),
@@ -1343,7 +1351,7 @@ fn shadowtls_outbound_is_via_only_and_matches_detour_endpoint() {
             json!({
                 "type": "shadowtls", "tag": "st", "endpoint": "st.example:8443",
                 "password": "secret", "version": 3,
-                "tls": {"ca_file": CA, "server_name": "st.example"}
+                "security": {"type": "tls", "ca_file": CA, "server_name": "st.example"}
             }),
             "未知字段",
         ),
@@ -1426,12 +1434,12 @@ fn protocol_outbounds_require_their_own_credentials() {
         json!({
             "type": "vless", "tag": "up", "endpoint": "127.0.0.1:443",
             "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
-            "tls": {"ca_file": "/etc/ssl/cert.pem"}
+            "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
         }),
         json!({
             "type": "trojan", "tag": "up", "endpoint": "127.0.0.1:443",
             "password": "secret",
-            "tls": {"ca_file": "/etc/ssl/cert.pem"}
+            "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
         }),
         json!({
             "type": "shadowsocks", "tag": "up", "endpoint": "127.0.0.1:8388",
@@ -1440,8 +1448,8 @@ fn protocol_outbounds_require_their_own_credentials() {
         json!({
             "type": "vmess", "tag": "up", "endpoint": "127.0.0.1:443",
             "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
-            "security": 4,
-            "tls": {"ca_file": "/etc/ssl/cert.pem"}
+            "cipher": 4,
+            "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
         }),
         json!({
             "type": "vless", "tag": "up", "endpoint": "127.0.0.1:443",
@@ -1459,35 +1467,35 @@ fn protocol_outbounds_require_their_own_credentials() {
     for (bad, expected) in [
         (
             json!({"type": "vless", "tag": "up", "endpoint": "127.0.0.1:443"}),
-            "uuid",
+            "缺少必填字段",
         ),
         (
             json!({
                 "type": "vless", "tag": "up", "endpoint": "127.0.0.1:443",
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "x"
             }),
-            "uuid",
+            "未知字段",
         ),
         (
             json!({
                 "type": "trojan", "tag": "up", "endpoint": "127.0.0.1:443",
                 "password": "secret"
             }),
-            "tls",
+            "security",
         ),
         (
             json!({
                 "type": "trojan", "tag": "up", "endpoint": "127.0.0.1:443",
                 "username": "u", "password": "secret",
-                "tls": {"ca_file": "/etc/ssl/cert.pem"}
+                "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
             }),
-            "password",
+            "未知字段",
         ),
         (
             json!({
                 "type": "shadowsocks", "tag": "up", "endpoint": "127.0.0.1:8388",
                 "method": "chacha20-ietf-poly1305", "password": "secret",
-                "tls": {"ca_file": "/etc/ssl/cert.pem"}
+                "security": {"type": "tls", "ca_file": "/etc/ssl/cert.pem"}
             }),
             "tls",
         ),
@@ -1496,32 +1504,32 @@ fn protocol_outbounds_require_their_own_credentials() {
                 "type": "shadowsocks", "tag": "up", "endpoint": "127.0.0.1:8388",
                 "password": "secret"
             }),
-            "method",
+            "缺少必填字段",
         ),
         (
             json!({
                 "type": "socks5", "tag": "up", "endpoint": "127.0.0.1:1080",
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"
             }),
-            "仅适用于 vless/vmess",
+            "未知字段",
         ),
         (
             json!({"type": "vmess", "tag": "up", "endpoint": "127.0.0.1:443"}),
-            "uuid",
+            "缺少必填字段",
         ),
         (
             json!({
                 "type": "vmess", "tag": "up", "endpoint": "127.0.0.1:443",
-                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": 5
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "cipher": 5
             }),
-            "security 只支持 3 或 4",
+            "cipher 只支持 3 或 4",
         ),
         (
             json!({
                 "type": "vless", "tag": "up", "endpoint": "127.0.0.1:443",
-                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": 3
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "cipher": 3
             }),
-            "仅适用于 vmess",
+            "未知字段",
         ),
         (
             json!({
@@ -1544,7 +1552,7 @@ fn protocol_outbounds_require_their_own_credentials() {
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
                 "transport": {"type": "grpc"}
             }),
-            "grpc 需要 path",
+            "缺少必填字段",
         ),
         (
             json!({
@@ -1552,7 +1560,7 @@ fn protocol_outbounds_require_their_own_credentials() {
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
                 "transport": {"type": "grpc", "path": "/x", "host": "h"}
             }),
-            "不允许 host",
+            "未知字段",
         ),
         (
             json!({
@@ -1560,7 +1568,7 @@ fn protocol_outbounds_require_their_own_credentials() {
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
                 "transport": {"type": "ws", "path": "/x", "multi": true}
             }),
-            "仅适用于 grpc",
+            "未知字段",
         ),
     ] {
         let error = validate(bad).unwrap_err();
@@ -1676,13 +1684,11 @@ fn wireguard_outbound_validates_keys_and_configuration() {
         "type": "wireguard",
         "tag": "wg",
         "endpoint": "127.0.0.1:51820",
-        "wireguard": {
-            "private_key": key,
-            "peer_public_key": key,
-            "address": ["10.66.0.2/32"],
-            "mtu": 1420,
-            "keepalive_secs": 25
-        }
+        "private_key": key,
+        "peer_public_key": key,
+        "address": ["10.66.0.2/32"],
+        "mtu": 1420,
+        "keepalive_secs": 25
     }));
     parse_value(&value)
         .and_then(|config| config.validate())
@@ -1700,7 +1706,7 @@ fn wireguard_outbound_validates_keys_and_configuration() {
     missing["outbounds"][2]
         .as_object_mut()
         .unwrap()
-        .remove("wireguard");
+        .remove("private_key");
     assert!(
         parse_value(&missing)
             .and_then(|config| config.validate())
@@ -1708,7 +1714,7 @@ fn wireguard_outbound_validates_keys_and_configuration() {
     );
 
     let mut bad_key = value.clone();
-    bad_key["outbounds"][2]["wireguard"]["private_key"] = json!("short");
+    bad_key["outbounds"][2]["private_key"] = json!("short");
     assert!(
         parse_value(&bad_key)
             .and_then(|config| config.validate())
@@ -1732,8 +1738,7 @@ fn hysteria2_gecko_obfs_bounds_are_validated() {
         "tag": "hy",
         "listen": "127.0.0.1:8443",
         "users": [{"name": "u", "password": "secret"}],
-        "certificate": "/tmp/cert.pem",
-        "private_key": "/tmp/key.pem",
+        "security": {"type": "tls", "certificate": "/tmp/cert.pem", "private_key": "/tmp/key.pem"},
         "obfs": {
             "type": "gecko",
             "password": "obfs",
@@ -1766,24 +1771,25 @@ fn hysteria2_client_bandwidth_bounds_are_validated() {
         "tag": "hy2-out",
         "endpoint": "127.0.0.1:8443",
         "password": "secret",
-        "tls": {"ca_file": "/tmp/ca.pem", "server_name": "localhost"},
-        "hysteria2": {"up_mbps": 100, "down_mbps": 0}
+        "security": {"type": "tls", "ca_file": "/tmp/ca.pem", "server_name": "localhost"},
+        "up_mbps": 100,
+        "down_mbps": 0
     }));
     parse_value(&value)
         .and_then(|config| config.validate())
         .expect("合法 Hysteria2 客户端上行/下行带宽");
 
     let mut overflow = value.clone();
-    overflow["outbounds"][2]["hysteria2"]["up_mbps"] = json!(u64::MAX);
+    overflow["outbounds"][2]["up_mbps"] = json!(u64::MAX);
     let error = parse_value(&overflow)
         .and_then(|config| config.validate())
         .unwrap_err();
     assert!(format!("{error:#}").contains("up_mbps"), "{error:#}");
 
     let mut misplaced = value.clone();
-    misplaced["outbounds"][2]["hysteria2"]["down_mbps"] = json!(1);
+    misplaced["outbounds"][2]["down_mbps"] = json!(1);
     // 1 Mbps 合法；用未知字段确认客户端对象保持严格解析。
-    misplaced["outbounds"][2]["hysteria2"]["unknown"] = json!(true);
+    misplaced["outbounds"][2]["unknown"] = json!(true);
     assert!(
         parse_value(&misplaced)
             .and_then(|config| config.validate())
@@ -1800,8 +1806,7 @@ fn hysteria2_masquerade_shapes_are_validated() {
             "tag": "hy",
             "listen": "127.0.0.1:8443",
             "users": [{"name": "u", "password": "secret"}],
-            "certificate": "/tmp/cert.pem",
-            "private_key": "/tmp/key.pem",
+            "security": {"type": "tls", "certificate": "/tmp/cert.pem", "private_key": "/tmp/key.pem"},
             "masquerade": masquerade
         }]);
         parse_value(&value).and_then(|config| config.validate().map(|()| config))
@@ -1917,11 +1922,11 @@ fn hysteria2_gecko_packet_size_matches_upstream_constraints() {
     // 此前本地限制 256..=1400，会把 max=1401..2048 的合法官方配置拒绝启动。
     let base = |min: u64, max: u64| {
         json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{
                 "type": "hysteria2", "tag": "hy2", "listen": "127.0.0.1:443",
                 "users": [{"name": "a", "password": "pw"}],
-                "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem",
+                "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"},
                 "obfs": {"type": "gecko", "password": "o",
                          "min_packet_size": min, "max_packet_size": max}
             }],
@@ -1945,15 +1950,16 @@ fn hysteria2_gecko_packet_size_matches_upstream_constraints() {
 fn debug_output_redacts_api_token_and_nw3_key() {
     let config = Config::from_json(
         r#"{
-            "version": 1,
+            "version": 2,
             "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
             "outbounds": [{"type": "direct", "tag": "d"}],
             "route": {"default": "d"},
             "api": {"listen": "127.0.0.1:9090", "token": "TOKEN-MARKER-0123456789"},
-            "nw3_egress": {
+            "services": [{
+                "type": "nw3_egress",
                 "tag": "e", "endpoint": "example.com:443",
                 "key": "0123456789abcdef0123456789abcdef"
-            }
+            }]
         }"#,
     )
     .unwrap();

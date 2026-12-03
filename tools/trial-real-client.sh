@@ -100,12 +100,15 @@ done
 echo "=== 3. Dubhe 服务端配置 default reject 只放行 127.0.0.2:35201==="
 cat > cfg/server.json <<JSON
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [{
     "type": "trojan", "tag": "trojan-tls", "listen": "127.0.0.1:${TROJAN_PORT}",
     "users": [{"name":"trial","password":"${PASSWORD}"}],
-    "certificate": "/var/tmp/dubhe-trial/cfg/cert.pem",
-    "private_key": "/var/tmp/dubhe-trial/cfg/key.pem"
+    "security": {
+      "type": "tls",
+      "certificate": "/var/tmp/dubhe-trial/cfg/cert.pem",
+      "private_key": "/var/tmp/dubhe-trial/cfg/key.pem"
+    }
   }],
   "outbounds": [{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
   "route": {

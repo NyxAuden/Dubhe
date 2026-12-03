@@ -1,0 +1,16 @@
+[package]
+name = "dubhe-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "Core protocol-agnostic primitives for the dubhe proxy kernel"
+
+[dependencies]
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

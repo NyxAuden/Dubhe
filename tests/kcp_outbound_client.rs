@@ -21,7 +21,7 @@ const WAIT: Duration = Duration::from_secs(3);
 
 fn upstream(inbound: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -31,7 +31,7 @@ fn upstream(inbound: Value) -> Value {
 
 fn downstream(outbound: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound],
         "route": {"default": "up"},
@@ -43,24 +43,27 @@ fn downstream(outbound: Value) -> Value {
     })
 }
 
-fn vless_inbound(kcp: Value) -> Value {
+fn vless_inbound(mut kcp: Value) -> Value {
+    kcp["type"] = json!("kcp");
     json!({
-        "type": "vless-kcp", "tag": "kcp-up", "listen": "127.0.0.1:0",
+        "type": "vless", "tag": "kcp-up", "listen": "127.0.0.1:0",
         "users": [{"name": "test", "uuid": UUID}],
         "allow_insecure_transport": true,
-        "kcp": kcp
+        "transport": kcp
     })
 }
 
-fn vless_outbound(peer: SocketAddr, kcp: Value) -> Value {
+fn vless_outbound(peer: SocketAddr, mut kcp: Value) -> Value {
+    kcp["type"] = json!("kcp");
     json!({
         "type": "vless", "tag": "up", "endpoint": peer.to_string(), "uuid": UUID,
-        "transport": {"type": "kcp", "kcp": kcp}
+        "transport": kcp
     })
 }
 
 fn tls(cert: &Certificate) -> Value {
     json!({
+        "type": "tls",
         "ca_file": cert.dir.path().join("cert.pem"),
         "server_name": "localhost"
     })
@@ -136,24 +139,27 @@ async fn vmess_and_tls_trojan_use_the_same_kcp_reliable_stream() {
     let cert = Certificate::new();
     for protocol in ["vmess", "trojan"] {
         let mut inbound = json!({
-            "type": format!("{protocol}-kcp"), "tag": "kcp-up", "listen": "127.0.0.1:0",
-            "kcp": {"tti": 10}
+            "type": protocol, "tag": "kcp-up", "listen": "127.0.0.1:0",
+            "transport": {"type": "kcp", "tti": 10}
         });
         let mut outbound = json!({
             "type": protocol, "tag": "up",
-            "transport": {"type": "kcp", "kcp": {"tti": 10}}
+            "transport": {"type": "kcp", "tti": 10}
         });
         if protocol == "vmess" {
             inbound["users"] = json!([{"name": "test", "uuid": UUID}]);
             inbound["allow_insecure_body"] = true.into();
             outbound["uuid"] = UUID.into();
-            outbound["security"] = 3.into();
+            outbound["cipher"] = 3.into();
         } else {
             inbound["users"] = json!([{"name": "test", "password": common::PASSWORD}]);
-            inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-            inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+            inbound["security"] = json!({
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            });
             outbound["password"] = common::PASSWORD.into();
-            outbound["tls"] = tls(&cert);
+            outbound["security"] = tls(&cert);
         }
         let up = Running::start(upstream(inbound)).await;
         outbound["endpoint"] = up.address.to_string().into();

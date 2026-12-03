@@ -346,7 +346,7 @@ pub(crate) enum AuthOutcome<S> {
     /// 认证成功；握手许可继续交给内层协议，覆盖其认证阶段。
     Authenticated {
         stream: Verified<S>,
-        permit: crate::runtime::HandshakePermits,
+        permit: crate::admission::HandshakePermits,
     },
     /// 未认证流量已按真实 TLS 回落到伪装服务器。
     Fallback,
@@ -360,7 +360,7 @@ pub(crate) async fn accept<S: DetourStream>(
     stream: S,
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
-    permit: crate::runtime::HandshakePermits,
+    permit: crate::admission::HandshakePermits,
 ) -> io::Result<AuthOutcome<S>> {
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let mut stream = stream;
@@ -551,8 +551,8 @@ fn handshake_target(prepared: &Prepared, server_name: Option<&str>, authenticate
 
 /// 从首个 ClientHello 记录提取 SNI；缺失或不合法时返回 `None`。
 fn client_server_name(frame: &[u8]) -> Option<String> {
-    match crate::transport::sniff::tls_server_name(frame) {
-        crate::transport::sniff::Sniffed::Domain(name) => Some(name),
+    match crate::sniff::tls_server_name(frame) {
+        crate::sniff::Sniffed::Domain(name) => Some(name),
         _ => None,
     }
 }
@@ -667,7 +667,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-    impl DetourStream for tokio::io::DuplexStream {}
+    // `DuplexStream` 已在 `dubhe-core` 中实现 `DetourStream`。
 
     fn user(name: &str, password: &str) -> User {
         User {

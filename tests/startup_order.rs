@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 
 fn reality_inbound(target_port: u16) -> Value {
     json!({
-        "type": "vless-reality",
+        "type": "vless",
         "tag": "reality-in",
         "listen": "127.0.0.1:0",
         "users": [{"name": "u", "uuid": "11111111-1111-1111-1111-111111111111"}],
-        "reality": {
+        "security": {
+            "type": "reality",
             "target": {"host": "127.0.0.1", "port": target_port},
             "private_key": URL_SAFE_NO_PAD.encode([7u8; 32]),
             "server_names": ["localhost"],
@@ -45,7 +46,7 @@ fn nw3_inbound() -> Value {
 
 async fn starts_with_order(inbounds: Vec<Value>) -> Running {
     let value = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": inbounds,
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

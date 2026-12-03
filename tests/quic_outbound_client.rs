@@ -19,10 +19,10 @@ const WAIT: Duration = Duration::from_secs(5);
 fn outbound(kind: &str, endpoint: String, cert: &Certificate) -> Value {
     let mut value = json!({
         "type": kind, "tag": "up", "endpoint": endpoint,
-        "tls": {"ca_file": cert.dir.path().join("cert.pem"), "server_name": "localhost"},
-        "transport": {"type": "quic", "quic": {
-            "idle_timeout_ms": 30000, "keep_alive_ms": 0, "max_bidi_streams": 2
-        }}
+        "security": {"type": "tls", "ca_file": cert.dir.path().join("cert.pem"), "server_name": "localhost"},
+        "transport": {
+            "type": "quic", "idle_timeout_ms": 30000, "keep_alive_ms": 0, "max_bidi_streams": 2
+        }
     });
     if kind == "trojan" {
         value["password"] = json!(PASSWORD);
@@ -34,7 +34,7 @@ fn outbound(kind: &str, endpoint: String, cert: &Certificate) -> Value {
 
 fn downstream(outbound: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound], "route": {"default": "up"},
         "limits": {"handshake_timeout_ms": 1500, "dial_timeout_ms": 2000, "shutdown_timeout_ms": 100}
@@ -48,12 +48,16 @@ async fn upstream(kind: &str, cert: &Certificate) -> Running {
         json!([{"name": "u", "uuid": UUID}])
     };
     Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": format!("{kind}-quic"), "tag": "remote", "listen": "127.0.0.1:0",
-            "users": users, "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem"),
-            "quic": {"max_bidi_streams": 2}
+            "type": kind, "tag": "remote", "listen": "127.0.0.1:0",
+            "users": users,
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            },
+            "transport": {"type": "quic", "max_bidi_streams": 2}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -167,9 +171,9 @@ async fn wrong_ca_and_sni_fail_before_the_target_is_contacted() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut value = outbound("vless", remote.address.to_string(), &cert);
         if wrong_ca {
-            value["tls"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
+            value["security"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
         } else {
-            value["tls"]["server_name"] = json!("wrong.test");
+            value["security"]["server_name"] = json!("wrong.test");
         }
         let local = Running::start(downstream(value)).await;
         timeout(WAIT, async {
@@ -207,11 +211,11 @@ fn quic_transport_rejects_missing_security_and_misplaced_parameters() {
             .is_ok()
     );
     for (pointer, value) in [
-        ("/outbounds/0/tls", Value::Null),
+        ("/outbounds/0/security", Value::Null),
         ("/outbounds/0/transport/path", json!("/not-http")),
         ("/outbounds/0/transport/host", json!("localhost")),
-        ("/outbounds/0/transport/quic/max_bidi_streams", json!(0)),
-        ("/outbounds/0/transport/quic/idle_timeout_ms", json!(0)),
+        ("/outbounds/0/transport/max_bidi_streams", json!(0)),
+        ("/outbounds/0/transport/idle_timeout_ms", json!(0)),
         ("/outbounds/0/transport/type", json!("ws")),
     ] {
         let mut value_at = base.clone();

@@ -6,7 +6,7 @@ use tokio::{
 };
 const WAIT: Duration = Duration::from_secs(3);
 fn context() -> Arc<Context> {
-    let config = crate::Config::from_json(r#"{"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},"limits":{"udp_queue_bytes":4,"udp_queue_packets":1,"max_udp_associations":1,"handshake_timeout_ms":300}}"#).unwrap();
+    let config = crate::Config::from_json(r#"{"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},"limits":{"udp_queue_bytes":4,"udp_queue_packets":1,"max_udp_associations":1,"handshake_timeout_ms":300}}"#).unwrap();
     Arc::new(Context::new(&config).unwrap())
 }
 fn request(target: &str) -> Vec<u8> {
@@ -41,7 +41,7 @@ async fn response_frame<S: AsyncRead + Unpin>(client: &mut S) -> Vec<u8> {
 fn spawn(
     wire: tokio::io::DuplexStream,
     ctx: Arc<Context>,
-    permit: crate::runtime::HandshakePermits,
+    permit: crate::admission::HandshakePermits,
     deadline: Instant,
 ) -> tokio::task::JoinHandle<io::Result<()>> {
     tokio::spawn(async move {
@@ -78,7 +78,7 @@ async fn slow_partial_head_deadline_returns_handshake_permit_without_dial_or_chi
     let task = spawn(
         wire,
         ctx.clone(),
-        crate::runtime::HandshakePermits::new(permit, None),
+        crate::admission::HandshakePermits::new(permit, None),
         Instant::now() + Duration::from_millis(30),
     );
     client
@@ -106,7 +106,7 @@ async fn h1_uot_shared_bytes_and_slot_limits_release_after_cancel_without_instan
     let task = spawn(
         wire,
         ctx.clone(),
-        crate::runtime::HandshakePermits::new(slots.clone().acquire_owned().await.unwrap(), None),
+        crate::admission::HandshakePermits::new(slots.clone().acquire_owned().await.unwrap(), None),
         Instant::now() + WAIT,
     );
     client
@@ -133,7 +133,7 @@ async fn h1_uot_shared_bytes_and_slot_limits_release_after_cancel_without_instan
     let other_task = spawn(
         other_wire,
         ctx.clone(),
-        crate::runtime::HandshakePermits::new(slots.clone().acquire_owned().await.unwrap(), None),
+        crate::admission::HandshakePermits::new(slots.clone().acquire_owned().await.unwrap(), None),
         Instant::now() + WAIT,
     );
     other
@@ -210,7 +210,7 @@ async fn aborting_partial_uot_or_truncated_padding_does_not_leave_reader_or_udp_
         let task = spawn(
             wire,
             ctx.clone(),
-            crate::runtime::HandshakePermits::new(
+            crate::admission::HandshakePermits::new(
                 slots.clone().acquire_owned().await.unwrap(),
                 None,
             ),

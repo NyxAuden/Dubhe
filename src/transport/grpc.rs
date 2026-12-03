@@ -23,8 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Inbound;
 use crate::forward::{Context, Lease};
-use crate::protocol::{trojan, vless, vmess};
-use crate::session::Command;
+use crate::protocol::vmess;
 use crate::telemetry::{Gauge, Guard as GaugeGuard};
 
 const MAX_MESSAGE: usize = 1 << 20;
@@ -544,7 +543,7 @@ pub(crate) async fn serve(
     security: Option<crate::tls::InboundSecurity>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -612,15 +611,13 @@ pub(crate) async fn serve(
 
     let connection_slots = Arc::new(Semaphore::new(per_connection));
     let mut rpcs = JoinSet::new();
-    let grpc = match &*inbound {
-        Inbound::VlessGrpc { grpc, .. }
-        | Inbound::VmessGrpc { grpc, .. }
-        | Inbound::TrojanGrpc { grpc, .. } => grpc.clone(),
+    let grpc = match &inbound.transport {
+        Some(crate::config::InboundTransport::Grpc(grpc)) => grpc.clone(),
         _ => return Err(io::Error::other("入口不是gRPC")),
     };
     // 许可由**认证成功**释放，不是「收到 RPC」：把可共享的槽传进
     // `accept_rpc` → `dispatch`，由各协议握手成功处调用 `release()`。
-    let auth = crate::runtime::AuthSlot::new(handshake);
+    let auth = crate::admission::AuthSlot::new(handshake);
     // 物理准备完成前pipeline的合法RPC先有界持有，不进入协议业务。
     let mut pending: Vec<(Request<RecvStream>, SendResponse<prost::bytes::Bytes>)> = Vec::new();
 
@@ -851,7 +848,7 @@ impl RpcScope {
 fn accept_rpc(
     request: Request<RecvStream>,
     respond: SendResponse<prost::bytes::Bytes>,
-    auth: &crate::runtime::AuthSlot,
+    auth: &crate::admission::AuthSlot,
     deadline: Instant,
     inbound: &Inbound,
     grpc: &crate::config::Grpc,
@@ -1015,7 +1012,7 @@ async fn run_rpc(
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
     mut scope: RpcScope,
-    auth: crate::runtime::AuthSlot,
+    auth: crate::admission::AuthSlot,
 ) {
     let response = Response::builder()
         .status(StatusCode::OK)
@@ -1071,93 +1068,33 @@ async fn run_rpc(
 }
 
 async fn dispatch<S>(
-    mut app: S,
+    app: S,
     inbound: &Inbound,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
     deadline: Instant,
     lease: Lease,
-    auth: &crate::runtime::AuthSlot,
+    auth: &crate::admission::AuthSlot,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
-    match inbound {
-        Inbound::VlessGrpc {
-            tag, users, xudp, ..
-        } => {
-            let mut app: Box<dyn crate::tls::Io> = match ctx.vless_encryption(tag) {
-                Some(prepared) => Box::new(
-                    timeout_at(deadline, prepared.accept(app))
-                        .await
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::TimedOut, "gRPC/VLESS Encryption 超时")
-                        })??,
-                ),
-                None => Box::new(app),
-            };
-            let accepted = timeout_at(deadline, vless::read_plain_request(&mut app, users, *xudp))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "gRPC/VLESS认证超时"))??;
-            // 认证成功：此刻才归还握手名额。
-            auth.release();
-            crate::runtime::serve_plain_vless_scoped(
-                app,
-                accepted,
-                tag,
-                ctx,
-                duration,
-                *xudp,
-                Some(lease),
-            )
-            .await
-        }
-        Inbound::TrojanGrpc { tag, users, .. } => {
-            let request = timeout_at(deadline, trojan::read_request(&mut app, users))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "gRPC/Trojan认证超时"))??;
-            auth.release();
-            match request.command {
-                Command::Connect => {
-                    crate::runtime::serve_trojan_connect(app, tag, ctx, &request).await
-                }
-                Command::UdpAssociate => {
-                    crate::udp::trojan_scoped(
-                        app,
-                        ctx,
-                        tag.clone(),
-                        Some(lease),
-                        request.user.as_deref(),
-                    )
-                    .await
-                }
-                Command::Bind => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "该协议不支持 BIND",
-                )),
-            }
-        }
-        Inbound::VmessGrpc { tag, .. } => {
-            let prepared = vmess.ok_or_else(|| io::Error::other("VMess未准备"))?;
-            let accepted = timeout_at(deadline, prepared.handshake(&mut app, true))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "gRPC/VMess认证超时"))??;
-            auth.release();
-            let allow_udp = prepared.allow_udp();
-            crate::runtime::serve_vmess_scoped(
-                app,
-                accepted,
-                tag,
-                ctx,
-                duration,
-                allow_udp,
-                Some(lease),
-            )
-            .await
-        }
-        _ => Err(io::Error::other("入口不是gRPC")),
-    }
+    crate::transport::v2ray_tunnel::dispatch_stream(
+        app,
+        inbound,
+        vmess,
+        ctx,
+        deadline,
+        crate::transport::v2ray_tunnel::DispatchOptions {
+            label: "gRPC",
+            tls_enabled: true,
+            vless_mode: crate::transport::v2ray_tunnel::VlessAuthMode::PlainRequest,
+            count_reject: false,
+            lease: Some(lease),
+        },
+        || auth.release(),
+    )
+    .await
 }
 
 async fn pump_in(

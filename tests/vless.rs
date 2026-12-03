@@ -19,8 +19,7 @@ fn config(cert: &Certificate) -> Value {
     value["inbounds"] = json!([{
         "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
-        "certificate":cert.dir.path().join("cert.pem"),
-        "private_key":cert.dir.path().join("key.pem")
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}
     }]);
     value
 }

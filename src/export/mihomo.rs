@@ -1,0 +1,240 @@
+use super::*;
+
+/// Mihomo（Clash.Meta）客户端配置：只导 proxies，规则交给用户。
+pub(super) fn export_mihomo(nodes: &[Node], report: &mut ExportReport) -> Value {
+    let mut proxies = Vec::new();
+    for node in nodes {
+        match mihomo_proxy(node) {
+            Ok(value) => proxies.push(value),
+            Err(reason) => report.skip(Target::Mihomo.name(), &node.tag, &reason),
+        }
+    }
+    let names: Vec<Value> = proxies
+        .iter()
+        .filter_map(|proxy| proxy.get("name").cloned())
+        .collect();
+    // 代理组名不能与任一代理同名，否则 Mihomo 报代理组循环。
+    let group = free_name("PROXY", nodes.iter().map(|node| node.tag.as_str()));
+    json!({
+        "mixed-port": 7890,
+        "mode": "rule",
+        "log-level": "warning",
+        "proxies": proxies,
+        "proxy-groups": [{
+            "name": group,
+            "type": "select",
+            "proxies": names
+        }],
+        "rules": [format!("MATCH,{group}")]
+    })
+}
+
+pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
+    let mut out = Map::new();
+    out.insert("name".into(), json!(node.tag));
+    out.insert("server".into(), json!(node.host));
+    out.insert("port".into(), json!(node.port));
+    match (&node.protocol, &node.credential) {
+        (Protocol::Vless, Credential::Uuid { uuid, flow }) => {
+            out.insert("type".into(), json!("vless"));
+            out.insert("uuid".into(), json!(uuid));
+            if let Some(flow) = flow {
+                out.insert("flow".into(), json!(flow));
+            }
+            if let Some(encryption) = &node.vless_encryption {
+                out.insert("encryption".into(), json!(encryption));
+            }
+        }
+        (Protocol::Vmess, Credential::Uuid { uuid, .. }) => {
+            out.insert("type".into(), json!("vmess"));
+            out.insert("uuid".into(), json!(uuid));
+            out.insert("alterId".into(), json!(0));
+            out.insert("cipher".into(), json!("auto"));
+        }
+        (Protocol::Trojan, Credential::Password { password }) => {
+            // Mihomo 的 trojan 实现无条件 TLS（TrojanOption 没有 tls 开关），
+            // 明文 trojan 只会得到 "first record does not look like a TLS handshake"。
+            if node.security == Security::None {
+                return Err("Mihomo 的 trojan 强制 TLS，无法连接明文 trojan".to_owned());
+            }
+            out.insert("type".into(), json!("trojan"));
+            out.insert("password".into(), json!(password));
+        }
+        (Protocol::Shadowsocks, Credential::Shadowsocks { method, password }) => {
+            out.insert("type".into(), json!("ss"));
+            out.insert("cipher".into(), json!(method));
+            out.insert("password".into(), json!(password));
+        }
+        (
+            Protocol::Hysteria2,
+            Credential::Hysteria2 {
+                password,
+                obfs,
+                up_mbps,
+                down_mbps,
+            },
+        ) => {
+            out.insert("type".into(), json!("hysteria2"));
+            out.insert("password".into(), json!(password));
+            // Mihomo 的 up/down 是带单位的字符串，未指定单位时按 Mbps。
+            if let Some(up) = up_mbps {
+                out.insert("up".into(), json!(format!("{up} Mbps")));
+            }
+            if let Some(down) = down_mbps {
+                out.insert("down".into(), json!(format!("{down} Mbps")));
+            }
+            if let Some(obfs) = obfs {
+                out.insert("obfs".into(), json!(obfs.kind));
+                out.insert("obfs-password".into(), json!(obfs.password));
+                if let Some(min) = obfs.min_packet_size {
+                    out.insert("obfs-min-packet-size".into(), json!(min));
+                }
+                if let Some(max) = obfs.max_packet_size {
+                    out.insert("obfs-max-packet-size".into(), json!(max));
+                }
+            }
+        }
+        (
+            Protocol::Tuic,
+            Credential::Tuic {
+                uuid,
+                password,
+                congestion_control,
+                ..
+            },
+        ) => {
+            out.insert("type".into(), json!("tuic"));
+            out.insert("uuid".into(), json!(uuid));
+            out.insert("password".into(), json!(password));
+            if let Some(control) = congestion_control {
+                out.insert("congestion-controller".into(), json!(control));
+            }
+        }
+        (Protocol::AnyTls, Credential::Password { password }) => {
+            out.insert("type".into(), json!("anytls"));
+            out.insert("password".into(), json!(password));
+        }
+        (
+            Protocol::Snell,
+            Credential::Snell {
+                psk,
+                version,
+                userkey,
+                mode,
+                obfs_mode,
+            },
+        ) => {
+            // Mihomo v1.19.33 的 Snell 只到 v5；v6 会被内核拒绝
+            // （文档写的是 1-6，与实测不符）。
+            if *version > 5 {
+                return Err(format!("Mihomo 不支持 Snell v{version}（最高 v5）"));
+            }
+            out.insert("type".into(), json!("snell"));
+            out.insert("psk".into(), json!(psk));
+            out.insert("version".into(), json!(version));
+            if let Some(userkey) = userkey {
+                out.insert("userkey".into(), json!(userkey));
+            }
+            if let Some(mode) = mode {
+                out.insert("mode".into(), json!(mode));
+            }
+            if let Some(obfs) = obfs_mode {
+                out.insert("obfs-opts".into(), json!({"mode": obfs}));
+            }
+        }
+        _ => {
+            return Err(format!("{:?} 不是 Mihomo 支持的协议", node.protocol));
+        }
+    }
+
+    match node.transport {
+        Transport::Tcp => {}
+        Transport::Ws { ref path, ref host } => {
+            out.insert("network".into(), json!("ws"));
+            let mut opts = json!({"path": path});
+            if let Some(host) = host {
+                opts["headers"] = json!({"Host": host});
+            }
+            out.insert("ws-opts".into(), opts);
+        }
+        Transport::Grpc { ref path, .. } => {
+            out.insert("network".into(), json!("grpc"));
+            // Mihomo 对以 `/` 开头的 service name 原样作为请求路径。
+            out.insert(
+                "grpc-opts".into(),
+                json!({"grpc-service-name": xray_grpc_name(path)?}),
+            );
+        }
+        Transport::HttpUpgrade { ref path, ref host } => {
+            // Mihomo 把 HTTPUpgrade 表达为 ws 的一个选项。
+            out.insert("network".into(), json!("ws"));
+            let mut opts = json!({"path": path, "v2ray-http-upgrade": true});
+            if let Some(host) = host {
+                opts["headers"] = json!({"Host": host});
+            }
+            out.insert("ws-opts".into(), opts);
+        }
+        Transport::Xhttp {
+            ref path,
+            ref host,
+            ref mode,
+        } => {
+            out.insert("network".into(), json!("xhttp"));
+            let mut opts = json!({"path": path, "mode": mode});
+            if let Some(host) = host {
+                opts["host"] = json!(host);
+            }
+            out.insert("xhttp-opts".into(), opts);
+        }
+        Transport::Kcp { bare, ref reason } => {
+            if !bare {
+                return Err(reason.clone().unwrap_or_else(|| "mKCP 无法导出".to_owned()));
+            }
+            out.insert("network".into(), json!("mkcp"));
+        }
+        Transport::Http { ref path, ref host } => {
+            out.insert("network".into(), json!("http"));
+            let mut opts = json!({"path": [path]});
+            if let Some(host) = host {
+                opts["headers"] = json!({"Host": [host]});
+            }
+            out.insert("http-opts".into(), opts);
+        }
+        Transport::Quic => {
+            return Err("Mihomo 不支持 V2Ray QUIC 传输".to_owned());
+        }
+    }
+
+    match &node.security {
+        Security::None => {}
+        Security::Tls { server_name } => {
+            out.insert("tls".into(), json!(true));
+            if let Some(name) = server_name {
+                out.insert("servername".into(), json!(name));
+            }
+            // TUIC 服务端配了 alpn 时客户端必须匹配（Mihomo 放在顶层）。
+            if let Credential::Tuic { alpn, .. } = &node.credential
+                && !alpn.is_empty()
+            {
+                out.insert("alpn".into(), json!(alpn));
+            }
+        }
+        Security::Reality {
+            public_key,
+            short_id,
+            server_name,
+        } => {
+            out.insert("tls".into(), json!(true));
+            out.insert("servername".into(), json!(server_name));
+            out.insert(
+                "reality-opts".into(),
+                json!({
+                    "public-key": public_key,
+                    "short-id": short_id
+                }),
+            );
+            out.insert("client-fingerprint".into(), json!("chrome"));
+        }
+    }
+    Ok(Value::Object(out))
+}

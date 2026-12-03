@@ -16,8 +16,11 @@ fn config(cert: Option<&Certificate>) -> Value {
     let mut v = socks_config();
     let mut inbound = json!({"type":"vmess","tag":"vmess","listen":"127.0.0.1:0","users":[{"name":"test","uuid":client::UUID}]});
     if let Some(c) = cert {
-        inbound["certificate"] = json!(c.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(c.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": c.dir.path().join("cert.pem"),
+            "private_key": c.dir.path().join("key.pem"),
+        });
     }
     v["inbounds"] = json!([inbound]);
     v
@@ -685,8 +688,11 @@ async fn documented_vmess_templates_cli_check_and_real_start_after_placeholder_r
         value["inbounds"][0]["listen"] = json!("127.0.0.1:0");
         value["inbounds"][0]["users"][0]["uuid"] = json!(client::UUID);
         if tls {
-            value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-            value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+            value["inbounds"][0]["security"] = json!({
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem"),
+            });
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
@@ -893,7 +899,7 @@ async fn shared_global_connections_reject_old_listener_then_recover_after_auth_t
 async fn native_udp_fixed_target_relays_through_a_socks5_outbound() {
     // 落地机：SOCKS5 入口，出站直连。
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "up", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

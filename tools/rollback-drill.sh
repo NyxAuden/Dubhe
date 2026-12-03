@@ -74,12 +74,15 @@ write_cfg() {
   # $1 = 文件路径, $2 = 密码
   cat > "$1" <<JSON
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [{
     "type": "trojan", "tag": "trojan-tls", "listen": "127.0.0.1:${PORT}",
     "users": [{"name":"trial","password":"$2"}],
-    "certificate": "/var/tmp/dubhe-rollback/cfg/cert.pem",
-    "private_key": "/var/tmp/dubhe-rollback/cfg/key.pem"
+    "security": {
+      "type": "tls",
+      "certificate": "/var/tmp/dubhe-rollback/cfg/cert.pem",
+      "private_key": "/var/tmp/dubhe-rollback/cfg/key.pem"
+    }
   }],
   "outbounds": [{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
   "route": {

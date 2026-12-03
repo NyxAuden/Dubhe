@@ -316,17 +316,17 @@ impl Protocol {
             | Self::VlessEncryption
             | Self::VlessReality
             | Self::Vmess => {
-                // 承载变体需要把 type 换成对应入口名。
+                // 承载变体保持基础协议名，传输与安全层正交写入。
                 inbound["type"] = json!(match self {
-                    Self::VlessWs => "vless-ws",
-                    Self::VlessGrpc => "vless-grpc",
-                    Self::VlessXhttp => "vless-xhttp",
-                    Self::VlessHttpUpgrade => "vless-httpupgrade",
-                    Self::VlessHttp => "vless-http",
-                    Self::VlessKcp => "vless-kcp",
-                    Self::VlessQuic => "vless-quic",
-                    Self::VlessEncryption => "vless",
-                    Self::VlessReality => "vless-reality",
+                    Self::VlessWs
+                    | Self::VlessGrpc
+                    | Self::VlessXhttp
+                    | Self::VlessHttpUpgrade
+                    | Self::VlessHttp
+                    | Self::VlessKcp
+                    | Self::VlessQuic
+                    | Self::VlessEncryption
+                    | Self::VlessReality => "vless",
                     _ => self.name(),
                 });
                 inbound["tag"] = json!(self.mode());
@@ -341,11 +341,8 @@ impl Protocol {
                     let target = target.expect("REALITY 缺少 target");
                     // REALITY 不用常规证书：临时证书由私钥 + 客户端公钥派生，
                     // 证书链来自 target 的真实 TLS 握手。
-                    if let Some(map) = inbound.as_object_mut() {
-                        map.remove("certificate");
-                        map.remove("private_key");
-                    }
-                    inbound["reality"] = json!({
+                    inbound["security"] = json!({
+                        "type": "reality",
                         "target": {"host": target.ip().to_string(), "port": target.port()},
                         "private_key": REALITY_PRIVATE,
                         "server_names": ["localhost"],
@@ -362,23 +359,30 @@ impl Protocol {
                 }
                 // 承载配置：路径必须与客户端一致。
                 match self {
-                    Self::VlessWs => inbound["websocket"] = json!({"path": "/ws"}),
-                    Self::VlessGrpc => inbound["grpc"] = json!({"path": "/TunService/Tun"}),
-                    Self::VlessXhttp => inbound["xhttp"] = json!({"path": "/xhttp"}),
-                    Self::VlessHttpUpgrade => {
-                        inbound["httpupgrade"] = json!({"path": "/httpupgrade"})
+                    Self::VlessWs => inbound["transport"] = json!({"type": "ws", "path": "/ws"}),
+                    Self::VlessGrpc => {
+                        inbound["transport"] = json!({"type": "grpc", "path": "/TunService/Tun"})
                     }
-                    Self::VlessHttp => inbound["http"] = json!({"path": "/http"}),
+                    Self::VlessXhttp => {
+                        inbound["transport"] = json!({"type": "xhttp", "path": "/xhttp"})
+                    }
+                    Self::VlessHttpUpgrade => {
+                        inbound["transport"] =
+                            json!({"type": "httpupgrade", "path": "/httpupgrade"})
+                    }
+                    Self::VlessHttp => {
+                        inbound["transport"] = json!({"type": "http", "path": "/http"})
+                    }
                     Self::VlessKcp => {
                         // 明文本地回环测试：显式豁免并移除基础模板带的证书，
                         // 否则内核会走 kcp+TLS，而测试只验证明文字节流。
+                        inbound["transport"] = json!({"type": "kcp"});
                         inbound["allow_insecure_transport"] = json!(true);
                         if let Some(map) = inbound.as_object_mut() {
-                            map.remove("certificate");
-                            map.remove("private_key");
+                            map.remove("security");
                         }
                     }
-                    Self::VlessQuic => inbound["quic"] = json!({}),
+                    Self::VlessQuic => inbound["transport"] = json!({"type": "quic"}),
                     _ => {}
                 }
             }

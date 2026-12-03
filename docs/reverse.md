@@ -44,18 +44,17 @@ Portal 侧（接收 Bridge 拨入）推荐 Xray 写法，可以直接照搬：
 命中指向 `reverse` 出站的路由，就能注册成载体。
 
 旧配置若依赖「命令 4 的固定域名 `v1.rvs.cool` 被路由到 `reverse` 出站」来定
-归属，需要显式打开顶层开关：
+归属，需要在对应的 `reverse` 出站显式打开 `route_fallback`：
 
 ```json
-{ "reverse_route_fallback": true }
+{ "type": "reverse", "tag": "portal", "domain": "v1.rvs.cool", "route_fallback": true }
 ```
 
 打开后回落行为与从前一致，但**任何已认证账户都能注册载体**，只应在这种受控
 部署里使用。该开关默认关闭，且不持久化到运行期以外的任何地方（它就是普通配置
 字段）。
 
-Bridge 侧仍用顶层 `reverse_bridges`（Xray 的对应写法是给 `vless` 出站加
-`settings.reverse.tag`）。
+Bridge 侧在顶层 `services` 中以 `{"type": "reverse_bridge", ...}` 声明（Xray 的对应写法是给 `vless` 出站加 `settings.reverse.tag`）。
 
 ## 配置
 
@@ -85,20 +84,21 @@ Bridge 配置：
 
 ```json
 {
+  "version": 2,
   "outbounds": [
     { "type": "vless", "tag": "portal-link", "endpoint": "portal.example:443",
       "uuid": "REPLACE_WITH_PORTAL_UUID",
-      "tls": { "ca_file": "/etc/ssl/private/portal-ca.pem", "server_name": "portal.example" } },
+      "security": { "type": "tls", "ca_file": "/etc/ssl/private/portal-ca.pem", "server_name": "portal.example" } },
     { "type": "direct", "tag": "direct" }
   ],
-  "reverse_bridges": [
-    { "tag": "bridge", "outbound": "portal-link", "reconnect_ms": 5000 }
+  "services": [
+    { "type": "reverse_bridge", "tag": "bridge", "outbound": "portal-link", "reconnect_ms": 5000 }
   ],
   "route": { "default": "direct" }
 }
 ```
 
-- `reverse_bridges[].outbound` 必须引用本配置中已存在的 `vless` 出站；该出站的
+- `reverse_bridge` 服务的 `outbound` 必须引用本配置中已存在的 `vless` 出站；该出站的
   endpoint、TLS、`flow`（含 Vision）、`transport`、VLESS Encryption 与 `via` 链
   全部复用标准出站校验。
 - `tag` 是 Bridge 的本地 Mux 服务端 inbound tag，参与 Bridge 侧路由匹配。

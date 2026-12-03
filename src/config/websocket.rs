@@ -1,4 +1,4 @@
-use std::{fmt, net::Ipv6Addr, path::Path};
+use std::{fmt, net::Ipv6Addr};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -196,33 +196,7 @@ pub(super) fn validate_user_count(count: usize, inbound_index: usize) -> Result<
     Ok(())
 }
 
-pub(super) fn validate_tls(
-    certificate: Option<&Path>,
-    private_key: Option<&Path>,
-    allow_plaintext: bool,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        certificate.is_some() == private_key.is_some(),
-        "inbounds[{inbound_index}].certificate 和 private_key 必须成对配置"
-    );
-    ensure!(
-        certificate.is_some() || allow_plaintext,
-        "inbounds[{inbound_index}] 无 TLS 的 VLESS/Trojan WebSocket 必须显式设置 allow_insecure_transport=true"
-    );
-    Ok(())
-}
-
 fn valid_path(path: &str) -> bool {
-    fn hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
     let bytes = path.as_bytes();
     if !(1..=1024).contains(&bytes.len()) || !path.starts_with('/') {
         return false;
@@ -234,7 +208,10 @@ fn valid_path(path: &str) -> bool {
             let Some(pair) = bytes.get(offset + 1..offset + 3) else {
                 return false;
             };
-            let (Some(high), Some(low)) = (hex(pair[0]), hex(pair[1])) else {
+            let (Some(high), Some(low)) = (
+                crate::util::hex_digit(pair[0]),
+                crate::util::hex_digit(pair[1]),
+            ) else {
                 return false;
             };
             let decoded = (high << 4) | low;

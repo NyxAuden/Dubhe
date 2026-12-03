@@ -5,7 +5,7 @@ mod h1;
 const WAIT: Duration = Duration::from_secs(3);
 
 fn context() -> Context {
-    let config = crate::Config::from_json(r#"{"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}"#).unwrap();
+    let config = crate::Config::from_json(r#"{"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}"#).unwrap();
     Context::new(&config).unwrap()
 }
 struct Fixture {
@@ -32,9 +32,9 @@ fn fixture(version: NaiveHttpVersion, peer: std::net::SocketAddr) -> Fixture {
         NaiveHttpVersion::H2 => b"h2".to_vec(),
         NaiveHttpVersion::H3 => b"h3".to_vec(),
     }];
-    let config = crate::Config::from_json(&serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
-        "outbounds":[{"type":"naive","tag":"up","endpoint":peer.to_string(),"username":"u","password":"p","tls":{"ca_file":dir.path().join("cert.pem"),"server_name":"localhost"},
-        "naive":{"http_version":version,"h1_padding":version == NaiveHttpVersion::H1,"udp_over_tcp":true,"extra_headers":{"x-extra":"independent-peer"}}}],"route":{"default":"up"}}).to_string()).unwrap();
+    let config = crate::Config::from_json(&serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+        "outbounds":[{"type":"naive","tag":"up","endpoint":peer.to_string(),"username":"u","password":"p","security":{"type":"tls","ca_file":dir.path().join("cert.pem"),"server_name":"localhost"},
+        "http_version":version,"h1_padding":version == NaiveHttpVersion::H1,"udp_over_tcp":true,"extra_headers":{"x-extra":"independent-peer"}}],"route":{"default":"up"}}).to_string()).unwrap();
     let proxy = crate::route::Router::new(&config)
         .unwrap()
         .proxy_by_tag("up")
@@ -586,15 +586,15 @@ async fn routed_uot_budget_empty_packet_and_drop_release_all_permits() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let config=crate::Config::from_json(&serde_json::json!({"version":1,
-        "inbounds":[{"type":"naive","tag":"up","listen":"127.0.0.1:0","users":[{"name":"u","password":"p"}],"certificate":dir.path().join("cert.pem"),"private_key":dir.path().join("key.pem")}],
+    let config=crate::Config::from_json(&serde_json::json!({"version":2,
+        "inbounds":[{"type":"naive","tag":"up","listen":"127.0.0.1:0","users":[{"name":"u","password":"p"}],"security":{"type":"tls","certificate":dir.path().join("cert.pem"),"private_key":dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}}).to_string()).unwrap();
     let server = crate::Server::bind(config).await.unwrap();
     let address = server.local_addr("up").unwrap();
     let stop = CancellationToken::new();
     let task = tokio::spawn(server.run(stop.clone()));
-    let config=crate::Config::from_json(&serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
-        "outbounds":[{"type":"naive","tag":"up","endpoint":address.to_string(),"username":"u","password":"p","tls":{"ca_file":dir.path().join("cert.pem"),"server_name":"localhost"},"naive":{"udp_over_tcp":true}}],
+    let config=crate::Config::from_json(&serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+        "outbounds":[{"type":"naive","tag":"up","endpoint":address.to_string(),"username":"u","password":"p","security":{"type":"tls","ca_file":dir.path().join("cert.pem"),"server_name":"localhost"},"udp_over_tcp":true}],
         "route":{"default":"up"},"limits":{"udp_queue_bytes":4,"udp_queue_packets":1}}).to_string()).unwrap();
     let ctx = Arc::new(Context::new(&config).unwrap());
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -46,9 +46,9 @@ enum Protocol {
 impl Protocol {
     fn name(self) -> &'static str {
         match self {
-            Self::Vless => "vless-ws",
-            Self::Vmess => "vmess-ws",
-            Self::Trojan => "trojan-ws",
+            Self::Vless => "vless",
+            Self::Vmess => "vmess",
+            Self::Trojan => "trojan",
         }
     }
 }
@@ -73,7 +73,7 @@ fn config(protocol: Protocol, mode: Mode, cert: Option<&Certificate>) -> Value {
     let mut value = socks_config();
     let mut inbound = json!({
         "type":protocol.name(), "tag":"early", "listen":"127.0.0.1:0",
-        "websocket":{"path":"/proxy"}
+        "transport":{"type":"ws","path":"/proxy"}
     });
     inbound["users"] = match protocol {
         Protocol::Vless => json!([{"name":"test", "uuid":VLESS_UUID}]),
@@ -87,10 +87,13 @@ fn config(protocol: Protocol, mode: Mode, cert: Option<&Certificate>) -> Value {
     if matches!(mode, Mode::Custom) {
         early["header_name"] = json!("X-Proxy-Early");
     }
-    inbound["websocket"]["early_data"] = early;
+    inbound["transport"]["early_data"] = early;
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else if !matches!(protocol, Protocol::Vmess) {
         inbound["allow_insecure_transport"] = json!(true);
     }

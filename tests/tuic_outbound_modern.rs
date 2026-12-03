@@ -20,18 +20,18 @@ fn outbound(
     mode: &str,
 ) -> Value {
     json!({"type":"tuic","tag":"up","endpoint":address.to_string(),"uuid":UUID,"password":PASSWORD,
-        "tls":{"ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
-        "tuic":{"congestion_control":algorithm,"zero_rtt_handshake":early,"udp_relay_mode":mode}})
+        "security":{"type":"tls","ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
+        "congestion_control":algorithm,"zero_rtt_handshake":early,"udp_relay_mode":mode})
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
     "outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
     "limits":{"dial_timeout_ms":800,"handshake_timeout_ms":1500,"shutdown_timeout_ms":500}})
 }
 async fn upstream(cert: &Certificate) -> Running {
-    Running::start(json!({"version":1,"inbounds":[{"type":"tuic","tag":"upstream","listen":"127.0.0.1:0",
+    Running::start(json!({"version":2,"inbounds":[{"type":"tuic","tag":"upstream","listen":"127.0.0.1:0",
         "users":[{"name":"u","uuid":UUID,"password":PASSWORD}],"zero_rtt_handshake":true,
-        "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
         "limits":{"handshake_timeout_ms":1500,"shutdown_timeout_ms":500}})).await
 }
@@ -65,15 +65,19 @@ fn policies_are_explicit_default_safe_and_strict() {
     for algorithm in ["cubic", "new_reno", "new-reno", "bbr"] {
         for early in [false, true] {
             let mut value = base.clone();
-            value["outbounds"][0]["tuic"]["congestion_control"] = json!(algorithm);
-            value["outbounds"][0]["tuic"]["zero_rtt_handshake"] = json!(early);
+            value["outbounds"][0]["congestion_control"] = json!(algorithm);
+            value["outbounds"][0]["zero_rtt_handshake"] = json!(early);
             Config::from_json(&value.to_string()).unwrap();
         }
     }
     let mut default = base.clone();
-    default["outbounds"][0]["tuic"] = json!({});
+    for key in ["congestion_control", "zero_rtt_handshake", "udp_relay_mode"] {
+        default["outbounds"][0].as_object_mut().unwrap().remove(key);
+    }
     let parsed = Config::from_json(&default.to_string()).unwrap();
-    let options = parsed.outbounds[0].tuic.as_ref().unwrap();
+    let dubhe::config::OutboundSpec::Tuic(options) = &parsed.outbounds[0].spec else {
+        panic!("expected tuic outbound");
+    };
     assert!(!options.zero_rtt_handshake);
     assert!(options.congestion_control.is_none());
     for (field, value) in [
@@ -85,7 +89,7 @@ fn policies_are_explicit_default_safe_and_strict() {
         ("udp_over_stream", json!(true)),
     ] {
         let mut config = base.clone();
-        config["outbounds"][0]["tuic"][field] = value;
+        config["outbounds"][0][field] = value;
         assert!(Config::from_json(&config.to_string()).is_err(), "{field}");
     }
 }

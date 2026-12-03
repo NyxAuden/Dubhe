@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 fn config(outbounds: Value, default: &str) -> Config {
     Config::from_json(
         &json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
             "outbounds": outbounds,
             "route": {"default": default}

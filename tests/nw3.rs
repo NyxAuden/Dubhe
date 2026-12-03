@@ -118,7 +118,7 @@ async fn nw3_portal_relays_udp_with_vendored_vector_client() {
     let port = free_port();
     let socks_port = free_port();
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -126,8 +126,11 @@ async fn nw3_portal_relays_udp_with_vendored_vector_client() {
             "key": KEY,
             "morph": false,
             "out": "direct",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -172,7 +175,7 @@ async fn nw3_portal_egress_relays_udp_with_vendored_vector_client() {
     let port = free_port();
     let socks_port = free_port();
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -180,17 +183,21 @@ async fn nw3_portal_egress_relays_udp_with_vendored_vector_client() {
             "key": KEY,
             "morph": false,
             "out": "egress",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
-        "nw3_egress": {
+        "services": [{
+            "type": "nw3_egress",
             "tag": "nw3-exit",
             "endpoint": format!("127.0.0.1:{port}"),
             "key": KEY,
             "sni": "localhost",
             "pin": pin(&cert),
             "morph": false
-        },
+        }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
         "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}
@@ -233,10 +240,10 @@ async fn nw3_vector_udp_outbound_preserves_targets_and_empty_on_tls_and_quic() {
     let cert = Certificate::new();
     let port = free_port();
     let upstream = Running::start(json!({
-        "version":1,
+        "version":2,
         "inbounds":[{"type":"nw3","tag":"portal","listen":format!("127.0.0.1:{port}"),
             "key":KEY,"morph":false,"out":"direct",
-            "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+            "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
         "limits":{"shutdown_timeout_ms":500}
     })).await;
@@ -248,7 +255,7 @@ async fn nw3_vector_udp_outbound_preserves_targets_and_empty_on_tls_and_quic() {
             pin(&cert)
         );
         let downstream = Running::start(json!({
-            "version":1,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
+            "version":2,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
             "outbounds":[{"type":"nw3-vector","tag":"up","url":url}],"route":{"default":"up"},
             "limits":{"shutdown_timeout_ms":500,"dial_timeout_ms":2000}
         }))
@@ -281,16 +288,16 @@ async fn nw3_vector_udp_outbound_preserves_targets_and_empty_on_tls_and_quic() {
 async fn nw3_vector_udp_wrong_key_never_falls_back_to_direct() {
     let cert = Certificate::new();
     let port = free_port();
-    let upstream=Running::start(json!({"version":1,
+    let upstream=Running::start(json!({"version":2,
         "inbounds":[{"type":"nw3","tag":"portal","listen":format!("127.0.0.1:{port}"),"key":KEY,"morph":false,
-            "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],
+            "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":500}
     })).await;
     let url = format!(
         "vector://11111111111111111111111111111111@127.0.0.1/tcp:{port}?morph=0&sni=localhost&pin={}",
         pin(&cert)
     );
-    let downstream = Running::start(json!({"version":1,
+    let downstream = Running::start(json!({"version":2,
         "inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"nw3-vector","tag":"up","url":url}],"route":{"default":"up"},
         "limits":{"shutdown_timeout_ms":500,"dial_timeout_ms":300}
@@ -318,7 +325,7 @@ async fn nw3_vector_udp_wrong_key_never_falls_back_to_direct() {
 #[tokio::test]
 async fn nw3_udp_reject_route_does_not_open_flow() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let downstream=Running::start(json!({"version":1,
+    let downstream=Running::start(json!({"version":2,
         "inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"nw3-vector","tag":"up","url":format!("vector://{KEY}@127.0.0.1:9?morph=0&sni=localhost")},
             {"type":"reject","tag":"blocked"}],
@@ -348,7 +355,7 @@ async fn nw3_vector_outbound_relays_tcp_through_portal() {
     let cert = Certificate::new();
     let port = free_port();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -356,8 +363,11 @@ async fn nw3_vector_outbound_relays_tcp_through_portal() {
             "key": KEY,
             "morph": false,
             "out": "direct",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -370,7 +380,7 @@ async fn nw3_vector_outbound_relays_tcp_through_portal() {
         pin(&cert)
     );
     let downstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "nw3-vector", "tag": "up", "url": url}],
         "route": {"default": "up"},
@@ -408,7 +418,7 @@ async fn nw3_certificate_path_with_literal_percent_still_starts() {
 
     let port = free_port();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -416,8 +426,11 @@ async fn nw3_certificate_path_with_literal_percent_still_starts() {
             "key": KEY,
             "morph": false,
             "out": "direct",
-            "certificate": certificate,
-            "private_key": private_key
+            "security": {
+                "type": "tls",
+                "certificate": certificate,
+                "private_key": private_key
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -430,7 +443,7 @@ async fn nw3_certificate_path_with_literal_percent_still_starts() {
         pin(&cert)
     );
     let downstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "nw3-vector", "tag": "up", "url": url}],
         "route": {"default": "up"},
@@ -458,7 +471,7 @@ async fn nw3_portal_egress_relays_tcp_with_vendored_vector_client() {
     let cert = Certificate::new();
     let port = free_port();
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -466,17 +479,21 @@ async fn nw3_portal_egress_relays_tcp_with_vendored_vector_client() {
             "key": KEY,
             "morph": false,
             "out": "egress",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
-        "nw3_egress": {
+        "services": [{
+            "type": "nw3_egress",
             "tag": "nw3-exit",
             "endpoint": format!("127.0.0.1:{port}"),
             "key": KEY,
             "sni": "localhost",
             "pin": pin(&cert),
             "morph": false
-        },
+        }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
         "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}
@@ -515,7 +532,7 @@ async fn nw3_portal_relays_tcp_with_vendored_vector_client() {
     let cert = Certificate::new();
     let port = free_port();
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -523,8 +540,11 @@ async fn nw3_portal_relays_tcp_with_vendored_vector_client() {
             "key": KEY,
             "morph": false,
             "out": "direct",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -574,7 +594,7 @@ async fn nw3_portal_out_direct_respects_kernel_routes() {
     let blocked_ip = echo.address.ip().to_string();
     let port = free_port();
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "nw3",
             "tag": "nw3-in",
@@ -582,8 +602,11 @@ async fn nw3_portal_out_direct_respects_kernel_routes() {
             "key": KEY,
             "morph": false,
             "out": "direct",
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [
             {"type": "direct", "tag": "direct"},
@@ -676,33 +699,40 @@ async fn mixed_direct_and_egress_portals_keep_their_own_out() {
     // 两个 Portal 同进程：一个直连、一个走 Egress。Egress 要注册到直连那个
     // Portal 上（`out=egress` 的 Portal 自己就是出口，不需要注册）。
     let server = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             {
                 "type": "nw3", "tag": "direct-in",
                 "listen": format!("127.0.0.1:{direct_port}"),
                 "key": KEY, "morph": false, "out": "direct",
-                "certificate": cert.dir.path().join("cert.pem"),
-                "private_key": cert.dir.path().join("key.pem")
+                "security": {
+                    "type": "tls",
+                    "certificate": cert.dir.path().join("cert.pem"),
+                    "private_key": cert.dir.path().join("key.pem")
+                }
             },
             {
                 "type": "nw3", "tag": "egress-in",
                 "listen": format!("127.0.0.1:{egress_port}"),
                 "key": KEY, "morph": false, "out": "egress",
-                "certificate": cert.dir.path().join("cert.pem"),
-                "private_key": cert.dir.path().join("key.pem")
+                "security": {
+                    "type": "tls",
+                    "certificate": cert.dir.path().join("cert.pem"),
+                    "private_key": cert.dir.path().join("key.pem")
+                }
             }
         ],
         // Egress 必须注册到 `out=egress` 那个 Portal 上：它才是把流量交出去
         // 的入口。`direct-in` 与它互不影响。
-        "nw3_egress": {
+        "services": [{
+            "type": "nw3_egress",
             "tag": "nw3-exit",
             "endpoint": format!("127.0.0.1:{egress_port}"),
             "key": KEY,
             "sni": "localhost",
             "pin": pin(&cert),
             "morph": false
-        },
+        }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
         "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}

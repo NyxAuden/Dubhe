@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 fn config(kind: &str, users: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": kind,
             "tag": "proxy",
@@ -174,8 +174,11 @@ async fn tls_connect_tunnel_relays_bytes() {
     let cert = common::Certificate::new();
     let echo = Echo::tcp("127.0.0.1", false).await;
     let mut value = config("http", json!([]));
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     let mut stream = cert.connect(running.address).await;
     let request = format!(
@@ -210,8 +213,11 @@ async fn tls_h2_connect_tunnel_relays_bytes() {
     let cert = common::Certificate::new();
     let echo = Echo::tcp("127.0.0.1", false).await;
     let mut value = config("http", json!([]));
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     let tls = cert.connect_alpn(running.address, &[b"h2"]).await;
     let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
@@ -246,8 +252,11 @@ async fn tls_mixed_supports_http_and_socks_connect() {
     let cert = common::Certificate::new();
     let echo = Echo::tcp("127.0.0.1", false).await;
     let mut value = config("mixed", json!([]));
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
 
     let mut http = cert.connect(running.address).await;
@@ -297,8 +306,11 @@ async fn mixed_and_https_close_silent_handshakes() {
     let cert = common::Certificate::new();
     let mut value = config("http", json!([]));
     value["limits"] = json!({"handshake_timeout_ms": 300, "shutdown_timeout_ms": 300});
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     // 连上但不发 TLS ClientHello。
     let mut silent = TcpStream::connect(running.address).await.unwrap();
@@ -332,8 +344,11 @@ async fn h2_handshake_permit_is_bounded_and_released_on_auth() {
         "per_ip_handshakes": 1,
         "idle_timeout_ms": 60_000
     });
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
 
     // 关键：先完成 H2 握手（发出 preface/SETTINGS），但一个 CONNECT 都不发。
@@ -375,8 +390,11 @@ async fn h2_handshake_permit_is_bounded_and_released_on_auth() {
         "per_ip_handshakes": 1,
         "idle_timeout_ms": 60_000
     });
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     let echo = Echo::tcp("127.0.0.1", false).await;
     let target = authority(echo.address);

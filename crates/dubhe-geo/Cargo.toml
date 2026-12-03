@@ -1,0 +1,21 @@
+[package]
+name = "dubhe-geo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "External GeoIP, GeoSite, MMDB, and sing-box rule-set matcher for dubhe"
+
+[dependencies]
+dubhe-core = { workspace = true }
+anyhow = { workspace = true }
+ipnet = { workspace = true }
+maxminddb = { workspace = true }
+prost = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

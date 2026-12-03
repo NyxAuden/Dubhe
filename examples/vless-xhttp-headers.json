@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "vless-xhttp",
+      "type": "vless",
       "tag": "vless-xhttp-headers-in",
       "listen": "127.0.0.1:10086",
       "users": [
@@ -13,7 +13,8 @@
       ],
       "xudp": false,
       "allow_insecure_transport": true,
-      "xhttp": {
+      "transport": {
+        "type": "xhttp",
         "path": "/GunService/Tun",
         "mode": "stream-one",
         "no_sse_header": true,
@@ -24,13 +25,24 @@
         "sc_max_each_post_bytes": 1000000,
         "sc_max_buffered_posts": 30,
         "session_ttl_ms": 30000,
-        "x_padding": { "from": 100, "to": 1000 }
+        "x_padding": {
+          "from": 100,
+          "to": 1000
+        }
       }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct" }
+  "route": {
+    "default": "direct"
+  }
 }

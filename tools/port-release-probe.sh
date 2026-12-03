@@ -11,7 +11,7 @@ OUT=port-release.txt
 [ -w . ] || { echo "当前目录不可写，无法写配置"; exit 1; }
 
 cat > port.json <<'JSON' || exit 1
-{"version":1,"inbounds":[{"type":"socks5","tag":"in","listen":"127.0.0.1:31099"}],
+{"version":2,"inbounds":[{"type":"socks5","tag":"in","listen":"127.0.0.1:31099"}],
  "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}
 JSON
 

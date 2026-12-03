@@ -40,6 +40,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// 仅显式填充Naive H1使用；不放宽HTTP/Mixed或默认裸Naive的目标和方法策略。
+#[cfg_attr(not(feature = "naive"), allow(dead_code))]
 pub(crate) async fn handshake_naive_padded<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     users: &[User],

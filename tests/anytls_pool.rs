@@ -21,16 +21,16 @@ use tokio_util::sync::CancellationToken;
 const WAIT: Duration = Duration::from_secs(4);
 const PASSWORD: &str = "test-only-anytls-pool-password";
 fn upstream(cert: &Certificate) -> Value {
-    json!({"version":1,"inbounds":[{"type":"anytls","tag":"in","listen":"127.0.0.1:0","users":[{"name":"u","password":PASSWORD}],
-        "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
+    json!({"version":2,"inbounds":[{"type":"anytls","tag":"in","listen":"127.0.0.1:0","users":[{"name":"u","password":PASSWORD}],
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
         "route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300,"handshake_timeout_ms":800}})
 }
 fn proxy(cert: &Certificate, address: SocketAddr) -> Value {
     json!({"type":"anytls","tag":"up","endpoint":address.to_string(),"password":PASSWORD,
-        "tls":{"ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"}})
+        "security":{"type":"tls","ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"}})
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
         "limits":{"shutdown_timeout_ms":400,"handshake_timeout_ms":1000,"dial_timeout_ms":1000}})
 }
 struct Front {
@@ -124,7 +124,10 @@ async fn datagram(socket: &UdpSocket, target: SocketAddr, data: &[u8]) {
 #[test]
 fn example_roundtrip_default_and_explicit_pool_configuration() {
     let config = Config::from_json(include_str!("../examples/anytls-pool-outbound.json")).unwrap();
-    assert!(!config.outbounds[0].anytls.as_ref().unwrap().disable_reuse);
+    let dubhe::config::OutboundSpec::Anytls(anytls) = &config.outbounds[0].spec else {
+        panic!("expected anytls outbound");
+    };
+    assert!(!anytls.disable_reuse);
     Config::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
 }
 #[tokio::test]
@@ -134,7 +137,7 @@ async fn sequential_tcp_and_uot_share_one_tls_session_but_disabled_reuse_redials
         let up = Running::start(upstream(&cert)).await;
         let front = Front::start(up.address).await;
         let mut out = proxy(&cert, front.address);
-        out["anytls"] = json!({"disable_reuse":disabled});
+        out["disable_reuse"] = json!(disabled);
         let down = Running::start(downstream(out)).await;
         for _ in 0..2 {
             let echo = Echo::tcp("127.0.0.1", false).await;
@@ -190,7 +193,7 @@ async fn concurrent_busy_sessions_are_isolated_and_peer_fin_does_not_terminate_o
 async fn root_and_intermediate_chain_take_pool_before_tcp_tls_redial() {
     let cert = Certificate::new();
     let up = Running::start(upstream(&cert)).await;
-    let socks=Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}})).await;
+    let socks=Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}})).await;
     for last in [false, true] {
         let front = Front::start(up.address).await;
         let mut out = proxy(&cert, front.address);
@@ -226,7 +229,7 @@ async fn wrong_password_ca_and_target_reject_fail_without_business_or_session_po
     for wrong_ca in [false, true] {
         let mut out = proxy(&cert, up.address);
         if wrong_ca {
-            out["tls"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
+            out["security"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
         } else {
             out["password"] = json!("wrong");
         }
@@ -361,7 +364,7 @@ async fn review_ready_intermediate_session_skips_dns_while_miss_still_uses_resol
     let cert = Certificate::new();
     let up = Running::start(upstream(&cert)).await;
     let front = Front::start(up.address).await;
-    let socks = Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],
+    let socks = Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}})).await;
     let mut out = proxy(&cert, front.address);
     out["tag"] = json!("first");

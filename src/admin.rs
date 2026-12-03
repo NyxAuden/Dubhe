@@ -14,10 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    apply::ApplyState, config::ApiConfig, connections::Registry, telemetry::Stats,
-    transport::httpupgrade::read_head,
-};
+use crate::{apply::ApplyState, config::ApiConfig, connections::Registry, telemetry::Stats};
 
 /// 管理连接并发上限与请求期限；管理面不应占用代理业务额度。
 const MAX_CONNECTIONS: usize = 32;
@@ -90,9 +87,12 @@ async fn handle(
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let (buffer, head_end) = timeout_at(deadline, read_head(&mut stream))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "管理 API 请求头超时"))??;
+    let (buffer, head_end) = timeout_at(
+        deadline,
+        crate::util::read_http_head(&mut stream, 8_192, 1_024, "管理 API"),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "管理 API 请求头超时"))??;
     let request = match parse(&buffer[..head_end]) {
         Some(request) => request,
         None => return respond(&mut stream, deadline, 400, "Bad Request", "", b"").await,

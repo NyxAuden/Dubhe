@@ -951,37 +951,6 @@ fn valid_placement_key(placement: &str, key: &str) -> bool {
     }
 }
 
-/// HTTP/3 只能运行在 QUIC 的 TLS 1.3 之上，明文入口不可用。
-pub(super) fn validate_h3(
-    h3: bool,
-    certificate: Option<&std::path::Path>,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        !h3 || certificate.is_some(),
-        "inbounds[{inbound_index}] xhttp.h3 需要真实 TLS 证书与私钥"
-    );
-    Ok(())
-}
-
-/// XHTTP 承载的 TLS 策略与 gRPC 一致：VLESS/Trojan 可显式明文，VMess 必须真实 TLS。
-pub(super) fn validate_tls(
-    certificate: Option<&std::path::Path>,
-    private_key: Option<&std::path::Path>,
-    allow_plaintext: bool,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        certificate.is_some() == private_key.is_some(),
-        "inbounds[{inbound_index}].certificate 和 private_key 必须成对配置"
-    );
-    ensure!(
-        certificate.is_some() || allow_plaintext,
-        "inbounds[{inbound_index}] 无 TLS 的 XHTTP 入口必须显式设置 allow_insecure_transport=true"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,9 +968,10 @@ mod tests {
         let x = value(r#"{"path":"/x","h3":true}"#);
         assert!(x.h3);
         assert!(!value(r#"{"path":"/x"}"#).h3);
-        assert!(validate_h3(true, None, 0).is_err());
-        assert!(validate_h3(true, Some(std::path::Path::new("/tmp/cert.pem")), 0).is_ok());
-        assert!(validate_h3(false, None, 0).is_ok());
+        let plain = r#"{"version":2,"inbounds":[{"type":"vless","tag":"in","listen":"127.0.0.1:0","users":[{"name":"a","uuid":"00112233-4455-6677-8899-aabbccddeeff"}],"allow_insecure_transport":true,"transport":{"type":"xhttp","path":"/x","h3":true}}],"outbounds":[{"tag":"direct","type":"direct"}],"route":{"default":"direct"}}"#;
+        assert!(crate::config::Config::from_json(plain).is_err());
+        let with_tls = r#"{"version":2,"inbounds":[{"type":"vless","tag":"in","listen":"127.0.0.1:0","users":[{"name":"a","uuid":"00112233-4455-6677-8899-aabbccddeeff"}],"transport":{"type":"xhttp","path":"/x","h3":true},"security":{"type":"tls","certificate":"/tmp/cert.pem","private_key":"/tmp/key.pem"}}],"outbounds":[{"tag":"direct","type":"direct"}],"route":{"default":"direct"}}"#;
+        assert!(crate::config::Config::from_json(with_tls).is_ok());
     }
 
     #[test]

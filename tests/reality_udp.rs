@@ -16,10 +16,10 @@ fn config(target: SocketAddr, vision: bool) -> Value {
     let mut value = socks_config();
     value["limits"]["handshake_timeout_ms"] = json!(3000);
     value["limits"]["udp_idle_timeout_ms"] = json!(5000);
-    value["inbounds"] = json!([{"type":"vless-reality","tag":"reality","listen":"127.0.0.1:0",
+    value["inbounds"] = json!([{"type":"vless","tag":"reality","listen":"127.0.0.1:0",
         "xudp":true,"users":[{"name":"alice","uuid":peer::UUID,
             "flow":if vision {"xtls-rprx-vision"} else {""}}],
-        "reality":{"target":{"host":target.ip().to_string(),"port":target.port()},
+        "security":{"type":"reality","target":{"host":target.ip().to_string(),"port":target.port()},
             "private_key":URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),
             "server_names":["localhost"],"short_ids":["8172635445362718"]}}]);
     value

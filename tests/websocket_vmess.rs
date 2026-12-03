@@ -34,13 +34,16 @@ type Peer = ws::Peer<RawIo>;
 fn config(cert: Option<&Certificate>) -> Value {
     let mut value = socks_config();
     let mut inbound = json!({
-        "type":"vmess-ws", "tag":"vmess-ws", "listen":"127.0.0.1:0",
+        "type":"vmess", "tag":"vmess-ws", "listen":"127.0.0.1:0",
         "users":[{"name":"test", "uuid":client::UUID}],
-        "websocket":{"path":"/proxy"}
+        "transport":{"type":"ws","path":"/proxy"}
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     }
     value["inbounds"] = json!([inbound]);
     value["limits"]["handshake_timeout_ms"] = json!(1500);
@@ -744,8 +747,11 @@ async fn same_server_replay_authid_and_session_material_shared_across_ws_wss_and
         "type":"vmess", "tag":"old-vmess-tls", "listen":"127.0.0.1:0",
         "users":[{"name":"different-name", "uuid":client::UUID}]
     });
-    old_tls["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    old_tls["private_key"] = json!(cert.dir.path().join("key.pem"));
+    old_tls["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     value["inbounds"].as_array_mut().unwrap().extend([
         wss,
         json!({

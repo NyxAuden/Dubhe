@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "vmess-httpupgrade",
+      "type": "vmess",
       "tag": "vmess-httpupgrade-tls-in",
       "listen": "127.0.0.1:10444",
       "users": [
@@ -11,11 +11,15 @@
           "uuid": "REPLACE_WITH_A_RANDOM_VMESS_HTTPUPGRADE_UUID_BEFORE_USE"
         }
       ],
-      "httpupgrade": {
+      "transport": {
+        "type": "httpupgrade",
         "path": "/proxy"
       },
-      "certificate": "/absolute/path/to/vmess-httpupgrade/fullchain.pem",
-      "private_key": "/absolute/path/to/vmess-httpupgrade/private-key.pem"
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/vmess-httpupgrade/fullchain.pem",
+        "private_key": "/absolute/path/to/vmess-httpupgrade/private-key.pem"
+      }
     }
   ],
   "outbounds": [

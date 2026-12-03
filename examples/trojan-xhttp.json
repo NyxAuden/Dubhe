@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "trojan-xhttp",
+      "type": "trojan",
       "tag": "trojan-xhttp-in",
       "listen": "127.0.0.1:10447",
       "users": [
@@ -12,7 +12,8 @@
         }
       ],
       "allow_insecure_transport": true,
-      "xhttp": {
+      "transport": {
+        "type": "xhttp",
         "path": "/GunService/Tun",
         "mode": "auto"
       }

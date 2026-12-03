@@ -7,11 +7,11 @@ const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 fn config(transport: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{
             "type": "vless", "tag": "up", "endpoint": "127.0.0.1:24443", "uuid": UUID,
-            "tls": {"ca_file": "/not-read-during-validation.pem", "server_name": "localhost"},
+            "security": {"type": "tls", "ca_file": "/not-read-during-validation.pem", "server_name": "localhost"},
             "transport": transport
         }],
         "route": {"default": "up"}
@@ -41,13 +41,13 @@ fn xhttp_accepts_each_version_and_mode_without_implicit_downgrades() {
     plain_h2["outbounds"][0]
         .as_object_mut()
         .unwrap()
-        .remove("tls");
+        .remove("security");
     assert!(validate(plain_h2));
     let mut plain_h3 = config(json!({"type": "xhttp", "http_version": "3"}));
     plain_h3["outbounds"][0]
         .as_object_mut()
         .unwrap()
-        .remove("tls");
+        .remove("security");
     assert!(!validate(plain_h3));
 }
 
@@ -100,17 +100,17 @@ fn transport_specific_parameters_cannot_be_silently_ignored() {
 fn kcp_and_quic_reuse_existing_parameter_bounds() {
     for transport in [
         json!({"type": "kcp"}),
-        json!({"type": "kcp", "kcp": {"security": "none"}}),
-        json!({"type": "quic", "quic": {"max_bidi_streams": 2}}),
+        json!({"type": "kcp", "security": "none"}),
+        json!({"type": "quic", "max_bidi_streams": 2}),
         json!({"type": "xhttp", "http_version": "3", "quic": {"max_bidi_streams": 2}}),
     ] {
         assert!(validate(config(transport)));
     }
     for transport in [
-        json!({"type": "kcp", "kcp": {"mtu": 0}}),
-        json!({"type": "kcp", "kcp": {"tti": 0}}),
-        json!({"type": "quic", "quic": {"max_bidi_streams": 0}}),
-        json!({"type": "quic", "quic": {"idle_timeout_ms": 0}}),
+        json!({"type": "kcp", "mtu": 0}),
+        json!({"type": "kcp", "tti": 0}),
+        json!({"type": "quic", "max_bidi_streams": 0}),
+        json!({"type": "quic", "idle_timeout_ms": 0}),
     ] {
         assert!(!validate(config(transport)));
     }
@@ -140,7 +140,7 @@ fn debug_does_not_print_header_secrets_or_kcp_seed() {
     parsed.validate().unwrap();
     let debug = format!("{:?}", parsed.outbounds[0]);
     assert!(!debug.contains("private-header-token"));
-    let value = config(json!({"type": "kcp", "kcp": {"seed": "private-seed"}}));
+    let value = config(json!({"type": "kcp", "seed": "private-seed"}));
     let parsed = Config::from_json(&value.to_string()).unwrap();
     parsed.validate().unwrap();
     assert!(!format!("{:?}", parsed.outbounds[0]).contains("private-seed"));

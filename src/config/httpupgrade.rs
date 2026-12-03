@@ -37,20 +37,3 @@ pub(super) fn validate(config: &HttpUpgrade, inbound_index: usize) -> Result<()>
     }
     Ok(())
 }
-
-pub(super) fn validate_tls(
-    certificate: Option<&std::path::Path>,
-    private_key: Option<&std::path::Path>,
-    allow_plaintext: bool,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        certificate.is_some() == private_key.is_some(),
-        "inbounds[{inbound_index}].certificate 和 private_key 必须成对配置"
-    );
-    ensure!(
-        certificate.is_some() || allow_plaintext,
-        "inbounds[{inbound_index}] 无 TLS 的 HTTPUpgrade 入口必须显式设置 allow_insecure_transport=true"
-    );
-    Ok(())
-}

@@ -6,9 +6,11 @@ use super::*;
 
 // 普通 TLS Vision 与 REALITY 复用同一 VLESS 业务分派，不复制认证或 UDP codec。
 /// 反向 Mux portal 隧道的固定路由目标（与 Xray 命令 4 一致）。
+#[cfg(any(feature = "vless", feature = "vmess"))]
 pub(super) const REVERSE_TARGET: &str = "v1.rvs.cool";
 
 /// 把已认证的反向连接交给对应的 `reverse` 出站 portal。
+#[cfg(any(feature = "vless", feature = "vmess"))]
 pub(super) fn serve_reverse<S>(
     stream: S,
     inbound: &str,
@@ -29,15 +31,9 @@ where
     }
     // 优先用 `users[].reverse.tag` 声明的归属（Xray 写法）。
     // 未声明时默认拒绝：否则任何已认证账户只要命中 reverse 路由就能成为
-    // Portal 载体。旧行为需显式打开 `reverse_route_fallback`。
+    // Portal 载体。旧行为需在对应 `reverse` 出站显式打开 `route_fallback`。
     let tag = match declared {
         Some(tag) => std::sync::Arc::<str>::from(tag),
-        None if !ctx.reverse_route_fallback => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "该账户未声明 reverse.tag，不能建立反向隧道",
-            ));
-        }
         None => {
             let target = Target {
                 host: Host::Domain(REVERSE_TARGET.to_owned()),
@@ -50,12 +46,19 @@ where
                     "反向 Mux 连接未命中 reverse 出站",
                 ));
             };
+            if !ctx.reverse().allows_route_fallback(&tag) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "该账户未声明 reverse.tag，不能建立反向隧道",
+                ));
+            }
             tag
         }
     };
-    ctx.reverse.attach(&tag, stream, &ctx)
+    ctx.reverse().attach(&tag, stream, &ctx)
 }
 
+#[cfg(feature = "vless")]
 pub(super) async fn serve_controlled_vless<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -162,8 +165,7 @@ pub(super) async fn serve_controlled_vless<
                 "账户配额已用尽或已到期",
             ));
         }
-        let (stream, route, dial) =
-            crate::transport::sniff::sniff_route(&ctx, tag, stream, &target).await;
+        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
         let upstream = ctx.connect_routed(tag, &route, &dial).await?;
         let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
         return forward::relay(stream, upstream, ctx.stats.clone()).await;
@@ -180,7 +182,7 @@ pub(super) async fn serve_controlled_vless<
                 ));
             }
             let (stream, route, dial) =
-                crate::transport::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
             let target = ctx.connect_routed(tag, &route, &dial).await?;
             let mut stream = stream;
             timeout(deadline, vless::reply(&mut stream))
@@ -202,6 +204,7 @@ pub(super) async fn serve_controlled_vless<
     }
 }
 
+#[cfg(feature = "vless")]
 pub(super) async fn serve_plain_vision_vless_impl<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -308,8 +311,7 @@ pub(super) async fn serve_plain_vision_vless_impl<
                 "账户配额已用尽或已到期",
             ));
         }
-        let (stream, route, dial) =
-            crate::transport::sniff::sniff_route(&ctx, tag, stream, &target).await;
+        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
         let upstream = ctx.connect_routed(tag, &route, &dial).await?;
         let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
         return forward::relay(stream, upstream, ctx.stats.clone()).await;
@@ -326,7 +328,7 @@ pub(super) async fn serve_plain_vision_vless_impl<
                 ));
             }
             let (stream, route, dial) =
-                crate::transport::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
             let target = ctx.connect_routed(tag, &route, &dial).await?;
             let mut stream = stream;
             timeout(deadline, vless::reply(&mut stream))
@@ -348,6 +350,7 @@ pub(super) async fn serve_plain_vision_vless_impl<
     }
 }
 
+#[cfg(feature = "vless")]
 pub(super) fn serve_plain_vision_vless<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -364,13 +367,14 @@ pub(super) fn serve_plain_vision_vless<
     })
 }
 
+#[cfg(feature = "trojan")]
 pub(super) async fn serve_trojan_reality(
     stream: TcpStream,
     tag: &str,
     users: &[crate::config::User],
     prepared: Arc<tls::reality::Prepared>,
     ctx: Arc<Context>,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     deadline: Duration,
 ) -> io::Result<()> {
     let absolute = tokio::time::Instant::now() + deadline;
@@ -397,13 +401,14 @@ pub(super) async fn serve_trojan_reality(
     }
 }
 
+#[cfg(feature = "vmess")]
 pub(super) async fn handle_vmess_reality(
     stream: TcpStream,
     tag: &str,
     prepared: Arc<vmess::Prepared>,
     reality: Arc<tls::reality::Prepared>,
     ctx: Arc<Context>,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
@@ -423,13 +428,14 @@ pub(super) async fn handle_vmess_reality(
     serve_vmess(stream, accepted, tag, ctx, deadline, allow_udp).await
 }
 
+#[cfg(feature = "vmess")]
 pub(super) async fn handle_vmess(
     stream: TcpStream,
     tag: &str,
     tls: Option<tls::ServerTls>,
     prepared: Arc<vmess::Prepared>,
     ctx: Arc<Context>,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     use tokio::io::{AsyncRead, AsyncWrite};
     // 一次有限分派抹除仅用于直承载/标准TLS两种类型，不引入永久worker。
@@ -453,6 +459,7 @@ pub(super) async fn handle_vmess(
     serve_vmess(stream, accepted, tag, ctx, deadline, allow_udp).await
 }
 
+#[cfg(feature = "vmess")]
 pub(crate) async fn serve_vmess<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -466,6 +473,7 @@ pub(crate) async fn serve_vmess<
     serve_vmess_scoped(stream, accepted, tag, ctx, deadline, allow_udp, None).await
 }
 
+#[cfg(feature = "vmess")]
 pub(crate) async fn serve_vmess_scoped<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -529,7 +537,7 @@ pub(crate) async fn serve_vmess_scoped<
                 }
                 None => {
                     let (stream, route, dial) =
-                        crate::transport::sniff::sniff_route(&ctx, tag, stream, &target).await;
+                        crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
                     let upstream = ctx.connect_routed(tag, &route, &dial).await?;
                     forward::relay(stream, upstream, ctx.stats.clone()).await
                 }
@@ -543,20 +551,18 @@ pub(crate) async fn serve_vmess_scoped<
     }
 }
 
+#[cfg(feature = "transport-http")]
 pub(super) async fn handle_websocket(
     stream: TcpStream,
     config: &Inbound,
     security: Option<tls::InboundSecurity>,
     prepared: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let websocket = match config {
-        Inbound::VlessWs { websocket, .. }
-        | Inbound::VmessWs { websocket, .. }
-        | Inbound::TrojanWs { websocket, .. } => websocket,
-        _ => return Err(io::Error::other("入口不是 WebSocket")),
+    let Some(InboundTransport::Ws(websocket)) = &config.transport else {
+        return Err(io::Error::other("入口不是 WebSocket"));
     };
     let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let absolute = tokio::time::Instant::now() + duration;
@@ -587,64 +593,25 @@ pub(super) async fn handle_websocket(
     let Some(stream) = stream else {
         return Ok(());
     };
-    let mut stream: Box<dyn tls::Io> = match ctx.vless_encryption(config.tag()) {
-        Some(prepared) => Box::new(
-            tokio::time::timeout_at(absolute, prepared.accept(stream))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "VLESS Encryption 握手超时")
-                })??,
-        ),
-        None => Box::new(stream),
-    };
-    match config {
-        Inbound::VlessWs {
-            tag, users, xudp, ..
-        } => {
-            let accepted = tokio::time::timeout_at(
-                absolute,
-                vless::read_plain_request(&mut stream, users, *xudp),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket/VLESS 认证超时"))??;
-            drop(handshake);
-            serve_plain_vless(stream, accepted, tag, ctx, duration, *xudp).await
-        }
-        Inbound::TrojanWs { tag, users, .. } => {
-            let request =
-                tokio::time::timeout_at(absolute, trojan::read_request(&mut stream, users))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket/Trojan 认证超时")
-                    })??;
-            drop(handshake);
-            match request.command {
-                Command::Connect => serve_trojan_connect(stream, tag, ctx, &request).await,
-                Command::UdpAssociate => {
-                    udp::trojan(stream, ctx, tag.clone(), request.user.as_deref()).await
-                }
-                Command::Bind => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "该协议不支持 BIND",
-                )),
-            }
-        }
-        Inbound::VmessWs { tag, .. } => {
-            let prepared = prepared.ok_or_else(|| io::Error::other("VMess 未准备"))?;
-            let accepted =
-                tokio::time::timeout_at(absolute, prepared.handshake(&mut stream, tls_enabled))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket/VMess 认证超时")
-                    })??;
-            let allow_udp = prepared.allow_udp();
-            drop(handshake);
-            serve_vmess(stream, accepted, tag, ctx, duration, allow_udp).await
-        }
-        _ => unreachable!("已验证 WebSocket 入口类型"),
-    }
+    crate::transport::v2ray_tunnel::dispatch_stream(
+        stream,
+        config,
+        prepared,
+        ctx,
+        absolute,
+        crate::transport::v2ray_tunnel::DispatchOptions {
+            label: "WebSocket",
+            tls_enabled,
+            vless_mode: crate::transport::v2ray_tunnel::VlessAuthMode::PlainRequest,
+            count_reject: false,
+            lease: None,
+        },
+        move || drop(handshake),
+    )
+    .await
 }
 
+#[cfg(feature = "vless")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_reality_encrypted(
     prepared: Arc<crate::transport::vless_encryption::Prepared>,
@@ -655,7 +622,7 @@ pub(super) async fn serve_reality_encrypted(
     ctx: Arc<Context>,
     deadline: Duration,
     absolute: tokio::time::Instant,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     let mut stream = tokio::time::timeout_at(absolute, prepared.accept(stream))
         .await
@@ -670,6 +637,7 @@ pub(super) async fn serve_reality_encrypted(
     serve_plain_vless_scoped(stream, accepted, tag, ctx, deadline, xudp, None).await
 }
 
+#[cfg(feature = "vless")]
 pub(crate) async fn serve_plain_vless<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -683,6 +651,7 @@ pub(crate) async fn serve_plain_vless<
     serve_plain_vless_scoped(stream, accepted, tag, ctx, deadline, allow_udp, None).await
 }
 
+#[cfg(feature = "vless")]
 pub(crate) async fn serve_plain_vless_scoped<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
@@ -771,7 +740,7 @@ pub(crate) async fn serve_plain_vless_scoped<
         Command::Connect => {
             // 嗅探在应答前完成：客户端可能随请求夹带业务首包。
             let (stream, route, dial) =
-                crate::transport::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
             let target = ctx.connect_routed(tag, &route, &dial).await?;
             let mut stream = stream;
             timeout(deadline, vless::reply(&mut stream))
@@ -800,6 +769,7 @@ pub(crate) async fn serve_plain_vless_scoped<
 /// Trojan CONNECT 统一入口：先按策略嗅探首包，再建立上游连接并转发。
 ///
 /// 嗅探失败或未启用时目标保持不变；`dest_override` 决定是否用域名拨号。
+#[cfg(feature = "trojan")]
 pub(crate) async fn serve_trojan_connect<S>(
     stream: S,
     tag: &str,
@@ -813,8 +783,7 @@ where
     let stream = ctx
         .stats
         .admit_counter(tag, request.user.as_deref(), stream)?;
-    let (stream, route, dial) =
-        crate::transport::sniff::sniff_route(&ctx, tag, stream, target).await;
+    let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, target).await;
     let target = ctx.connect_routed(tag, &route, &dial).await?;
     forward::relay(stream, target, ctx.stats.clone()).await
 }
@@ -825,7 +794,7 @@ pub(super) async fn serve_socks5_stream<S>(
     users: &[crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -857,7 +826,7 @@ pub(super) async fn serve_socks5(
     users: &[crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     let request = timeout(deadline, socks5::handshake(&mut stream, users))
         .await
@@ -893,13 +862,14 @@ pub(super) async fn serve_socks5(
 }
 
 /// ShadowTLS 内层 SOCKS5 没有独立 UDP 套接字，只接受 CONNECT。
+#[cfg_attr(not(feature = "shadowtls"), allow(dead_code))]
 pub(super) async fn serve_socks5_detoured<S>(
     mut stream: S,
     tag: &str,
     users: &[crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1020,8 +990,7 @@ pub(super) async fn serve_socks5_connect<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (stream, route, dial) =
-        crate::transport::sniff::sniff_route(&ctx, tag, stream, &request).await;
+    let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &request).await;
     let mut stream = stream;
     let target = match ctx.connect_routed(tag, &route, &dial).await {
         Ok(target) => target,
@@ -1061,7 +1030,7 @@ pub(crate) async fn serve_http<S>(
     tls: Option<tls::ServerTls>,
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1087,7 +1056,7 @@ pub(super) async fn serve_http_h1<S>(
     users: &[crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1118,7 +1087,7 @@ where
             timeout(deadline, http::status_reply(&mut stream, 200))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP 代理应答超时"))??;
-            let app = crate::transport::xhttp::PrefixReader::new(accepted.early, stream);
+            let app = dubhe_core::stream::PrefixReader::new(accepted.early, stream);
             forward::relay(app, target, ctx.stats.clone()).await
         }
     }
@@ -1130,7 +1099,7 @@ pub(super) async fn serve_http_h2<S>(
     users: &[crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
-    handshake: super::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1226,9 +1195,9 @@ where
                     Ok(send) => send,
                     Err(_) => break,
                 };
-                let tunnel = crate::transport::xhttp::Tunnel::new(
-                    crate::transport::xhttp::H2Reader::new(request.into_body()),
-                    crate::transport::xhttp::H2Writer::new(send),
+                let tunnel = crate::transport::h2_stream::Tunnel::new(
+                    crate::transport::h2_stream::H2Reader::new(request.into_body()),
+                    crate::transport::h2_stream::H2Writer::new(send),
                 );
                 let tag = tag.to_owned();
                 let ctx = ctx.clone();

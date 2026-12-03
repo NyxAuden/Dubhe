@@ -7,9 +7,16 @@ mod uot;
 fn h1_fixture(padding: bool, peer: std::net::SocketAddr) -> Fixture {
     let mut fixture = fixture(NaiveHttpVersion::H1, peer);
     let proxy = Arc::make_mut(&mut fixture.proxy);
-    let options = Arc::make_mut(proxy.naive.as_mut().unwrap());
+    let prev = proxy
+        .driver::<crate::outbound::drivers::NaiveDriver>()
+        .unwrap();
+    let mut options = (*prev.options).clone();
     options.h1_padding = padding;
     options.udp_over_tcp = padding;
+    proxy.driver = Arc::new(crate::outbound::drivers::NaiveDriver {
+        credentials: prev.credentials.clone(),
+        options: Arc::new(options),
+    });
     fixture
 }
 async fn read_head<S: AsyncRead + Unpin>(peer: &mut S) -> Vec<u8> {

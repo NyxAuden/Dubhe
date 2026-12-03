@@ -48,6 +48,7 @@ pub(crate) struct Registry {
 
 struct Portal {
     clients: StdMutex<Vec<Weak<ClientInner>>>,
+    route_fallback: bool,
 }
 
 /// UDP 回包通道：数据报附带实际来源目标。
@@ -253,22 +254,24 @@ impl Registry {
     pub(crate) fn new(config: &Config) -> anyhow::Result<Self> {
         let mut portals = HashMap::new();
         for outbound in &config.outbounds {
-            if outbound.kind != crate::config::OutboundKind::Reverse {
+            let crate::config::OutboundSpec::Reverse(reverse) = &outbound.spec else {
                 continue;
-            }
-            // domain 仍是配置必填项：缺失时报错，但运行期不再按域名反查 portal。
-            outbound
-                .domain
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("reverse 出站缺少 domain"))?;
+            };
             portals.insert(
                 outbound.tag.clone(),
                 Arc::new(Portal {
                     clients: StdMutex::new(Vec::new()),
+                    route_fallback: reverse.route_fallback,
                 }),
             );
         }
         Ok(Self { portals })
+    }
+
+    pub(crate) fn allows_route_fallback(&self, tag: &str) -> bool {
+        self.portals
+            .get(tag)
+            .is_some_and(|portal| portal.route_fallback)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -822,7 +825,7 @@ mod tests {
     fn portal_context() -> Arc<Context> {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:0"}],
                 "outbounds": [
                     {"type":"reverse","tag":"portal","domain":"v1.rvs.cool"},
@@ -838,7 +841,7 @@ mod tests {
     fn bridge_context() -> Arc<Context> {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:0"}],
                 "outbounds": [{"type":"direct","tag":"direct"}],
                 "route": {"default": "direct"}
@@ -855,10 +858,10 @@ mod tests {
     async fn shutdown_does_not_wait_for_a_stalled_carrier_write() {
         let ctx = portal_context();
         let (carrier, mut peer) = tokio::io::duplex(1);
-        ctx.reverse.attach("portal", carrier, &ctx).unwrap();
+        ctx.reverse().attach("portal", carrier, &ctx).unwrap();
 
         let client = ctx
-            .reverse
+            .reverse()
             .portals
             .get("portal")
             .unwrap()
@@ -893,10 +896,10 @@ mod tests {
         let (carrier, mut peer) = tokio::io::duplex(1);
         // BufWriter 让帧先进入缓冲，writer 才能在 flush 阶段阻塞。
         let buffered = tokio::io::BufWriter::with_capacity(4096, carrier);
-        ctx.reverse.attach("portal", buffered, &ctx).unwrap();
+        ctx.reverse().attach("portal", buffered, &ctx).unwrap();
 
         let client = ctx
-            .reverse
+            .reverse()
             .portals
             .get("portal")
             .unwrap()
@@ -938,7 +941,7 @@ mod tests {
         let registry = Registry::new(
             &Config::from_json(
                 r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:0"}],
                 "outbounds": [
                     {"type":"reverse","tag":"portal","domain":"v1.rvs.cool"},
@@ -987,7 +990,7 @@ mod tests {
         let registry = Registry::new(
             &Config::from_json(
                 r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:0"}],
                 "outbounds": [
                     {"type":"reverse","tag":"portal","domain":"v1.rvs.cool"},
@@ -1015,12 +1018,12 @@ mod tests {
         let mut carriers = Vec::new();
         for _ in 0..MAX_CARRIERS {
             let (carrier, peer) = tokio::io::duplex(64);
-            ctx.reverse.attach("portal", carrier, &ctx).unwrap();
+            ctx.reverse().attach("portal", carrier, &ctx).unwrap();
             carriers.push(peer);
         }
         let (extra, _peer) = tokio::io::duplex(64);
         let error = ctx
-            .reverse
+            .reverse()
             .attach("portal", extra, &ctx)
             .expect_err("满额后必须拒绝");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
@@ -1030,7 +1033,7 @@ mod tests {
         // 让被丢弃的载体任务观察到关闭，再触发惰性清理。
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (again, _peer2) = tokio::io::duplex(64);
-        ctx.reverse
+        ctx.reverse()
             .attach("portal", again, &ctx)
             .expect("释放名额后应可再次接入");
     }
@@ -1043,9 +1046,9 @@ mod tests {
     async fn cancelled_carrier_frees_its_slot_for_a_new_one() {
         let ctx = portal_context();
         let (carrier, peer) = tokio::io::duplex(64);
-        ctx.reverse.attach("portal", carrier, &ctx).unwrap();
+        ctx.reverse().attach("portal", carrier, &ctx).unwrap();
         let clients = || {
-            ctx.reverse
+            ctx.reverse()
                 .portals
                 .get("portal")
                 .unwrap()
@@ -1067,7 +1070,7 @@ mod tests {
         );
 
         let (next, _peer2) = tokio::io::duplex(64);
-        ctx.reverse.attach("portal", next, &ctx).unwrap();
+        ctx.reverse().attach("portal", next, &ctx).unwrap();
         let live = clients()
             .into_iter()
             .filter(|client| !client.is_closed())
@@ -1083,10 +1086,10 @@ mod tests {
     async fn closed_carrier_releases_its_placement() {
         let ctx = portal_context();
         let (carrier, _peer) = tokio::io::duplex(64);
-        ctx.reverse.attach("portal", carrier, &ctx).unwrap();
+        ctx.reverse().attach("portal", carrier, &ctx).unwrap();
 
         let registry = ctx
-            .reverse
+            .reverse()
             .portals
             .get("portal")
             .unwrap()
@@ -1106,7 +1109,7 @@ mod tests {
         );
 
         let before = ctx
-            .reverse
+            .reverse()
             .portals
             .get("portal")
             .unwrap()
@@ -1115,9 +1118,9 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner())
             .len();
         let (second, _peer2) = tokio::io::duplex(64);
-        ctx.reverse.attach("portal", second, &ctx).unwrap();
+        ctx.reverse().attach("portal", second, &ctx).unwrap();
         let after = ctx
-            .reverse
+            .reverse()
             .portals
             .get("portal")
             .unwrap()
@@ -1136,7 +1139,7 @@ mod tests {
             port: 443,
         };
         assert!(
-            ctx.reverse.open("portal", &target).await.is_ok(),
+            ctx.reverse().open("portal", &target).await.is_ok(),
             "新载体应可被选作转发出口"
         );
     }
@@ -1173,14 +1176,14 @@ mod runtime_tests {
 
         let config = Config::from_json(&format!(
             r#"{{
-                "version": 1,
+                "version": 2,
                 "inbounds": [
                     {{"type":"vless","tag":"vless","listen":"127.0.0.1:0",
                       "users":[{{"name":"u","uuid":"{UUID}"}}]}},
                     {{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}}
                 ],
                 "outbounds": [
-                    {{"type":"reverse","tag":"portal","domain":"v1.rvs.cool"}},
+                    {{"type":"reverse","tag":"portal","domain":"v1.rvs.cool","route_fallback":true}},
                     {{"type":"direct","tag":"direct"}}
                 ],
                 "route": {{
@@ -1190,7 +1193,6 @@ mod runtime_tests {
                         {{"inbounds": ["socks"], "outbound": "portal"}}
                     ]
                 }},
-                "reverse_route_fallback": true,
                 "limits": {{"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}}
             }}"#
         ))
@@ -1215,7 +1217,7 @@ mod runtime_tests {
         // 测试端充当 Bridge：在同一连接上运行 Mux 服务端。
         let bridge_config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:0"}],
                 "outbounds": [{"type":"direct","tag":"direct"}],
                 "route": {"default": "direct"}

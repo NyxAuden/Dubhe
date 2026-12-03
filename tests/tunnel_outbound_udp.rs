@@ -14,7 +14,7 @@ use tokio::{
 };
 
 fn downstream(outbound: Value) -> Value {
-    json!({"version":1,
+    json!({"version":2,
         "inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
         "outbounds":[outbound, {"type":"reject","tag":"reject"}],
         "route":{"default":"up"},
@@ -87,7 +87,7 @@ fn public(secret: [u8; 32]) -> [u8; 32] {
 async fn wireguard() -> (Running, Value) {
     let server_key = [0x51; 32];
     let client_key = [0x52; 32];
-    let server = Running::start(json!({"version":1,
+    let server = Running::start(json!({"version":2,
         "inbounds":[{"type":"wireguard","tag":"wg","listen":"127.0.0.1:0",
             "private_key":STANDARD.encode(server_key),"address":["10.88.0.1/24","fd00:88::1/64"],
             "peers":[{"public_key":STANDARD.encode(public(client_key)),"allowed_ips":["10.88.0.2/32","fd00:88::2/128"]}]}],
@@ -95,8 +95,8 @@ async fn wireguard() -> (Running, Value) {
         "limits":{"shutdown_timeout_ms":500}
     })).await;
     let outbound = json!({"type":"wireguard","tag":"up","endpoint":server.address.to_string(),
-        "wireguard":{"private_key":STANDARD.encode(client_key),"peer_public_key":STANDARD.encode(public(server_key)),
-            "address":["10.88.0.2/32","fd00:88::2/128"],"mtu":1420}});
+        "private_key":STANDARD.encode(client_key),"peer_public_key":STANDARD.encode(public(server_key)),
+        "address":["10.88.0.2/32","fd00:88::2/128"],"mtu":1420});
     (server, outbound)
 }
 async fn exercise(upstream: Running, outbound: Value) {
@@ -151,7 +151,7 @@ async fn denied(upstream: Running, outbound: Value) {
 #[tokio::test]
 async fn wireguard_wrong_peer_key_never_falls_back_to_direct() {
     let (upstream, mut outbound) = wireguard().await;
-    outbound["wireguard"]["peer_public_key"] = json!(STANDARD.encode(public([0x61; 32])));
+    outbound["peer_public_key"] = json!(STANDARD.encode(public([0x61; 32])));
     denied(upstream, outbound).await;
 }
 #[tokio::test]

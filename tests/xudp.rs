@@ -15,7 +15,7 @@ fn config(cert: &Certificate) -> Value {
         "type":"vless", "tag":"vless", "listen":"127.0.0.1:0", "xudp":true,
         "users":[{"name":"one","uuid":"11111111-1111-1111-1111-111111111111"},
                  {"name":"two","uuid":"22222222-2222-2222-2222-222222222222"}],
-        "certificate":cert.dir.path().join("cert.pem"), "private_key":cert.dir.path().join("key.pem")
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}
     }]);
     value
 }

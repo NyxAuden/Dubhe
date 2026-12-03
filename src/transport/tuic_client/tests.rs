@@ -91,7 +91,7 @@ fn quic_server(tls: rustls::ServerConfig) -> quinn::ServerConfig {
     ))
 }
 fn context() -> Context {
-    let config=Config::from_json(r#"{"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"dial_timeout_ms":1000}}"#).unwrap();
+    let config=Config::from_json(r#"{"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"dial_timeout_ms":1000}}"#).unwrap();
     Context::new(&config).unwrap()
 }
 fn header() -> Vec<u8> {

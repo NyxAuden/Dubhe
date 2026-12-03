@@ -292,7 +292,7 @@ async fn wrong_key_and_replayed_legacy_datagrams_do_not_reach_target() {
 async fn modern_udp_relays_through_a_socks5_outbound() {
     // 落地机：SOCKS5 入口，出站直连。
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "up", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

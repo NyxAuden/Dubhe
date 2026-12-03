@@ -146,7 +146,7 @@ async fn fake_handshake_server(mode: FakeMode) -> (SocketAddr, tokio::task::Join
 
 fn config(handshake: SocketAddr) -> serde_json::Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             {
                 "type": "shadowtls",

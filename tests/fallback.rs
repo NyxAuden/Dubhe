@@ -10,15 +10,14 @@ const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 fn config(cert: &Certificate, dest: u16, xver: u8) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "vless",
             "tag": "vless",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "fallbacks": [{"dest": dest, "xver": xver}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -149,15 +148,14 @@ async fn banner(text: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<()>
 
 fn matched_config(cert: &Certificate, fallbacks: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "vless",
             "tag": "vless",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "fallbacks": fallbacks,
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -229,15 +227,14 @@ async fn trojan_fallback_forwards_and_valid_auth_is_unaffected() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let cert = Certificate::new();
     let value = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "trojan",
             "tag": "trojan",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": "secret"}],
             "fallbacks": [{"dest": echo.address.port()}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}

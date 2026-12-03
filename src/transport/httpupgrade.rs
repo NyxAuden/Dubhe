@@ -30,7 +30,7 @@ pub(crate) async fn serve(
     security: Option<crate::tls::InboundSecurity>,
     vmess: Option<std::sync::Arc<vmess::Prepared>>,
     ctx: std::sync::Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     _stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -57,7 +57,7 @@ pub(crate) async fn serve(
                 }
             }
             // 许可由认证成功释放，不是升级完成。
-            let auth = crate::runtime::AuthSlot::new(handshake);
+            let auth = crate::admission::AuthSlot::new(handshake);
             let (app, early) = timeout_at(deadline, accept(accepted, &expected))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPUpgrade升级超时"))??;
@@ -73,7 +73,7 @@ pub(crate) async fn serve(
             .await
         }
         None => {
-            let auth = crate::runtime::AuthSlot::new(handshake);
+            let auth = crate::admission::AuthSlot::new(handshake);
             let (app, early) = timeout_at(deadline, accept(stream, &expected))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPUpgrade升级超时"))??;
@@ -93,10 +93,8 @@ pub(crate) async fn serve(
 
 impl Inbound {
     fn httpupgrade(&self) -> Option<&HttpUpgrade> {
-        match self {
-            Self::VlessHttpUpgrade { httpupgrade, .. }
-            | Self::VmessHttpUpgrade { httpupgrade, .. }
-            | Self::TrojanHttpUpgrade { httpupgrade, .. } => Some(httpupgrade),
+        match &self.transport {
+            Some(crate::config::InboundTransport::HttpUpgrade(httpupgrade)) => Some(httpupgrade),
             _ => None,
         }
     }

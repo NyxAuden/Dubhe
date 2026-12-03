@@ -9,9 +9,9 @@ use std::sync::atomic::Ordering;
 use tokio::{io::AsyncReadExt, time::timeout};
 
 fn configuration(target: SocketAddr) -> serde_json::Value {
-    json!({"version":1,"inbounds":[{"type":"vless-reality","tag":"reality","listen":"127.0.0.1:0","xudp":true,
+    json!({"version":2,"inbounds":[{"type":"vless","tag":"reality","listen":"127.0.0.1:0","xudp":true,
         "users":[{"name":"alice","uuid":peer::UUID}],
-        "reality":{"target":{"host":target.ip().to_string(),"port":target.port()},"private_key":URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),"server_names":["localhost"],"short_ids":["8172635445362718"]}}],
+        "security":{"type":"reality","target":{"host":target.ip().to_string(),"port":target.port()},"private_key":URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),"server_names":["localhost"],"short_ids":["8172635445362718"]}}],
         "outbounds":[{"tag":"direct","type":"direct"}],"route":{"default":"direct"},
         "limits":{"max_connections":4,"max_handshakes":1,"max_udp_associations":1,"udp_queue_packets":1,"udp_queue_bytes":4096,
             "shutdown_timeout_ms":20,"handshake_timeout_ms":3000,"udp_idle_timeout_ms":30000,"dial_timeout_ms":10000,"dns_timeout_ms":10000,"max_dns_queries":1}})
@@ -169,7 +169,7 @@ fn blocked_reality_udp_dns_bounds_queue_bytes_packets_and_force_joins_children()
                                 .await
                                 .unwrap();
                         let address = server.local_addr("reality").unwrap();
-                        let handshakes = server.listeners[0].handshakes.clone();
+                        let handshakes = server.handshakes(0);
                         let mut opts = ResolverOpts::default();
                         opts.timeout = Duration::from_secs(10);
                         opts.attempts = 1;

@@ -263,8 +263,8 @@ def main():
     cfg_path = os.path.join(args.out, "server.json")
     with open(cfg_path, "w") as f:
         json.dump({
-            "version": 1,
-            "api": {"listen": "127.0.0.1:%d" % API_PORT, "token": API_TOKEN},
+            "version": 2,
+            "services": [{"type": "admin_api", "listen": "127.0.0.1:%d" % API_PORT, "token": API_TOKEN}],
             "inbounds": [{"type": "socks5", "tag": "in", "listen": "127.0.0.1:%d" % SOCKS_PORT}],
             "outbounds": [{"type": "direct", "tag": "direct"}, {"type": "reject", "tag": "reject"}],
             # 规则按「地址 + 端口」精确匹配。只用 ip_cidrs 时，

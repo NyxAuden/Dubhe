@@ -77,27 +77,51 @@ async fn raw_write(wire: &mut DuplexStream, payload: &[u8]) {
 
 #[test]
 fn reuse_is_default_false_strict_boolean_and_pools_are_per_outbound() {
-    let value = serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
-        "outbounds":[{"type":"snell","tag":"first","endpoint":"127.0.0.1:1234","snell":{"psk":"test-snell-reuse-psk","version":6}},
-        {"type":"snell","tag":"second","endpoint":"127.0.0.1:1234","snell":{"psk":"test-snell-reuse-psk","version":6,"reuse":true}}],"route":{"default":"second"}});
+    let value = serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+        "outbounds":[{"type":"snell","tag":"first","endpoint":"127.0.0.1:1234","psk":"test-snell-reuse-psk","version":6},
+        {"type":"snell","tag":"second","endpoint":"127.0.0.1:1234","psk":"test-snell-reuse-psk","version":6,"reuse":true}],"route":{"default":"second"}});
     let example = Config::from_json(include_str!(
         "../../../../../examples/snell-reuse-outbound.json"
     ))
     .unwrap();
-    assert!(example.outbounds[0].snell.as_ref().unwrap().reuse);
+    let crate::config::OutboundSpec::Snell(example_snell) = &example.outbounds[0].spec else {
+        panic!("expected snell outbound");
+    };
+    assert!(example_snell.reuse);
     Config::from_json(&serde_json::to_string(&example).unwrap()).unwrap();
     let config = Config::from_json(&value.to_string()).unwrap();
-    assert!(!config.outbounds[0].snell.as_ref().unwrap().reuse);
+    let crate::config::OutboundSpec::Snell(first_snell) = &config.outbounds[0].spec else {
+        panic!("expected snell outbound");
+    };
+    assert!(!first_snell.reuse);
     let router = crate::route::Router::new(&config).unwrap();
-    assert!(router.proxy_by_tag("first").unwrap().snell_pool.is_none());
+    assert!(
+        router
+            .proxy_by_tag("first")
+            .unwrap()
+            .driver::<crate::outbound::drivers::SnellDriver>()
+            .unwrap()
+            .pool
+            .is_none()
+    );
     let second = router.proxy_by_tag("second").unwrap();
     let other = crate::route::Router::new(&config)
         .unwrap()
         .proxy_by_tag("second")
         .unwrap();
     assert!(!Arc::ptr_eq(
-        second.snell_pool.as_ref().unwrap(),
-        other.snell_pool.as_ref().unwrap()
+        second
+            .driver::<crate::outbound::drivers::SnellDriver>()
+            .unwrap()
+            .pool
+            .as_ref()
+            .unwrap(),
+        other
+            .driver::<crate::outbound::drivers::SnellDriver>()
+            .unwrap()
+            .pool
+            .as_ref()
+            .unwrap()
     ));
     assert!(!format!("{second:?}").contains("test-snell-reuse-psk"));
     for invalid in [
@@ -106,7 +130,7 @@ fn reuse_is_default_false_strict_boolean_and_pools_are_per_outbound() {
         serde_json::json!(null),
     ] {
         let mut value = value.clone();
-        value["outbounds"][1]["snell"]["reuse"] = invalid;
+        value["outbounds"][1]["reuse"] = invalid;
         assert!(Config::from_json(&value.to_string()).is_err());
     }
 }
@@ -199,11 +223,11 @@ async fn every_record_mode_and_obfs_keep_single_salt_nonce_and_first_message_acr
         let tracker = TaskTracker::new();
         let stop = CancellationToken::new();
         let (wire, peer) = tokio::io::duplex(65536);
-        let obfs = crate::transport::snell_obfs::Mode::parse(obfs).unwrap();
+        let obfs = crate::protocol::snell::obfs::Mode::parse(obfs).unwrap();
         let expected = options.clone();
         let task = tokio::spawn(async move {
             let stream = Upstream::new_send(
-                crate::transport::snell_obfs::Stream::server(peer, obfs),
+                crate::protocol::snell::obfs::Stream::server(peer, obfs),
                 None,
             );
             let (read, write) = tokio::io::split(stream);

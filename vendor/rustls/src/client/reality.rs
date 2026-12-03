@@ -17,6 +17,7 @@ use crate::Error;
 /// four-byte handshake header) encoded with a zero-filled 32-byte session ID.
 /// `key_share` is the exact active key exchange used in that ClientHello.
 pub trait BuildsSessionId: Debug + Send + Sync {
+    /// Builds the 32-byte REALITY session ID for a ClientHello.
     fn build(
         &self,
         random: [u8; 32],
@@ -40,6 +41,7 @@ pub struct Config {
 }
 
 impl Config {
+    /// Creates a new REALITY client session-ID config with HRR disabled.
     pub fn new(builder: Arc<dyn BuildsSessionId>) -> Self {
         Self {
             builder,
@@ -76,7 +78,7 @@ impl Config {
     }
 }
 
-impl fmt::Debug for Config {
+impl Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("reality::client::Config([REDACTED])")
     }

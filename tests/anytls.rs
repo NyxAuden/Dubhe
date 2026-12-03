@@ -27,14 +27,13 @@ const DEFAULT_PADDING_MD5: &str = "75cff2ad89aadf5e257059ee571ebe11";
 
 fn config(cert: &Certificate) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "anytls",
             "tag": "anytls",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}

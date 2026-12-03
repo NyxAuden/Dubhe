@@ -234,16 +234,16 @@ async fn real_runtime_tcp_and_uot_share_updated_scheme_but_other_outbound_does_n
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let config=Config::from_json(&serde_json::json!({"version":1,"inbounds":[{"type":"anytls","tag":"anytls","listen":"127.0.0.1:0","users":[{"name":"u","password":PASSWORD}],"certificate":cert,"private_key":key,"padding_scheme":CUSTOM}],
+    let config=Config::from_json(&serde_json::json!({"version":2,"inbounds":[{"type":"anytls","tag":"anytls","listen":"127.0.0.1:0","users":[{"name":"u","password":PASSWORD}],"security":{"type":"tls","certificate":cert,"private_key":key},"padding_scheme":CUSTOM}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":500}}).to_string()).unwrap();
     let server = crate::runtime::Server::bind(config).await.unwrap();
     let address = server.local_addr("anytls").unwrap();
     let stop = CancellationToken::new();
     let run = tokio::spawn(server.run(stop.clone()));
-    let proxy = serde_json::json!({"type":"anytls","tag":"up","endpoint":address.to_string(),"password":PASSWORD,"tls":{"ca_file":cert,"server_name":"localhost"}});
+    let proxy = serde_json::json!({"type":"anytls","tag":"up","endpoint":address.to_string(),"password":PASSWORD,"security":{"type":"tls","ca_file":cert,"server_name":"localhost"}});
     let mut other = proxy.clone();
     other["tag"] = serde_json::json!("other");
-    let config=Config::from_json(&serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,other],"route":{"default":"up"},"limits":{"dial_timeout_ms":1000,"udp_queue_bytes":4,"udp_queue_packets":1}}).to_string()).unwrap();
+    let config=Config::from_json(&serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,other],"route":{"default":"up"},"limits":{"dial_timeout_ms":1000,"udp_queue_bytes":4,"udp_queue_packets":1}}).to_string()).unwrap();
     let ctx = Arc::new(KernelContext::new(&config).unwrap());
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_address = tcp.local_addr().unwrap();
@@ -269,17 +269,18 @@ async fn real_runtime_tcp_and_uot_share_updated_scheme_but_other_outbound_does_n
         .router
         .proxy_by_tag("up")
         .unwrap()
-        .anytls_padding
-        .clone()
-        .unwrap();
+        .driver::<crate::outbound::drivers::AnyTlsDriver>()
+        .unwrap()
+        .padding
+        .clone();
     assert_eq!(shared.snapshot().raw(), CUSTOM);
     assert_eq!(
         ctx.router
             .proxy_by_tag("other")
             .unwrap()
-            .anytls_padding
-            .as_ref()
+            .driver::<crate::outbound::drivers::AnyTlsDriver>()
             .unwrap()
+            .padding
             .snapshot()
             .raw(),
         DEFAULT_SCHEME

@@ -6,72 +6,65 @@
 
 ```
 监听器 (runtime/listener.rs)
-  └─ accept 循环 (runtime/accept.rs)
-       ├─ 握手与认证（各协议在 protocol/ 或 transport/ 内）
+  └─ 入站插件实例 InboundInstance / accept 循环 (runtime/inbounds.rs, runtime/accept.rs)
+       ├─ TcpHandler / StreamHandler 握手与认证（各协议在 protocol/ 或 transport/ 内）
        └─ 认证后分派 (runtime/serve.rs)
-            ├─ 选路 / DNS / 嗅探 (route.rs, dns.rs, transport/sniff.rs)
-            ├─ 建上游 (forward.rs: Context::connect_routed)
-            └─ 双向转发 (forward.rs: relay)
+            ├─ 选路 / DNS / 嗅探 (route/, dns.rs, sniff.rs)
+            ├─ 出站驱动 OutboundDriver 建上游 (forward/, outbound/drivers.rs)
+            └─ 双向转发 (forward/: relay)
 ```
 
-UDP 走另一条：`udp.rs` 的 `Association` 负责目标映射、预算和回程来源校验；
+UDP 走另一条：`udp/` 的 `Association` 负责目标映射、预算和回程来源校验；
 各传输层的原生 UDP（Hysteria2/TUIC/Shadowsocks）在各自模块内维护会话。
 
-## 模块地图
+## Workspace 与模块地图
+
+核心基础设施拆分为 4 个独立 workspace crate（`crates/*`），实现单向依赖分层：
+
+| Crate | 职责 | 依赖边界 |
+|---|---|---|
+| `crates/dubhe-core` | 地址、连接准入、配置应用状态、`Extensions` 类型映射、会话/流抽象、预算池、遥测、共享工具 | 仅依赖 `tokio`/`serde`/`socket2`/`getrandom`，零加密/TLS/协议依赖 |
+| `crates/dubhe-geo` | GeoIP / GeoSite / sing-box SRS 规则集解析与加载预算 | 零 `tokio`/网络/TLS 依赖 |
+| `crates/dubhe-mux` | 纯 Xray Mux.Cool 线协议帧编解码 | 仅依赖 `dubhe-core` + `tokio` |
+| `crates/dubhe-tls` | 受控 TLS、REALITY（经 `RealityDialer` trait 解耦）、Vision 记录层 | 零 QUIC/WG/NW3/Geo/业务协议依赖 |
+
+主 crate `dubhe` 负责协议实现、传输承载、路由/转发与运行时装配：
 
 | 目录 | 职责 | 不该放什么 |
 |---|---|---|
-| `runtime.rs` + `runtime/` | Server 生命周期、监听绑定、接受循环、热重载 | 协议编解码 |
-| `config.rs` + `config/` | 配置结构与静态校验 | 运行时状态 |
+| `runtime.rs` + `runtime/` | `Server` 仅持有 `Vec<Box<dyn InboundInstance>>` 与 `Vec<Box<dyn ServiceInstance>>`、热重载协调 | 具体协议分支 |
+| `plugin.rs` | `InboundInstance`、`TcpHandler`、`StreamHandler`、`OutboundDriver`、`ServiceInstance` 插件契约 | 具体协议实现 |
+| `config.rs` + `config/` | Schema v2 正交配置结构与静态校验 | 运行时状态 |
 | `protocol/` | 线协议编解码与认证（SOCKS5、VLESS、VMess、Trojan、Snell、HTTP、Shadowsocks 适配） | 路由、出站策略 |
-| `transport/` | 承载与传输（WS、gRPC、XHTTP、HTTPUpgrade、Hysteria2、TUIC、AnyTLS、ShadowTLS、WireGuard、Naive） | 业务转发决策 |
-| `tls/` | 受控 TLS、REALITY、Vision 记录层 | 监听器管理 |
-| `udp.rs` + `udp/` | 共享 UDP 关联与各协议 UDP 承载 | 协议认证 |
-| `forward.rs` | 路由后的拨号、中继、连接登记、热重载上下文 | 具体协议细节 |
-| `route.rs` / `dns.rs` | 规则匹配与解析 | 协议状态 |
-| `telemetry.rs` | 计数、Prometheus 文本、按用户归因 | 业务逻辑 |
-| `admin.rs` | 只读管理 API | 配置写入 |
+| `transport/` | 承载与传输（WS、gRPC、XHTTP、HTTPUpgrade、Hysteria2、TUIC、AnyTLS、ShadowTLS、WireGuard、Naive、mKCP、QUIC） | 业务转发决策 |
+| `outbound/` | 出站协议实现与 `OutboundDriver` 工厂装配（`drivers.rs`、`vless.rs`、`socks_http.rs`） | 监听与入站状态 |
+| `udp/` | 共享 UDP 关联、UoT v1/v2 与各协议 UDP 承载 | 协议认证 |
+| `forward/` | 路由后的拨号、中继、`urltest` 探测、热重载上下文（通过 `Extensions` 与 `BudgetPool` 挂载插件状态） | 具体协议细节 |
+| `route/` / `dns.rs` | 规则匹配与解析 | 协议状态 |
+| `admin.rs` | 只读管理 API（以 `ServiceInstance` 挂接） | 配置写入 |
 
-## 入站结构：协议与承载被扁平化
+## Schema v2：正交入站、出站与通用服务
 
-`config/inbound.rs` 的 `Inbound` 枚举有 40 个变体。其中 27 个是
-**协议 × 承载** 的笛卡尔积：
+配置采用正交的 **Schema v2**（`version: 2`）：
 
-| | RAW | reality | ws | grpc | xhttp | httpupgrade | kcp | http | quic |
-|---|---|---|---|---|---|---|---|---|---|
-| VLESS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| VMess | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Trojan | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+- **入站正交**：`Inbound { tag, listen, transport, security, spec }`，协议（`type: "vless"` / `"vmess"` / `"trojan"` 等 17 种纯协议）与承载（`transport: {"type": "ws" | "grpc" | "xhttp" | "httpupgrade" | "kcp" | "quic" | "http"}`）、安全层（`security: {"type": "tls" | "reality"}`）彻底解耦，消除了旧版 40 变体笛卡尔积。
+- **出站正交**：`Outbound { tag, endpoint, via, transport, security, spec }`，`ProxyOutbound` 通过 `Arc<dyn OutboundDriver>` 动态承载各协议专属凭据与连接池，消除 25 字段 `Option` 袋。
+- **通用服务**：`services: [{"type": "admin_api", ...}, {"type": "nw3_egress", ...}, {"type": "reverse_bridge", ...}]` 统一接入 `ServiceInstance` 生命周期，替代顶层硬编码字段。
 
-配置上表现为 `type: "vless-ws"`、`type: "vless-grpc"` 等 27 个类型值，
-没有独立的 `transport` 字段。
+## 编译期 Feature 裁剪
 
-**这与出站不一致，也与上游不一致**：出站是 `type: "vless"` +
-`transport: {"type": "ws"}`（`OutboundKind` 17 个变体 + `OutboundTransport`
-6 种承载），Xray 是 `protocol` + `streamSettings.network`，sing-box 是
-`type` + `transport`。三家都是正交的。
+`Cargo.toml` 默认提供**全功能单内核**（`cargo build --release` 一步包含全部协议、传输、Geo 与 `convert`/`export`），同时底层以细粒度 feature 强制模块解耦（未启用的协议与传输不会被编译进二进制，运行时若配置引用则返回失败关闭提示）：
 
-**代价（实测）**：
-
-- 40 个变体产生 39 种不同的字段组合签名，只有 `Http` 与 `Mixed` 字段集相同；
-- `tag` / `listen` 在 40 个变体里各重复 40 次；
-- 新增一种承载要改 27 个文件（`export.rs` 59 处、`inbound.rs` 30 处、
-  `validate.rs` 27 处、`convert.rs` 27 处）；
-- 分派靠 `runtime/accept.rs` 的 40 路 `if/else`，其中一处单行列出 20 个变体名。
-
-**这是已知结构债，不是有意的设计**。改成 `Inbound { protocol, transport }`
-需要在同一提交里改动配置、校验、分派、导出与转换五处，属较大重构；
-在此之前新增承载的成本保持在上述量级。
+- 细粒度开关：`standard`、`vless`、`vmess`、`trojan`、`shadowsocks`、`hysteria2`、`tuic`、`anytls`、`snell`、`naive`、`shadowtls`、`transport-http`、`transport-quic`、`transport-kcp`、`wireguard`、`nw3`、`geo`、`tools`。
+- 按需裁剪示例：`cargo build --release --no-default-features --features standard,vless,transport-http`（仅编入标准代理 + VLESS + HTTP 族传输）。
 
 ## 加一个协议要改哪里
 
-1. `config/`：新增配置结构与校验，必须带 `deny_unknown_fields`。
-2. `protocol/<name>.rs` 或 `transport/<name>.rs`：编解码与认证，返回
-   `session::Request`（带 `user`）。
-3. `runtime/serve.rs`：认证成功后的分派；用
-   `ctx.stats.count_user(tag, user, stream)` 包裹客户端流，保证统计归因。
-4. `examples/`：一份最小可启动模板。
-5. `tests/`：至少覆盖正常载荷、错误凭据、超限输入、资源回收。
+1. `Cargo.toml`：新增可选 feature 与对应可选依赖。
+2. `config/`：在 `InboundSpec` / `OutboundSpec` 中新增纯协议结构与校验，必须带 `deny_unknown_fields`。
+3. `protocol/<name>.rs` 或 `transport/<name>.rs`：编解码与认证，返回 `session::Request`（带 `user`）。
+4. 插件挂接：入站在 `runtime/inbounds.rs` 实现 `InboundInstance` / `TcpHandler` / `StreamHandler`；出站在 `outbound/drivers.rs` 实现 `OutboundDriver`；独立后台服务在 `runtime/services.rs` 实现 `ServiceInstance`。
+5. `examples/` 与 `tests/`：提供 Schema v2 模板，并在 `Cargo.toml` 声明集成测试的 `required-features`。
 
 协议改动必须在 PR 里给出上游版本、方向、业务载荷、负向用例、平台与构建摘要。
 
@@ -99,10 +92,7 @@ cargo test --locked --all-targets
 cargo deny check
 ```
 
-## 已知结构债务
+## 遗留事项与后续演进
 
-- `transport/wireguard_server.rs`、`transport/xhttp.rs`、`udp.rs`、
-  `config/validate.rs` 仍是 2000 行以上的大文件。
-- `read_head` 有三套独立实现，`hex` 单字节解码散在多个模块；
-  合并它们需要先确认各自的错误类型与 deadline 语义。
+- `transport/xhttp_client.rs` 与 `transport/wireguard_server/mod.rs` 为 2000+ 行单协议实现文件，可按需继续按职责拆分子模块。
 - 部分协议没有用户名（WireGuard、Shadowsocks 单密钥），按用户统计不覆盖。

@@ -1,887 +1,652 @@
-//! 入站入口定义：每种协议的监听与认证参数。
+//! 入站入口定义：公共信封 + 正交传输/安全层 + 协议专属参数。
 //!
-//! 这里只做结构与序列化；跨入口的语义校验在 `validate` 中完成。
+//! 每个入站由统一信封（`tag`、`type`、`listen`、可选 `transport`、可选 `security`）
+//! 与具体协议的强类型配置（`InboundSpec`）组成；跨入口与组合合法性校验在
+//! `validate` 中完成。未知字段、显式 `null` 与重复键一律失败关闭。
 
 use super::*;
 
+/// 入站 TLS 证书配置。
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Inbound {
-    Socks5 {
-        tag: String,
-        listen: SocketAddr,
-        #[serde(default)]
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure: bool,
-    },
-    Http {
-        tag: String,
-        listen: SocketAddr,
-        #[serde(default)]
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure: bool,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    Mixed {
-        tag: String,
-        listen: SocketAddr,
-        #[serde(default)]
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure: bool,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// 固定目标转发；不做系统级透明代理重定向。
-    #[serde(rename = "dokodemo-door")]
-    DokodemoDoor {
-        tag: String,
-        listen: SocketAddr,
-        address: String,
-        port: u16,
-        #[serde(default = "default_dokodemo_network")]
-        network: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sniffing: Option<Sniffing>,
-    },
-    /// WireGuard 服务端：UDP-only，用户在隧道内发起 TCP/UDP，由本机终止
-    /// 后经 route/direct 拨号转发。`address` 是本机隧道地址，peer 的
-    /// `allowed_ips` 同时作为隧道内源地址 ACL。
-    #[serde(rename = "wireguard")]
-    Wireguard {
-        tag: String,
-        listen: SocketAddr,
-        /// 服务端静态私钥（base64，32 字节）。
-        private_key: String,
-        /// 本机隧道内 IPv4/IPv6 CIDR 列表，至少一条。
-        address: Vec<String>,
-        peers: Vec<WireguardServerPeerOptions>,
-        /// IP MTU；缺省 1420，范围 576-1500。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mtu: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_peers: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_tcp_connections: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_udp_associations: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_queued_datagrams: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_handshake_inits_per_sec: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        peer_idle_timeout_secs: Option<u64>,
-    },
-    Naive {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        certificate: PathBuf,
-        private_key: PathBuf,
-        /// 同一实际端口增加 UDP QUIC/HTTP3；TCP H1/H2 保持开启。
-        #[serde(default)]
-        h3: bool,
-        /// sing-box H1首八块填充及UoT；默认裸流对齐forwardproxy，不自动探测。
-        #[serde(default)]
-        h1_padding: bool,
-    },
-    /// AnyTLS：TLS 之上的密码哈希认证与多流复用。
-    #[serde(rename = "anytls")]
-    AnyTls {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        certificate: PathBuf,
-        private_key: PathBuf,
-        /// 按上游原始文本下发的正式方案；省略使用规范默认值。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        padding_scheme: Option<String>,
-    },
-    Trojan {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        fallbacks: Vec<Fallback>,
-        certificate: PathBuf,
-        private_key: PathBuf,
-    },
-    Shadowsocks {
-        tag: String,
-        listen: SocketAddr,
-        method: ShadowsocksMethod,
-        password: Secret,
-        #[serde(
-            default,
-            deserialize_with = "shadowsocks::present_users",
-            skip_serializing_if = "Option::is_none"
-        )]
-        users: Option<Vec<User>>,
-    },
-    Vless {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        fallbacks: Vec<Fallback>,
-        /// Xray VLESS Encryption（`mlkem768x25519plus...`）服务端配置。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        /// 省略证书/私钥表示明文 VLESS（Xray 无 TLS 的 VLESS 入站）。
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vless-reality")]
-    VlessReality {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        reality: Reality,
-    },
-    /// VMess AEAD over REALITY（Xray `security: "reality"` + RAW 传输）。
-    #[serde(rename = "vmess-reality")]
-    VmessReality {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        reality: Reality,
-    },
-    /// Trojan over REALITY（Xray `security: "reality"` + RAW 传输）。
-    #[serde(rename = "trojan-reality")]
-    TrojanReality {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        reality: Reality,
-    },
-    Vmess {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vless-ws")]
-    VlessWs {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        websocket: WebSocket,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vmess-ws")]
-    VmessWs {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        websocket: WebSocket,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "trojan-ws")]
-    TrojanWs {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        websocket: WebSocket,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vless-grpc")]
-    VlessGrpc {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        grpc: Grpc,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vmess-grpc")]
-    VmessGrpc {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        grpc: Grpc,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "trojan-grpc")]
-    TrojanGrpc {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        grpc: Grpc,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vless-xhttp")]
-    VlessXhttp {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        xhttp: Xhttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vmess-xhttp")]
-    VmessXhttp {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        xhttp: Xhttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vless-httpupgrade")]
-    VlessHttpUpgrade {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        httpupgrade: HttpUpgrade,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "vmess-httpupgrade")]
-    VmessHttpUpgrade {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        httpupgrade: HttpUpgrade,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "trojan-httpupgrade")]
-    TrojanHttpUpgrade {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        httpupgrade: HttpUpgrade,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    #[serde(rename = "trojan-xhttp")]
-    TrojanXhttp {
-        tag: String,
-        listen: SocketAddr,
-        /// REALITY 安全层；与 certificate/private_key 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reality: Option<Reality>,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        xhttp: Xhttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// Snell v4/v5：Argon2id 密钥派生与 AES-128-GCM 记录层。
-    /// mKCP 承载的 VLESS；省略证书/私钥表示 KCP 之上直接明文 VLESS。
-    #[serde(rename = "vless-kcp")]
-    VlessKcp {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        #[serde(default)]
-        kcp: Kcp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// mKCP 承载的 VMess；VMess 自带加密，允许显式明文 transport。
-    #[serde(rename = "vmess-kcp")]
-    VmessKcp {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        #[serde(default)]
-        kcp: Kcp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// mKCP 承载的 Trojan。
-    #[serde(rename = "trojan-kcp")]
-    TrojanKcp {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        #[serde(default)]
-        kcp: Kcp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// V2Ray HTTP 传输承载的 VLESS；无 TLS 时为 HTTP/1.1，TLS 时协商 h2。
-    #[serde(rename = "vless-http")]
-    VlessHttp {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        #[serde(default)]
-        http: V2rayHttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// V2Ray HTTP 传输承载的 VMess。
-    #[serde(rename = "vmess-http")]
-    VmessHttp {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_insecure_body: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        #[serde(default)]
-        http: V2rayHttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// V2Ray HTTP 传输承载的 Trojan。
-    #[serde(rename = "trojan-http")]
-    TrojanHttp {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        #[serde(default)]
-        allow_insecure_transport: bool,
-        #[serde(default)]
-        http: V2rayHttp,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
-    /// V2Ray QUIC 传输承载的 VLESS；QUIC 强制 TLS。
-    #[serde(rename = "vless-quic")]
-    VlessQuic {
-        tag: String,
-        listen: SocketAddr,
-        /// VLESS Encryption 服务端配置；可与 Vision flow 组合，但与 fallbacks 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decryption: Option<String>,
-        users: Vec<VlessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        quic: V2rayQuic,
-        certificate: PathBuf,
-        private_key: PathBuf,
-    },
-    /// V2Ray QUIC 传输承载的 VMess。
-    #[serde(rename = "vmess-quic")]
-    VmessQuic {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<VmessUser>,
-        #[serde(default = "default_true")]
-        xudp: bool,
-        #[serde(default)]
-        packetaddr: bool,
-        #[serde(default)]
-        allow_authenticated_length: bool,
-        #[serde(default)]
-        quic: V2rayQuic,
-        certificate: PathBuf,
-        private_key: PathBuf,
-    },
-    /// V2Ray QUIC 传输承载的 Trojan。
-    #[serde(rename = "trojan-quic")]
-    TrojanQuic {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        #[serde(default)]
-        quic: V2rayQuic,
-        certificate: PathBuf,
-        private_key: PathBuf,
-    },
-    Snell {
-        tag: String,
-        listen: SocketAddr,
-        psk: Secret,
-        version: u8,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        users: Vec<SnellUser>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        obfs_mode: Option<String>,
-        /// v6 记录模式：`default`（缺省）、`unshaped` 或 `unsafe-raw`；v4/v5 禁止配置。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
-    },
-    /// Hysteria2：QUIC/HTTP-3 密码认证、TCP 流与 UDP DATAGRAM。
-    Hysteria2 {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<User>,
-        certificate: PathBuf,
-        private_key: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        obfs: Option<Hysteria2Obfs>,
-        #[serde(default = "default_true")]
-        udp: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        up_mbps: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        down_mbps: Option<u64>,
-        #[serde(default)]
-        ignore_client_bandwidth: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        idle_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        masquerade: Option<Hysteria2Masquerade>,
-    },
-    /// TUIC v5：QUIC/TLS 1.3，UUID 与 TLS exporter 认证。
-    Tuic {
-        tag: String,
-        listen: SocketAddr,
-        users: Vec<TuicUser>,
-        certificate: PathBuf,
-        private_key: PathBuf,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        alpn: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auth_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        heartbeat_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        idle_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_streams: Option<u32>,
-        /// QUIC 拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        congestion_control: Option<String>,
-        /// 服务端是否接受 TLS 1.3 0-RTT；默认关闭。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        zero_rtt_handshake: Option<bool>,
-    },
-    /// ShadowTLS v3：真实 TLS 握手伪装与 HMAC 认证，认证后交给同进程 detour 入站。
-    ShadowTls {
-        tag: String,
-        listen: SocketAddr,
-        #[serde(default = "default_shadowtls_version")]
-        version: u8,
-        users: Vec<User>,
-        handshake: ShadowTlsHandshake,
-        /// 按 ClientHello SNI 选择伪装握手目标；未命中时使用 `handshake`。
-        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-        handshake_for_server_name: std::collections::BTreeMap<String, ShadowTlsHandshake>,
-        /// v3 wildcard SNI：`authed` 仅认证成功时使用 SNI:443，`all` 未认证回落也使用。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wildcard_sni: Option<ShadowTlsWildcardSni>,
-        #[serde(default)]
-        strict_mode: bool,
-        detour: String,
-    },
-    /// NW3（Nowhere Protocol v3）Portal；复用 Nowhere 3.3.0 的 GPL-3.0-only 实现。
-    Nw3 {
-        tag: String,
-        listen: SocketAddr,
-        /// 32 个小写十六进制字符的共享密钥。
-        key: String,
-        /// Morph 线格式伪装；默认开启，必须与客户端配置一致。
-        #[serde(default = "default_true")]
-        morph: bool,
-        /// 出口选择：默认直连目标；`egress` 交给同 Portal 注册的 Egress 服务；
-        /// 其余取值为 `[USER:PASS@]HOST:PORT` 形式的 SOCKS5 上游。
-        #[serde(default)]
-        out: Nw3Out,
-        /// 直连目标的源地址绑定：`auto` 或具体 IP；与 `dial4`/`dial6` 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dial: Option<String>,
-        /// 仅 IPv4 源地址；与 `dial`/`dial6` 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dial4: Option<String>,
-        /// 仅 IPv6 源地址；与 `dial`/`dial4` 互斥。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dial6: Option<String>,
-        /// 源到目标限速（Mbps）；0 或省略表示不限制。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate: Option<u32>,
-        /// 目标到源限速（Mbps）；0 或省略表示不限制。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        etar: Option<u32>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        certificate: Option<PathBuf>,
-        #[serde(
-            default,
-            deserialize_with = "vmess::present_tls_path",
-            skip_serializing_if = "Option::is_none"
-        )]
-        private_key: Option<PathBuf>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct TlsServer {
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+}
+
+impl fmt::Debug for TlsServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsServer")
+            .field("tls_paths", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 入站安全层配置（正交于协议与传输层；省略表示无安全层/明文）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum InboundSecurity {
+    Tls(TlsServer),
+    Reality(Box<Reality>),
+}
+
+/// 入站传输层配置（正交于协议与安全层；省略表示原生 RAW 承载）。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum InboundTransport {
+    Ws(WebSocket),
+    Grpc(Grpc),
+    Xhttp(Box<Xhttp>),
+    HttpUpgrade(HttpUpgrade),
+    Kcp(Kcp),
+    Http(V2rayHttp),
+    Quic(V2rayQuic),
+}
+
+impl InboundTransport {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Ws(_) => "ws",
+            Self::Grpc(_) => "grpc",
+            Self::Xhttp(_) => "xhttp",
+            Self::HttpUpgrade(_) => "httpupgrade",
+            Self::Kcp(_) => "kcp",
+            Self::Http(_) => "http",
+            Self::Quic(_) => "quic",
+        }
+    }
+}
+
+impl fmt::Debug for InboundTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ws(websocket) => formatter.debug_tuple("Ws").field(websocket).finish(),
+            // 路径/服务名/主机可能含私有材料，调试输出仅标记已配置。
+            Self::Grpc(_) => formatter.write_str("Grpc([CONFIGURED])"),
+            Self::Xhttp(_) => formatter.write_str("Xhttp([CONFIGURED])"),
+            Self::HttpUpgrade(_) => formatter.write_str("HttpUpgrade([CONFIGURED])"),
+            Self::Kcp(_) => formatter.write_str("Kcp([CONFIGURED])"),
+            Self::Http(_) => formatter.write_str("Http([CONFIGURED])"),
+            Self::Quic(_) => formatter.write_str("Quic([CONFIGURED])"),
+        }
+    }
+}
+
+/// 统一入站信封：公共路由/监听元信息 + 正交 `transport`/`security` + 协议专属参数。
+#[derive(Clone)]
+pub struct Inbound {
+    pub tag: String,
+    pub listen: SocketAddr,
+    pub transport: Option<InboundTransport>,
+    pub security: Option<InboundSecurity>,
+    pub spec: InboundSpec,
+}
+
+#[derive(Clone)]
+pub enum InboundSpec {
+    Socks5(Socks5Inbound),
+    Http(HttpInbound),
+    Mixed(MixedInbound),
+    DokodemoDoor(DokodemoDoorInbound),
+    Wireguard(WireguardInbound),
+    Naive(NaiveInbound),
+    AnyTls(AnyTlsInbound),
+    Trojan(TrojanInbound),
+    Shadowsocks(ShadowsocksInbound),
+    Vless(VlessInbound),
+    Vmess(VmessInbound),
+    Snell(SnellInbound),
+    Hysteria2(Hysteria2Inbound),
+    Tuic(TuicInbound),
+    ShadowTls(ShadowTlsInbound),
+    Nw3(Nw3Inbound),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Socks5Inbound {
+    #[serde(default)]
+    pub users: Vec<User>,
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpInbound {
+    #[serde(default)]
+    pub users: Vec<User>,
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedInbound {
+    #[serde(default)]
+    pub users: Vec<User>,
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+/// 固定目标转发；不做系统级透明代理重定向。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DokodemoDoorInbound {
+    pub address: String,
+    pub port: u16,
+    #[serde(default = "default_dokodemo_network")]
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffing: Option<Sniffing>,
+}
+
+/// WireGuard 服务端：UDP-only，用户在隧道内发起 TCP/UDP，由本机终止后经 route/direct 转发。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireguardInbound {
+    /// 服务端静态私钥（base64，32 字节）。
+    pub private_key: String,
+    /// 本机隧道内 IPv4/IPv6 CIDR 列表，至少一条。
+    pub address: Vec<String>,
+    pub peers: Vec<WireguardServerPeerOptions>,
+    /// IP MTU；缺省 1420，范围 576-1500。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tcp_connections: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_udp_associations: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queued_datagrams: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handshake_inits_per_sec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_idle_timeout_secs: Option<u64>,
+}
+
+impl fmt::Debug for WireguardInbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Wireguard")
+            .field("peers", &self.peers)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NaiveInbound {
+    pub users: Vec<User>,
+    /// 同一实际端口增加 UDP QUIC/HTTP3；TCP H1/H2 保持开启。
+    #[serde(default)]
+    pub h3: bool,
+    /// sing-box H1 首八块填充及 UoT；默认裸流对齐 forwardproxy，不自动探测。
+    #[serde(default)]
+    pub h1_padding: bool,
+}
+
+/// AnyTLS：TLS 之上的密码哈希认证与多流复用。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyTlsInbound {
+    pub users: Vec<User>,
+    /// 按上游原始文本下发的正式方案；省略使用规范默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_scheme: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrojanInbound {
+    pub users: Vec<User>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_transport: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowsocksInbound {
+    pub method: ShadowsocksMethod,
+    pub password: Secret,
+    #[serde(
+        default,
+        deserialize_with = "shadowsocks::present_users",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub users: Option<Vec<User>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessInbound {
+    pub users: Vec<VlessUser>,
+    #[serde(default = "default_true")]
+    pub xudp: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+    /// Xray VLESS Encryption（`mlkem768x25519plus...`）服务端配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decryption: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_transport: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmessInbound {
+    pub users: Vec<VmessUser>,
+    #[serde(default = "default_true")]
+    pub xudp: bool,
+    #[serde(default)]
+    pub packetaddr: bool,
+    #[serde(default)]
+    pub allow_insecure_body: bool,
+    #[serde(default)]
+    pub allow_authenticated_length: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnellInbound {
+    pub psk: Secret,
+    pub version: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<SnellUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_mode: Option<String>,
+    /// v6 记录模式：`default`（缺省）、`unshaped` 或 `unsafe-raw`；v4/v5 禁止配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Hysteria2：QUIC/HTTP-3 密码认证、TCP 流与 UDP DATAGRAM。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2Inbound {
+    pub users: Vec<User>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<Hysteria2Obfs>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<u64>,
+    #[serde(default)]
+    pub ignore_client_bandwidth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masquerade: Option<Hysteria2Masquerade>,
+}
+
+/// TUIC v5：QUIC/TLS 1.3，UUID 与 TLS exporter 认证。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuicInbound {
+    pub users: Vec<TuicUser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+    /// QUIC 拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion_control: Option<String>,
+    /// 服务端是否接受 TLS 1.3 0-RTT；默认关闭。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_rtt_handshake: Option<bool>,
+}
+
+/// ShadowTLS v3：真实 TLS 握手伪装与 HMAC 认证，认证后交给同进程 detour 入站。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTlsInbound {
+    #[serde(default = "default_shadowtls_version")]
+    pub version: u8,
+    pub users: Vec<User>,
+    pub handshake: ShadowTlsHandshake,
+    /// 按 ClientHello SNI 选择伪装握手目标；未命中时使用 `handshake`。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub handshake_for_server_name: std::collections::BTreeMap<String, ShadowTlsHandshake>,
+    /// v3 wildcard SNI：`authed` 仅认证成功时使用 SNI:443，`all` 未认证回落也使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wildcard_sni: Option<ShadowTlsWildcardSni>,
+    #[serde(default)]
+    pub strict_mode: bool,
+    pub detour: String,
+}
+
+/// NW3（Nowhere Protocol v3）Portal；复用 Nowhere 的 GPL-3.0-only 实现。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nw3Inbound {
+    /// 32 个小写十六进制字符的共享密钥。
+    pub key: String,
+    /// Morph 线格式伪装；默认开启，必须与客户端配置一致。
+    #[serde(default = "default_true")]
+    pub morph: bool,
+    /// 出口选择：默认直连目标；`egress` 交给同 Portal 注册的 Egress 服务；
+    /// 其余取值为 `[USER:PASS@]HOST:PORT` 形式的 SOCKS5 上游。
+    #[serde(default)]
+    pub out: Nw3Out,
+    /// 直连目标的源地址绑定：`auto` 或具体 IP；与 `dial4`/`dial6` 互斥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial: Option<String>,
+    /// 仅 IPv4 源地址；与 `dial`/`dial6` 互斥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial4: Option<String>,
+    /// 仅 IPv6 源地址；与 `dial`/`dial4` 互斥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial6: Option<String>,
+    /// 源到目标限速（Mbps）；0 或省略表示不限制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u32>,
+    /// 目标到源限速（Mbps）；0 或省略表示不限制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etar: Option<u32>,
+}
+
+impl fmt::Debug for Nw3Inbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 共享密钥不进入调试输出。
+        formatter
+            .debug_struct("Nw3")
+            .field("morph", &self.morph)
+            .field("out", &self.out)
+            .finish()
+    }
+}
+
+const KNOWN_INBOUND_TYPES: &[&str] = &[
+    "socks5",
+    "http",
+    "mixed",
+    "dokodemo-door",
+    "wireguard",
+    "naive",
+    "anytls",
+    "trojan",
+    "shadowsocks",
+    "vless",
+    "vmess",
+    "snell",
+    "hysteria2",
+    "tuic",
+    "shadowtls",
+    "nw3",
+];
+
+/// 递归拒绝任意层级 JSON Object 中重复键的 `serde_json::Value` 包装器。
+struct UniqueJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueValueVisitor {
+            type Value = UniqueJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(|number| UniqueJsonValue(serde_json::Value::Number(number)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = access.next_element::<UniqueJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut map = serde_json::Map::new();
+                while let Some((key, value)) = access.next_entry::<String, UniqueJsonValue>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    map.insert(key, value.0);
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Object(map)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueValueVisitor)
+    }
+}
+
+/// 读取无重复键的 JSON Object（递归检查所有嵌套对象），确保信封拆包与派生
+/// `Deserialize` 具有一致的重复键失败关闭语义。
+pub(super) fn deserialize_unique_object<'de, D>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueMapVisitor {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("JSON object")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = serde_json::Map::new();
+            while let Some((key, value)) = access.next_entry::<String, UniqueJsonValue>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                }
+                map.insert(key, value.0);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMapVisitor)
+}
+
+pub(super) fn take_required<T, E>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    let value = map.remove(field).ok_or_else(|| E::missing_field(field))?;
+    serde_json::from_value(value).map_err(E::custom)
+}
+
+pub(super) fn take_optional_non_null<T, E>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<Option<T>, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    match map.remove(field) {
+        None => Ok(None),
+        Some(value) => serde_json::from_value(value).map(Some).map_err(E::custom),
+    }
+}
+
+pub(super) fn parse_spec<T, E>(map: serde_json::Map<String, serde_json::Value>) -> Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    serde_json::from_value(serde_json::Value::Object(map)).map_err(E::custom)
+}
+
+impl<'de> Deserialize<'de> for Inbound {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut map = deserialize_unique_object(deserializer)?;
+        let kind: String = take_required(&mut map, "type")?;
+        let tag: String = take_required(&mut map, "tag")?;
+        let listen: SocketAddr = take_required(&mut map, "listen")?;
+        let transport: Option<InboundTransport> = take_optional_non_null(&mut map, "transport")?;
+        let security: Option<InboundSecurity> = take_optional_non_null(&mut map, "security")?;
+
+        let spec = match kind.as_str() {
+            "socks5" => InboundSpec::Socks5(parse_spec(map)?),
+            "http" => InboundSpec::Http(parse_spec(map)?),
+            "mixed" => InboundSpec::Mixed(parse_spec(map)?),
+            "dokodemo-door" => InboundSpec::DokodemoDoor(parse_spec(map)?),
+            "wireguard" => InboundSpec::Wireguard(parse_spec(map)?),
+            "naive" => InboundSpec::Naive(parse_spec(map)?),
+            "anytls" => InboundSpec::AnyTls(parse_spec(map)?),
+            "trojan" => InboundSpec::Trojan(parse_spec(map)?),
+            "shadowsocks" => InboundSpec::Shadowsocks(parse_spec(map)?),
+            "vless" => InboundSpec::Vless(parse_spec(map)?),
+            "vmess" => InboundSpec::Vmess(parse_spec(map)?),
+            "snell" => InboundSpec::Snell(parse_spec(map)?),
+            "hysteria2" => InboundSpec::Hysteria2(parse_spec(map)?),
+            "tuic" => InboundSpec::Tuic(parse_spec(map)?),
+            "shadowtls" => InboundSpec::ShadowTls(parse_spec(map)?),
+            "nw3" => InboundSpec::Nw3(parse_spec(map)?),
+            other => {
+                return Err(serde::de::Error::unknown_variant(
+                    other,
+                    KNOWN_INBOUND_TYPES,
+                ));
+            }
+        };
+
+        Ok(Self {
+            tag,
+            listen,
+            transport,
+            security,
+            spec,
+        })
+    }
+}
+
+impl Serialize for Inbound {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::Error as _;
+
+        let body = match &self.spec {
+            InboundSpec::Socks5(value) => serde_json::to_value(value),
+            InboundSpec::Http(value) => serde_json::to_value(value),
+            InboundSpec::Mixed(value) => serde_json::to_value(value),
+            InboundSpec::DokodemoDoor(value) => serde_json::to_value(value),
+            InboundSpec::Wireguard(value) => serde_json::to_value(value),
+            InboundSpec::Naive(value) => serde_json::to_value(value),
+            InboundSpec::AnyTls(value) => serde_json::to_value(value),
+            InboundSpec::Trojan(value) => serde_json::to_value(value),
+            InboundSpec::Shadowsocks(value) => serde_json::to_value(value),
+            InboundSpec::Vless(value) => serde_json::to_value(value),
+            InboundSpec::Vmess(value) => serde_json::to_value(value),
+            InboundSpec::Snell(value) => serde_json::to_value(value),
+            InboundSpec::Hysteria2(value) => serde_json::to_value(value),
+            InboundSpec::Tuic(value) => serde_json::to_value(value),
+            InboundSpec::ShadowTls(value) => serde_json::to_value(value),
+            InboundSpec::Nw3(value) => serde_json::to_value(value),
+        }
+        .map_err(S::Error::custom)?;
+
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "type".to_owned(),
+            serde_json::Value::String(self.kind_name().to_owned()),
+        );
+        map.insert(
+            "tag".to_owned(),
+            serde_json::Value::String(self.tag.clone()),
+        );
+        map.insert(
+            "listen".to_owned(),
+            serde_json::to_value(self.listen).map_err(S::Error::custom)?,
+        );
+        if let serde_json::Value::Object(entries) = body {
+            for (key, value) in entries {
+                map.insert(key, value);
+            }
+        }
+        if let Some(transport) = &self.transport {
+            map.insert(
+                "transport".to_owned(),
+                serde_json::to_value(transport).map_err(S::Error::custom)?,
+            );
+        }
+        if let Some(security) = &self.security {
+            map.insert(
+                "security".to_owned(),
+                serde_json::to_value(security).map_err(S::Error::custom)?,
+            );
+        }
+        map.serialize(serializer)
+    }
 }
 
 fn default_dokodemo_network() -> String {
@@ -943,649 +708,180 @@ impl fmt::Debug for ShadowTlsHandshake {
 }
 
 impl Inbound {
-    pub fn tag(&self) -> &str {
-        match self {
-            Self::Socks5 { tag, .. }
-            | Self::Trojan { tag, .. }
-            | Self::Vless { tag, .. }
-            | Self::VlessReality { tag, .. }
-            | Self::VmessReality { tag, .. }
-            | Self::TrojanReality { tag, .. }
-            | Self::Vmess { tag, .. }
-            | Self::VlessWs { tag, .. }
-            | Self::VmessWs { tag, .. }
-            | Self::TrojanWs { tag, .. }
-            | Self::VlessGrpc { tag, .. }
-            | Self::VmessGrpc { tag, .. }
-            | Self::TrojanGrpc { tag, .. }
-            | Self::VlessXhttp { tag, .. }
-            | Self::VmessXhttp { tag, .. }
-            | Self::TrojanXhttp { tag, .. }
-            | Self::Http { tag, .. }
-            | Self::Mixed { tag, .. }
-            | Self::Naive { tag, .. }
-            | Self::AnyTls { tag, .. }
-            | Self::VlessHttpUpgrade { tag, .. }
-            | Self::VmessHttpUpgrade { tag, .. }
-            | Self::TrojanHttpUpgrade { tag, .. }
-            | Self::VlessKcp { tag, .. }
-            | Self::VmessKcp { tag, .. }
-            | Self::TrojanKcp { tag, .. }
-            | Self::VlessHttp { tag, .. }
-            | Self::VmessHttp { tag, .. }
-            | Self::TrojanHttp { tag, .. }
-            | Self::VlessQuic { tag, .. }
-            | Self::VmessQuic { tag, .. }
-            | Self::TrojanQuic { tag, .. }
-            | Self::DokodemoDoor { tag, .. }
-            | Self::Snell { tag, .. }
-            | Self::Hysteria2 { tag, .. }
-            | Self::Tuic { tag, .. }
-            | Self::ShadowTls { tag, .. }
-            | Self::Nw3 { tag, .. }
-            | Self::Wireguard { tag, .. }
-            | Self::Shadowsocks { tag, .. } => tag,
+    pub fn kind_name(&self) -> &'static str {
+        match &self.spec {
+            InboundSpec::Socks5(_) => "socks5",
+            InboundSpec::Http(_) => "http",
+            InboundSpec::Mixed(_) => "mixed",
+            InboundSpec::DokodemoDoor(_) => "dokodemo-door",
+            InboundSpec::Wireguard(_) => "wireguard",
+            InboundSpec::Naive(_) => "naive",
+            InboundSpec::AnyTls(_) => "anytls",
+            InboundSpec::Trojan(_) => "trojan",
+            InboundSpec::Shadowsocks(_) => "shadowsocks",
+            InboundSpec::Vless(_) => "vless",
+            InboundSpec::Vmess(_) => "vmess",
+            InboundSpec::Snell(_) => "snell",
+            InboundSpec::Hysteria2(_) => "hysteria2",
+            InboundSpec::Tuic(_) => "tuic",
+            InboundSpec::ShadowTls(_) => "shadowtls",
+            InboundSpec::Nw3(_) => "nw3",
         }
+    }
+
+    pub fn tag(&self) -> &str {
+        &self.tag
     }
 
     pub fn listen(&self) -> SocketAddr {
-        match self {
-            Self::Socks5 { listen, .. }
-            | Self::Http { listen, .. }
-            | Self::Mixed { listen, .. }
-            | Self::Naive { listen, .. }
-            | Self::AnyTls { listen, .. }
-            | Self::Trojan { listen, .. }
-            | Self::Vless { listen, .. }
-            | Self::VlessReality { listen, .. }
-            | Self::VmessReality { listen, .. }
-            | Self::TrojanReality { listen, .. }
-            | Self::Vmess { listen, .. }
-            | Self::VlessWs { listen, .. }
-            | Self::VmessWs { listen, .. }
-            | Self::TrojanWs { listen, .. }
-            | Self::VlessGrpc { listen, .. }
-            | Self::VmessGrpc { listen, .. }
-            | Self::TrojanGrpc { listen, .. }
-            | Self::VlessXhttp { listen, .. }
-            | Self::VmessXhttp { listen, .. }
-            | Self::TrojanXhttp { listen, .. }
-            | Self::VlessHttpUpgrade { listen, .. }
-            | Self::VmessHttpUpgrade { listen, .. }
-            | Self::TrojanHttpUpgrade { listen, .. }
-            | Self::VlessKcp { listen, .. }
-            | Self::VmessKcp { listen, .. }
-            | Self::TrojanKcp { listen, .. }
-            | Self::VlessHttp { listen, .. }
-            | Self::VmessHttp { listen, .. }
-            | Self::TrojanHttp { listen, .. }
-            | Self::VlessQuic { listen, .. }
-            | Self::VmessQuic { listen, .. }
-            | Self::TrojanQuic { listen, .. }
-            | Self::DokodemoDoor { listen, .. }
-            | Self::Snell { listen, .. }
-            | Self::Hysteria2 { listen, .. }
-            | Self::Tuic { listen, .. }
-            | Self::ShadowTls { listen, .. }
-            | Self::Nw3 { listen, .. }
-            | Self::Wireguard { listen, .. }
-            | Self::Shadowsocks { listen, .. } => *listen,
-        }
+        self.listen
     }
 
     /// 该入口实际会占用的网络类型 `(tcp, udp)`。
-    ///
-    /// 与 `runtime.rs` 的绑定路径一一对应：多数入口绑 TCP；Hysteria2 / TUIC /
-    /// WireGuard / mKCP / V2Ray QUIC 只绑 UDP；dokodemo-door 依 `network`；
-    /// Shadowsocks 与 Naive H3 联合绑定；XHTTP/3 额外占用 UDP。
     pub fn networks(&self) -> (bool, bool) {
-        match self {
-            // 只占 TCP。
-            Self::Socks5 { .. }
-            | Self::Http { .. }
-            | Self::Mixed { .. }
-            | Self::AnyTls { .. }
-            | Self::Trojan { .. }
-            | Self::Vless { .. }
-            | Self::VlessReality { .. }
-            | Self::VmessReality { .. }
-            | Self::TrojanReality { .. }
-            | Self::Vmess { .. }
-            | Self::VlessWs { .. }
-            | Self::VmessWs { .. }
-            | Self::TrojanWs { .. }
-            | Self::VlessGrpc { .. }
-            | Self::VmessGrpc { .. }
-            | Self::TrojanGrpc { .. }
-            | Self::VlessHttpUpgrade { .. }
-            | Self::VmessHttpUpgrade { .. }
-            | Self::TrojanHttpUpgrade { .. }
-            | Self::VlessHttp { .. }
-            | Self::VmessHttp { .. }
-            | Self::TrojanHttp { .. }
-            | Self::Snell { .. }
-            | Self::ShadowTls { .. } => (true, false),
-            // NW3 Portal 同端口绑 TCP（TLS 1.3）与 UDP（QUIC）两个 socket，
-            // 实测 lsof 两个 FD 都在监听。
-            Self::Nw3 { .. } => (true, true),
-            // 只占 UDP。
-            Self::Hysteria2 { .. } | Self::Tuic { .. } | Self::Wireguard { .. } => (false, true),
-            // 联合绑定 TCP + UDP。
-            Self::Shadowsocks { .. } => (true, true),
-            Self::Naive { h3, .. } => (true, *h3),
-            // mKCP 只占 UDP。
-            Self::VlessKcp { .. } | Self::VmessKcp { .. } | Self::TrojanKcp { .. } => (false, true),
-            // V2Ray 旧 QUIC 只占 UDP；`http` 承载在 UDP 之上。
-            Self::VlessQuic { .. } | Self::VmessQuic { .. } | Self::TrojanQuic { .. } => {
+        match &self.spec {
+            InboundSpec::DokodemoDoor(dokodemo) => {
+                crate::config::dokodemo_networks(&dokodemo.network).unwrap_or((true, true))
+            }
+            InboundSpec::Shadowsocks(_) | InboundSpec::Nw3(_) => (true, true),
+            InboundSpec::Naive(naive) => (true, naive.h3),
+            InboundSpec::Hysteria2(_) | InboundSpec::Tuic(_) | InboundSpec::Wireguard(_) => {
                 (false, true)
             }
-            // XHTTP：h1/h2 走 TCP；h3 在 runtime 里走 `continue`，**只**绑 UDP，
-            // 不起 TCP 监听，因此两者互斥而不是叠加。
-            Self::VlessXhttp { xhttp, .. }
-            | Self::VmessXhttp { xhttp, .. }
-            | Self::TrojanXhttp { xhttp, .. } => {
-                if xhttp.h3 {
-                    (false, true)
-                } else {
-                    (true, false)
-                }
-            }
-            // dokodemo-door 依 `network` 字段。
-            Self::DokodemoDoor { network, .. } => {
-                crate::config::dokodemo_networks(network).unwrap_or((true, true))
-            }
+            _ => match &self.transport {
+                Some(InboundTransport::Kcp(_) | InboundTransport::Quic(_)) => (false, true),
+                Some(InboundTransport::Xhttp(xhttp)) if xhttp.h3 => (false, true),
+                _ => (true, false),
+            },
         }
     }
 
     /// 该入口配置的 REALITY 安全层；未配置时为 `None`。
     pub fn reality(&self) -> Option<&Reality> {
-        match self {
-            Self::VlessReality { reality, .. }
-            | Self::VmessReality { reality, .. }
-            | Self::TrojanReality { reality, .. } => Some(reality),
-            Self::VlessWs { reality, .. }
-            | Self::VmessWs { reality, .. }
-            | Self::TrojanWs { reality, .. }
-            | Self::VlessGrpc { reality, .. }
-            | Self::VmessGrpc { reality, .. }
-            | Self::TrojanGrpc { reality, .. }
-            | Self::VlessXhttp { reality, .. }
-            | Self::VmessXhttp { reality, .. }
-            | Self::TrojanXhttp { reality, .. }
-            | Self::VlessHttpUpgrade { reality, .. }
-            | Self::VmessHttpUpgrade { reality, .. }
-            | Self::TrojanHttpUpgrade { reality, .. } => reality.as_ref(),
+        match self.security.as_ref() {
+            Some(InboundSecurity::Reality(reality)) => Some(reality),
             _ => None,
         }
     }
 
     /// VLESS Encryption 服务端配置字符串；未配置时为 `None`。
     pub fn decryption(&self) -> Option<&str> {
-        match self {
-            Self::Vless { decryption, .. }
-            | Self::VlessReality { decryption, .. }
-            | Self::VlessWs { decryption, .. }
-            | Self::VlessGrpc { decryption, .. }
-            | Self::VlessXhttp { decryption, .. }
-            | Self::VlessHttpUpgrade { decryption, .. }
-            | Self::VlessKcp { decryption, .. }
-            | Self::VlessQuic { decryption, .. }
-            | Self::VlessHttp { decryption, .. } => decryption.as_deref(),
+        match &self.spec {
+            InboundSpec::Vless(vless) => vless.decryption.as_deref(),
             _ => None,
         }
     }
 
+    /// 该入口配置的 TLS 证书与私钥路径；未配置 TLS 或使用 REALITY 时为 `None`。
     pub fn tls_paths(&self) -> Option<(&Path, &Path)> {
-        // REALITY 与证书互斥；由 REALITY acceptor 负责握手。
-        if self.reality().is_some() {
-            return None;
+        match self.security.as_ref() {
+            Some(InboundSecurity::Tls(tls)) => {
+                Some((tls.certificate.as_path(), tls.private_key.as_path()))
+            }
+            _ => None,
         }
-        match self {
-            Self::Socks5 { .. }
-            | Self::DokodemoDoor { .. }
-            | Self::Snell { .. }
-            | Self::ShadowTls { .. }
-            | Self::Wireguard { .. }
-            | Self::Shadowsocks { .. }
-            | Self::VlessReality { .. }
-            | Self::VmessReality { .. }
-            | Self::TrojanReality { .. } => None,
-            Self::Http {
-                certificate: Some(certificate),
-                private_key: Some(private_key),
-                ..
-            }
-            | Self::Mixed {
-                certificate: Some(certificate),
-                private_key: Some(private_key),
-                ..
-            }
-            | Self::Trojan {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::Naive {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::AnyTls {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::Hysteria2 {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::Tuic {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessQuic {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessQuic {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanQuic {
-                certificate,
-                private_key,
-                ..
-            } => Some((certificate.as_path(), private_key.as_path())),
-            Self::Http { .. } | Self::Mixed { .. } => None,
-            Self::Vless {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::Vmess {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessWs {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessWs {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanWs {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessGrpc {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanGrpc {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessXhttp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanXhttp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessHttpUpgrade {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanHttpUpgrade {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessKcp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessKcp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanKcp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VlessHttp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessHttp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::TrojanHttp {
-                certificate,
-                private_key,
-                ..
-            } => certificate.as_deref().zip(private_key.as_deref()),
-            Self::VmessGrpc {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessXhttp {
-                certificate,
-                private_key,
-                ..
-            }
-            | Self::VmessHttpUpgrade {
-                certificate,
-                private_key,
-                ..
-            } => certificate.as_deref().zip(private_key.as_deref()),
-            Self::Nw3 {
-                certificate,
-                private_key,
-                ..
-            } => certificate.as_deref().zip(private_key.as_deref()),
-        }
+    }
+
+    /// 是否启用了标准 TLS 安全层。
+    pub fn has_tls(&self) -> bool {
+        matches!(self.security, Some(InboundSecurity::Tls(_)))
     }
 }
 
 impl fmt::Debug for Inbound {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self {
-            Self::Socks5 { .. } => "Socks5",
-            Self::Http { .. } => "Http",
-            Self::Mixed { .. } => "Mixed",
-            Self::Naive { .. } => "Naive",
-            Self::AnyTls { .. } => "AnyTls",
-            Self::Snell { .. } => "Snell",
-            Self::Hysteria2 { .. } => "Hysteria2",
-            Self::Tuic { .. } => "Tuic",
-            Self::ShadowTls { .. } => "ShadowTls",
-            Self::Nw3 { .. } => "Nw3",
-            Self::Wireguard { .. } => "Wireguard",
-            Self::Trojan { .. } => "Trojan",
-            Self::Shadowsocks { .. } => "Shadowsocks",
-            Self::Vless { .. } => "Vless",
-            Self::VlessReality { .. } => "VlessReality",
-            Self::VmessReality { .. } => "VmessReality",
-            Self::TrojanReality { .. } => "TrojanReality",
-            Self::Vmess { .. } => "Vmess",
-            Self::VlessWs { .. } => "VlessWs",
-            Self::VmessWs { .. } => "VmessWs",
-            Self::TrojanWs { .. } => "TrojanWs",
-            Self::VlessGrpc { .. } => "VlessGrpc",
-            Self::VmessGrpc { .. } => "VmessGrpc",
-            Self::TrojanGrpc { .. } => "TrojanGrpc",
-            Self::VlessXhttp { .. } => "VlessXhttp",
-            Self::VmessXhttp { .. } => "VmessXhttp",
-            Self::TrojanXhttp { .. } => "TrojanXhttp",
-            Self::VlessHttpUpgrade { .. } => "VlessHttpUpgrade",
-            Self::VmessHttpUpgrade { .. } => "VmessHttpUpgrade",
-            Self::TrojanHttpUpgrade { .. } => "TrojanHttpUpgrade",
-            Self::VlessKcp { .. } => "VlessKcp",
-            Self::VmessKcp { .. } => "VmessKcp",
-            Self::TrojanKcp { .. } => "TrojanKcp",
-            Self::VlessHttp { .. } => "VlessHttp",
-            Self::VmessHttp { .. } => "VmessHttp",
-            Self::TrojanHttp { .. } => "TrojanHttp",
-            Self::VlessQuic { .. } => "VlessQuic",
-            Self::VmessQuic { .. } => "VmessQuic",
-            Self::TrojanQuic { .. } => "TrojanQuic",
-            Self::DokodemoDoor { .. } => "DokodemoDoor",
-        };
-        let mut debug = formatter.debug_struct(kind);
+        let mut debug = formatter.debug_struct("Inbound");
         debug
-            .field("tag", &self.tag())
-            .field("listen", &self.listen());
-        match self {
-            Self::Socks5 {
-                users,
-                allow_insecure,
-                ..
-            }
-            | Self::Http {
-                users,
-                allow_insecure,
-                ..
-            }
-            | Self::Mixed {
-                users,
-                allow_insecure,
-                ..
-            } => {
+            .field("type", &self.kind_name())
+            .field("tag", &self.tag)
+            .field("listen", &self.listen);
+        match &self.spec {
+            InboundSpec::Socks5(v) => {
                 debug
-                    .field("users", users)
-                    .field("allow_insecure", allow_insecure);
+                    .field("users", &v.users)
+                    .field("allow_insecure", &v.allow_insecure);
             }
-            Self::Naive { users, .. }
-            | Self::AnyTls { users, .. }
-            | Self::Trojan { users, .. }
-            | Self::TrojanReality { users, .. }
-            | Self::TrojanWs { users, .. }
-            | Self::TrojanGrpc { users, .. }
-            | Self::TrojanXhttp { users, .. }
-            | Self::TrojanHttpUpgrade { users, .. }
-            | Self::TrojanKcp { users, .. }
-            | Self::TrojanHttp { users, .. }
-            | Self::TrojanQuic { users, .. } => {
-                debug.field("users", users);
-            }
-            Self::Shadowsocks {
-                method,
-                password,
-                users,
-                ..
-            } => {
+            InboundSpec::Http(v) => {
                 debug
-                    .field("method", method)
-                    .field("password", password)
-                    .field("users", users);
+                    .field("users", &v.users)
+                    .field("allow_insecure", &v.allow_insecure);
             }
-            Self::Snell { users, version, .. } => {
-                debug.field("users", users).field("version", version);
-            }
-            Self::Hysteria2 {
-                users, obfs, udp, ..
-            } => {
+            InboundSpec::Mixed(v) => {
                 debug
-                    .field("users", users)
-                    .field("obfs", &obfs.is_some())
-                    .field("udp", udp);
+                    .field("users", &v.users)
+                    .field("allow_insecure", &v.allow_insecure);
             }
-            Self::Tuic { users, alpn, .. } => {
-                debug.field("users", users).field("alpn", alpn);
-            }
-            Self::ShadowTls {
-                users,
-                handshake,
-                strict_mode,
-                detour,
-                version,
-                ..
-            } => {
+            InboundSpec::DokodemoDoor(v) => {
                 debug
-                    .field("version", version)
-                    .field("users", users)
-                    .field("handshake", handshake)
-                    .field("strict_mode", strict_mode)
-                    .field("detour", detour);
+                    .field("address", &v.address)
+                    .field("port", &v.port)
+                    .field("network", &v.network)
+                    .field("sniffing", &v.sniffing);
             }
-            Self::Nw3 { morph, out, .. } => {
-                // 共享密钥不进入调试输出。
-                debug.field("morph", morph).field("out", out);
+            InboundSpec::Wireguard(v) => {
+                debug.field("peers", &v.peers);
             }
-            Self::DokodemoDoor {
-                address,
-                port,
-                network,
-                sniffing,
-                ..
-            } => {
+            InboundSpec::Naive(v) => {
+                debug.field("users", &v.users);
+            }
+            InboundSpec::AnyTls(v) => {
+                debug.field("users", &v.users);
+            }
+            InboundSpec::Trojan(v) => {
                 debug
-                    .field("address", address)
-                    .field("port", port)
-                    .field("network", network)
-                    .field("sniffing", sniffing);
+                    .field("users", &v.users)
+                    .field("allow_insecure_transport", &v.allow_insecure_transport);
             }
-            Self::Vless { users, xudp, .. }
-            | Self::VlessReality { users, xudp, .. }
-            | Self::VlessGrpc { users, xudp, .. }
-            | Self::VlessXhttp { users, xudp, .. }
-            | Self::VlessHttpUpgrade { users, xudp, .. }
-            | Self::VlessWs { users, xudp, .. }
-            | Self::VlessKcp { users, xudp, .. }
-            | Self::VlessHttp { users, xudp, .. }
-            | Self::VlessQuic { users, xudp, .. } => {
-                debug.field("users", users).field("xudp", xudp);
-            }
-            Self::Vmess {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessReality {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessGrpc {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessWs {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessXhttp {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessHttpUpgrade {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessKcp {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            }
-            | Self::VmessHttp {
-                users,
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            } => {
+            InboundSpec::Shadowsocks(v) => {
                 debug
-                    .field("users", users)
-                    .field("xudp", xudp)
-                    .field("packetaddr", packetaddr)
-                    .field("allow_insecure_body", allow_insecure_body)
-                    .field("allow_authenticated_length", allow_authenticated_length);
+                    .field("method", &v.method)
+                    .field("password", &v.password)
+                    .field("users", &v.users);
             }
-            Self::VmessQuic {
-                users,
-                xudp,
-                packetaddr,
-                allow_authenticated_length,
-                ..
-            } => {
+            InboundSpec::Vless(v) => {
                 debug
-                    .field("users", users)
-                    .field("xudp", xudp)
-                    .field("packetaddr", packetaddr)
-                    .field("allow_authenticated_length", allow_authenticated_length);
+                    .field("users", &v.users)
+                    .field("xudp", &v.xudp)
+                    .field("allow_insecure_transport", &v.allow_insecure_transport);
             }
-            Self::Wireguard { peers, .. } => {
-                debug.field("peers", peers);
+            InboundSpec::Vmess(v) => {
+                debug
+                    .field("users", &v.users)
+                    .field("xudp", &v.xudp)
+                    .field("packetaddr", &v.packetaddr)
+                    .field("allow_insecure_body", &v.allow_insecure_body)
+                    .field("allow_authenticated_length", &v.allow_authenticated_length);
+            }
+            InboundSpec::Snell(v) => {
+                debug.field("users", &v.users).field("version", &v.version);
+            }
+            InboundSpec::Hysteria2(v) => {
+                debug
+                    .field("users", &v.users)
+                    .field("obfs", &v.obfs.is_some())
+                    .field("udp", &v.udp);
+            }
+            InboundSpec::Tuic(v) => {
+                debug.field("users", &v.users).field("alpn", &v.alpn);
+            }
+            InboundSpec::ShadowTls(v) => {
+                debug
+                    .field("version", &v.version)
+                    .field("users", &v.users)
+                    .field("handshake", &v.handshake)
+                    .field("strict_mode", &v.strict_mode)
+                    .field("detour", &v.detour);
+            }
+            InboundSpec::Nw3(v) => {
+                debug.field("morph", &v.morph).field("out", &v.out);
             }
         }
-        match self {
-            Self::VlessWs {
-                websocket,
-                allow_insecure_transport,
-                ..
-            }
-            | Self::TrojanWs {
-                websocket,
-                allow_insecure_transport,
-                ..
-            } => {
-                debug
-                    .field("websocket", websocket)
-                    .field("allow_insecure_transport", allow_insecure_transport);
-            }
-            Self::VmessWs { websocket, .. } => {
-                debug.field("websocket", websocket);
-            }
-            Self::VlessGrpc { .. } | Self::VmessGrpc { .. } | Self::TrojanGrpc { .. } => {
-                // 路径可能含私有服务名，仅标记已配置，不输出内容。
-                debug.field("grpc", &"[CONFIGURED]");
-            }
-            Self::VlessXhttp { .. } | Self::VmessXhttp { .. } | Self::TrojanXhttp { .. } => {
-                // 主机/路径可能含私有材料，仅标记已配置。
-                debug.field("xhttp", &"[CONFIGURED]");
-            }
-            Self::VlessHttpUpgrade { .. }
-            | Self::VmessHttpUpgrade { .. }
-            | Self::TrojanHttpUpgrade { .. } => {
-                debug.field("httpupgrade", &"[CONFIGURED]");
-            }
-            Self::VlessReality { reality, .. }
-            | Self::VmessReality { reality, .. }
-            | Self::TrojanReality { reality, .. } => {
-                debug.field("reality", reality);
-            }
-            _ => {}
+        if let Some(transport) = &self.transport {
+            debug.field("transport", transport);
         }
-        // 路径虽不是密钥内容，也可能含私有材料；包括不完整 TLS 对在内均不输出。
+        if let Some(security) = &self.security {
+            debug.field("security", security);
+        }
         debug.field("tls_paths", &"[REDACTED]").finish()
     }
 }

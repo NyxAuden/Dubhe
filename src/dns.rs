@@ -631,7 +631,7 @@ async fn doh_query(
     let (response, mut send) = client
         .send_request(request, false)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 请求发送失败"))?;
-    send.send_data(prost::bytes::Bytes::copy_from_slice(query), true)
+    send.send_data(bytes::Bytes::copy_from_slice(query), true)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 请求体发送失败"))?;
     let response = response
         .await

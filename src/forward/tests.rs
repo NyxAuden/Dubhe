@@ -1,0 +1,200 @@
+#[allow(unused_imports)]
+use super::*;
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{Context, Lease, relay};
+    use crate::telemetry::Stats;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::{io, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn urltest_choice_respects_tolerance_and_failures() {
+        use super::choose_member;
+        use std::time::Duration;
+
+        let best = Some((1, Duration::from_millis(100)));
+        let tolerance = Duration::from_millis(50);
+        // 当前成员就是最优成员。
+        assert_eq!(
+            choose_member(1, Some(Duration::from_millis(100)), best, tolerance),
+            None
+        );
+        // 在容差内保持当前成员，避免抖动。
+        assert_eq!(
+            choose_member(0, Some(Duration::from_millis(140)), best, tolerance),
+            None
+        );
+        assert_eq!(
+            choose_member(0, Some(Duration::from_millis(150)), best, tolerance),
+            None
+        );
+        // 超出容差或当前探测失败时切换。
+        assert_eq!(
+            choose_member(0, Some(Duration::from_millis(151)), best, tolerance),
+            Some(1)
+        );
+        assert_eq!(choose_member(0, None, best, tolerance), Some(1));
+        // 全部探测失败时保持当前成员。
+        assert_eq!(choose_member(0, None, None, tolerance), None);
+    }
+
+    #[test]
+    fn lease_is_released_only_after_last_holder_drops() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let lease = Lease::new(Counted(drops.clone()));
+        let child = lease.clone();
+        drop(lease);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "子任务仍持有lease");
+        drop(child);
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "最后一个持有者释放");
+    }
+
+    #[tokio::test]
+    async fn reloaded_context_preserves_in_use_xhttp_budget() {
+        let config = crate::config::Config::from_json(
+            &include_str!("../../examples/vless-xhttp.json").replace(
+                "REPLACE_WITH_A_RANDOM_VLESS_XHTTP_UUID_BEFORE_USE",
+                "b831381d-6324-4d53-ad4f-8cda48b30811",
+            ),
+        )
+        .unwrap();
+        let before = Context::new(&config).unwrap();
+        let before_budget =
+            before.budget(super::XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
+        let lease = before_budget.try_acquire_owned().unwrap();
+        let after = Context::reloaded(&config, &before).unwrap();
+        let after_budget =
+            after.budget(super::XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
+        assert_eq!(
+            after_budget.available_permits(),
+            config.limits.xhttp_buffer_bytes - 1
+        );
+        drop(lease);
+        assert_eq!(
+            after_budget.available_permits(),
+            config.limits.xhttp_buffer_bytes
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_drops_idle_connection_like_xray_conn_idle() {
+        // 两端都不发数据：中继必须在空闲上限后自行结束，不能永久占用连接名额。
+        let stats = Arc::new(Stats::with_idle_timeout(1000));
+        let (client, _client_peer) = tokio::io::duplex(64);
+        let (target, _target_peer) = tokio::io::duplex(64);
+        // start_paused 下只有虚拟时钟会推进，用 tokio 的 Instant 判断。
+        let started = tokio::time::Instant::now();
+        let error = relay(client, target, stats)
+            .await
+            .expect_err("空闲连接必须超时");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_secs(1), "不能提前断开");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_keeps_connection_alive_while_data_flows() {
+        let stats = Arc::new(Stats::with_idle_timeout(200));
+        let (client, mut client_peer) = tokio::io::duplex(64);
+        let (target, mut target_peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay(client, target, stats));
+        // 持续 1 秒（远超 200ms 上限），每 50ms 双向各发一次。
+        for _ in 0..20 {
+            client_peer.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            target_peer.read_exact(&mut buf).await.unwrap();
+            target_peer.write_all(b"pong").await.unwrap();
+            client_peer.read_exact(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // 关闭一端后中继应正常收尾，而不是因空闲被杀。
+        drop(client_peer);
+        drop(target_peer);
+        let result = relay.await.expect("中继任务不应panic");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn zero_idle_timeout_disables_the_limit() {
+        let stats = Stats::with_idle_timeout(0);
+        assert!(stats.idle_timeout().is_none());
+    }
+
+    #[tokio::test]
+    async fn reality_target_dns_uses_shared_permit_and_total_dial_budget() {
+        use crate::session::Host;
+        use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ResolverOpts};
+
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut options = ResolverOpts::default();
+        options.ip_strategy = LookupIpStrategy::Ipv4Only;
+        options.use_hosts_file = ResolveHosts::Never;
+        options.attempts = 1;
+        let config = crate::config::Config::from_json(
+            &serde_json::json!({
+                "version":2,
+                "inbounds":[{"type":"socks5","tag":"s","listen":"127.0.0.1:0"}],
+                "outbounds":[{"type":"reject","tag":"reject"}],
+                "route":{"default":"reject"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ctx = Context::new(&config).unwrap();
+        ctx.limits.dial_timeout_ms = 30;
+        ctx.dns = crate::dns::Dns::new(
+            crate::dns::udp_resolver(dns.local_addr().unwrap(), options).unwrap(),
+            1,
+            Duration::from_secs(1),
+        );
+        let mut reality: crate::config::Reality = serde_json::from_value(serde_json::json!({
+            "target":{"host":"controlled.test.","port":443},
+            "private_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+            "server_names":["local.test"],"short_ids":[""]
+        }))
+        .unwrap();
+        reality.target.host = "controlled.test.".into();
+        let mut pending = Box::pin(crate::tls::reality::target::Target::connect(
+            &reality,
+            &ctx,
+            &[],
+            b"prefix",
+        ));
+        let mut query = [0; 2048];
+        tokio::select! {
+            result = &mut pending => panic!("目标请求过早结束: {:?}", result.err().map(|e| e.kind())),
+            received = dns.recv_from(&mut query) => { received.unwrap(); }
+        }
+        let destination = crate::session::Target {
+            host: Host::Domain("budget.test.".into()),
+            port: 443,
+        };
+        assert_eq!(
+            ctx.dns.resolve(&destination).await.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            pending.await.err().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                ctx.dns.resolve(&destination)
+            )
+            .await
+            .is_err()
+        );
+    }
+}

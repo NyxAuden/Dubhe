@@ -37,17 +37,18 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
+pub(crate) use dubhe_mux::{
+    Chunk, Frame, OPTION_ERROR, Status, encode_data, encode_end, encode_new, is_mux_target,
+    read_frame,
+};
+
 use crate::{
     forward::{Context, Lease, PayloadSniff},
     route::ProxyOutbound,
-    session::{Host, Network, Target},
+    session::{Network, Target},
     telemetry::{Gauge, Guard},
 };
 
-/// 上游约定的 Mux 哨兵域名。
-const MUX_TARGET: &str = "v1.mux.cool";
-/// 元数据上限，含 session id/status/option 与地址；超出即拒绝整条连接。
-const MAX_META: usize = 512;
 /// 单条 Mux 连接的并发会话上限。
 const MAX_SESSIONS: usize = 256;
 /// 进程级 GlobalID 去重表上限。
@@ -67,22 +68,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_BUFFER: usize = 16 * 1024;
 /// 清理阶段等待写任务结束的时间。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-const STATUS_NEW: u8 = 0x01;
-const STATUS_KEEP: u8 = 0x02;
-const STATUS_END: u8 = 0x03;
-const STATUS_KEEP_ALIVE: u8 = 0x04;
-
-const OPTION_DATA: u8 = 0x01;
-const OPTION_ERROR: u8 = 0x02;
-
-const NETWORK_TCP: u8 = 0x01;
-const NETWORK_UDP: u8 = 0x02;
-
-/// 判断 VLESS/VMess 请求的目标是否为 Mux 哨兵域名。
-pub(crate) fn is_mux_target(target: &Target) -> bool {
-    matches!(&target.host, Host::Domain(name) if name == MUX_TARGET)
-}
 
 /// 在已认证的 VLESS/VMess 流上运行 Mux 服务端。
 ///
@@ -208,303 +193,8 @@ where
     result
 }
 
-/// 帧状态；数值与 Xray `SessionStatus` 一致。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
-    New,
-    Keep,
-    End,
-    KeepAlive,
-}
-
-/// 已完成边界读取的负载，持有入站字节预算直到被消费。
-pub(crate) struct Chunk {
-    pub(crate) payload: Vec<u8>,
-    _budget: OwnedSemaphorePermit,
-}
-
-/// 一帧已完成解析的 Mux 元数据与可选负载。
-pub(crate) struct Frame {
-    pub(crate) id: u16,
-    pub(crate) status: Status,
-    pub(crate) option: u8,
-    pub(crate) network: Option<Network>,
-    pub(crate) target: Option<Target>,
-    pub(crate) global_id: Option<[u8; 8]>,
-    pub(crate) payload: Option<Chunk>,
-}
-
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-async fn read_length<R: AsyncRead + Unpin>(read: &mut R) -> io::Result<Option<u16>> {
-    let mut first = [0u8; 1];
-    if read.read(&mut first).await? == 0 {
-        return Ok(None);
-    }
-    let mut second = [0u8; 1];
-    read.read_exact(&mut second).await?;
-    Ok(Some(u16::from_be_bytes([first[0], second[0]])))
-}
-
-/// 读取一帧；仅在帧边界的干净 EOF 返回 `None`。
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
-    read: &mut R,
-    budget: &Arc<Semaphore>,
-) -> io::Result<Option<Frame>> {
-    let length = match read_length(read).await? {
-        Some(length) => usize::from(length),
-        None => return Ok(None),
-    };
-    if !(4..=MAX_META).contains(&length) {
-        return Err(invalid("Mux 元数据长度错误"));
-    }
-    let mut buffer = [0u8; MAX_META];
-    read.read_exact(&mut buffer[..length]).await?;
-    let meta = &buffer[..length];
-
-    let id = u16::from_be_bytes([meta[0], meta[1]]);
-    let status = match meta[2] {
-        STATUS_NEW => Status::New,
-        STATUS_KEEP => Status::Keep,
-        STATUS_END => Status::End,
-        STATUS_KEEP_ALIVE => Status::KeepAlive,
-        _ => return Err(invalid("Mux 状态错误")),
-    };
-    let option = meta[3];
-    if option & !(OPTION_DATA | OPTION_ERROR) != 0 {
-        return Err(invalid("Mux 选项错误"));
-    }
-
-    let mut network = None;
-    let mut target = None;
-    let mut global_id = None;
-    match status {
-        Status::New => {
-            let (parsed_network, parsed_target, used) = parse_network_target(meta, 4)?;
-            network = Some(parsed_network);
-            target = Some(parsed_target);
-            // GlobalID 只在 New+UDP+Data 时存在；全零值由上层忽略。
-            if parsed_network == Network::Udp && option & OPTION_DATA != 0 {
-                let rest = &meta[4 + used..];
-                if rest.len() >= 8 {
-                    let mut value = [0u8; 8];
-                    value.copy_from_slice(&rest[..8]);
-                    global_id = Some(value);
-                }
-            }
-        }
-        Status::Keep if option & OPTION_DATA != 0 && meta.len() > 4 && meta[4] == NETWORK_UDP => {
-            let (parsed_network, parsed_target, _) = parse_network_target(meta, 4)?;
-            if parsed_network != Network::Udp {
-                return Err(invalid("Mux Keep 网络错误"));
-            }
-            network = Some(Network::Udp);
-            target = Some(parsed_target);
-        }
-        _ => {}
-    }
-
-    let payload = if option & OPTION_DATA != 0 {
-        let size = usize::from(read.read_u16().await?);
-        let permit = budget
-            .clone()
-            .acquire_many_owned(size.max(1) as u32)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Mux 入站预算关闭"))?;
-        let mut payload = vec![0u8; size];
-        read.read_exact(&mut payload).await?;
-        Some(Chunk {
-            payload,
-            _budget: permit,
-        })
-    } else {
-        None
-    };
-
-    Ok(Some(Frame {
-        id,
-        status,
-        option,
-        network,
-        target,
-        global_id,
-        payload,
-    }))
-}
-
-/// 解析 network（1 TCP / 2 UDP）、端口、地址；返回消费的元数据字节数。
-fn parse_network_target(meta: &[u8], offset: usize) -> io::Result<(Network, Target, usize)> {
-    let network = match *meta
-        .get(offset)
-        .ok_or_else(|| invalid("Mux 缺少网络字段"))?
-    {
-        NETWORK_TCP => Network::Tcp,
-        NETWORK_UDP => Network::Udp,
-        _ => return Err(invalid("Mux 网络类型错误")),
-    };
-    let port_high = *meta
-        .get(offset + 1)
-        .ok_or_else(|| invalid("Mux 缺少端口"))?;
-    let port_low = *meta
-        .get(offset + 2)
-        .ok_or_else(|| invalid("Mux 缺少端口"))?;
-    let port = u16::from_be_bytes([port_high, port_low]);
-    let address_type = *meta
-        .get(offset + 3)
-        .ok_or_else(|| invalid("Mux 缺少地址类型"))?;
-
-    let mut cursor = offset + 4;
-    let host = match address_type {
-        1 => {
-            let octets = meta
-                .get(cursor..cursor + 4)
-                .ok_or_else(|| invalid("Mux IPv4 地址被截断"))?;
-            cursor += 4;
-            Host::Ip(
-                Ipv4Addr::from(
-                    <[u8; 4]>::try_from(octets).map_err(|_| invalid("Mux IPv4 地址错误"))?,
-                )
-                .into(),
-            )
-        }
-        2 => {
-            let length = usize::from(
-                *meta
-                    .get(cursor)
-                    .ok_or_else(|| invalid("Mux 缺少域名长度"))?,
-            );
-            cursor += 1;
-            if length == 0 {
-                return Err(invalid("Mux 域名长度无效"));
-            }
-            let domain = meta
-                .get(cursor..cursor + length)
-                .ok_or_else(|| invalid("Mux 域名被截断"))?;
-            cursor += length;
-            if !domain.iter().all(u8::is_ascii_graphic) {
-                return Err(invalid("Mux 域名无效"));
-            }
-            let domain = std::str::from_utf8(domain).map_err(|_| invalid("Mux 域名无效"))?;
-            Host::Domain(domain.to_owned())
-        }
-        3 => {
-            let octets = meta
-                .get(cursor..cursor + 16)
-                .ok_or_else(|| invalid("Mux IPv6 地址被截断"))?;
-            cursor += 16;
-            Host::Ip(
-                Ipv6Addr::from(
-                    <[u8; 16]>::try_from(octets).map_err(|_| invalid("Mux IPv6 地址错误"))?,
-                )
-                .into(),
-            )
-        }
-        _ => return Err(invalid("Mux 地址类型错误")),
-    };
-
-    Ok((network, Target { host, port }, cursor - offset))
-}
-
-fn encode_target(meta: &mut Vec<u8>, target: &Target) -> io::Result<()> {
-    match &target.host {
-        Host::Ip(IpAddr::V4(ip)) => {
-            meta.push(1);
-            meta.extend_from_slice(&ip.octets());
-        }
-        Host::Ip(IpAddr::V6(ip)) => {
-            meta.push(3);
-            meta.extend_from_slice(&ip.octets());
-        }
-        Host::Domain(domain) => {
-            if domain.is_empty()
-                || domain.len() > 255
-                || !domain.bytes().all(|byte| byte.is_ascii_graphic())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Mux 目标域名无效",
-                ));
-            }
-            meta.push(2);
-            meta.push(domain.len() as u8);
-            meta.extend_from_slice(domain.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// 编码服务端下行数据帧。上游响应始终使用 Keep（`NewResponseWriter` 的
-/// `followup` 从 true 开始）；UDP 响应携带实际来源地址。
-pub(crate) fn encode_data(id: u16, target: Option<&Target>, payload: &[u8]) -> io::Result<Vec<u8>> {
-    if payload.len() > u16::MAX as usize {
-        return Err(invalid("Mux 下行载荷过长"));
-    }
-    let mut meta = Vec::with_capacity(4 + 1 + 2 + 1 + 255);
-    meta.extend_from_slice(&id.to_be_bytes());
-    meta.push(STATUS_KEEP);
-    meta.push(OPTION_DATA);
-    if let Some(target) = target {
-        meta.push(NETWORK_UDP);
-        meta.extend_from_slice(&target.port.to_be_bytes());
-        encode_target(&mut meta, target)?;
-    }
-    if meta.len() > MAX_META {
-        return Err(invalid("Mux 下行元数据过长"));
-    }
-    let mut bytes = Vec::with_capacity(2 + meta.len() + 2 + payload.len());
-    bytes.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(&meta);
-    bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(payload);
-    Ok(bytes)
-}
-
-/// 编码客户端 New 帧（反向 Mux 的 portal 侧使用）。
-pub(crate) fn encode_new(
-    id: u16,
-    network: Network,
-    target: &Target,
-    payload: &[u8],
-) -> io::Result<Vec<u8>> {
-    if payload.len() > u16::MAX as usize {
-        return Err(invalid("Mux 上行载荷过长"));
-    }
-    let mut meta = Vec::with_capacity(4 + 1 + 2 + 1 + 255);
-    meta.extend_from_slice(&id.to_be_bytes());
-    meta.push(STATUS_NEW);
-    meta.push(if payload.is_empty() { 0 } else { OPTION_DATA });
-    meta.push(match network {
-        Network::Tcp => NETWORK_TCP,
-        Network::Udp => NETWORK_UDP,
-    });
-    meta.extend_from_slice(&target.port.to_be_bytes());
-    encode_target(&mut meta, target)?;
-    if meta.len() > MAX_META {
-        return Err(invalid("Mux 上行元数据过长"));
-    }
-    let mut bytes = Vec::with_capacity(2 + meta.len() + 2 + payload.len());
-    bytes.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(&meta);
-    if !payload.is_empty() {
-        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(payload);
-    }
-    Ok(bytes)
-}
-
-/// 编码 End 帧；`error` 对应 OptionError。
-pub(crate) fn encode_end(id: u16, error: bool) -> Vec<u8> {
-    let [high, low] = id.to_be_bytes();
-    vec![
-        0,
-        4,
-        high,
-        low,
-        STATUS_END,
-        if error { OPTION_ERROR } else { 0 },
-    ]
 }
 
 /// 写入通道中的帧，持有出站字节预算直到真正写完。
@@ -1828,7 +1518,7 @@ mod global_id_isolation_tests {
     fn continuation_is_scoped_to_account_and_inbound() {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type": "socks5", "tag": "in", "listen": "127.0.0.1:0"}],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"default": "direct"}
@@ -1869,7 +1559,7 @@ mod global_id_isolation_tests {
     async fn expiring_global_keeps_its_association_slot() {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type": "socks5", "tag": "in", "listen": "127.0.0.1:0"}],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"default": "direct"}
@@ -1911,7 +1601,7 @@ mod global_id_isolation_tests {
     async fn release_instance_reclaims_slots_held_by_expiring_entries() {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "inbounds": [{"type": "socks5", "tag": "in", "listen": "127.0.0.1:0"}],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"default": "direct"}
@@ -1952,7 +1642,7 @@ mod global_id_isolation_tests {
     async fn two_inbounds_cannot_exceed_the_shared_slot_budget() {
         let config = Config::from_json(
             r#"{
-                "version": 1,
+                "version": 2,
                 "limits": {"max_udp_associations": 2},
                 "inbounds": [
                     {"type": "socks5", "tag": "a", "listen": "127.0.0.1:0"},

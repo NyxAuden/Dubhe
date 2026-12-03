@@ -8,10 +8,10 @@
 
 use std::{io, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use h2::RecvStream;
 use h2::server::SendResponse;
 use http::{HeaderValue, Request, Response, StatusCode};
-use prost::bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -41,7 +41,7 @@ pub(crate) async fn serve(
     tls: Option<crate::tls::ServerTls>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -74,10 +74,8 @@ pub(crate) async fn serve(
 }
 
 fn http_config(inbound: &Inbound) -> io::Result<&V2rayHttp> {
-    match inbound {
-        Inbound::VlessHttp { http, .. }
-        | Inbound::VmessHttp { http, .. }
-        | Inbound::TrojanHttp { http, .. } => Ok(http),
+    match &inbound.transport {
+        Some(crate::config::InboundTransport::Http(http)) => Ok(http),
         _ => Err(io::Error::other("入口不是 V2Ray HTTP 传输")),
     }
 }
@@ -88,7 +86,7 @@ async fn serve_h1<S>(
     http: V2rayHttp,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     deadline: Instant,
 ) -> io::Result<()>
 where
@@ -113,7 +111,7 @@ where
     io.flush()
         .await
         .map_err(|error| io::Error::new(error.kind(), "V2Ray HTTP 响应刷新失败"))?;
-    let auth = crate::runtime::AuthSlot::new(handshake);
+    let auth = crate::admission::AuthSlot::new(handshake);
     dispatch(
         PrefixReader::new(leftover, io),
         config,
@@ -133,7 +131,7 @@ async fn serve_h2<S>(
     http: V2rayHttp,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    permit: crate::runtime::HandshakePermits,
+    permit: crate::admission::HandshakePermits,
     stop: CancellationToken,
     force: CancellationToken,
     deadline: Instant,
@@ -161,7 +159,7 @@ where
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "V2Ray HTTP h2握手超时"))?
             .map_err(io::Error::other)?;
     let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
-    let auth = crate::runtime::AuthSlot::new(permit);
+    let auth = crate::admission::AuthSlot::new(permit);
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {

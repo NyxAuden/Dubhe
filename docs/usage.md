@@ -5,8 +5,12 @@
 ## 构建
 
 ```sh
+# 默认构建（全功能单内核）
 cargo build --locked --release
 ./target/release/dubhe version
+
+# 可选：按需裁剪极简二进制（例如仅标准代理 + VLESS + HTTP 族传输）
+cargo build --locked --release --no-default-features --features standard,vless,transport-http
 ```
 
 仓库 `rust-toolchain.toml` 固定 Rust 1.91.0，声明 MSRV 1.91；macOS ARM64 在精确 Rust 1.91.0 上的当前全量为 `cargo test --locked --all-targets` 1465 通过、0 失败、42 忽略，并完成 `cargo build --locked --release --bin dubhe`（版本 `0.1.0`）；Rust 1.95.0 的历史全量为 1383 通过、0 失败、42 忽略。Linux ARM64 已在 Colima（4 CPU / 8 GiB，ARM64）的 `rust:1.91-bookworm` 镜像中完成 `cargo check --locked --all-targets`、全量测试（上次实测 1389 通过、0 失败、42 忽略）与 release 构建（`0.1.0`，33,144,056 字节，SHA-256 `7ec912b1b93e6e8327fc814309c7bb0713f34674b0c4e8d2970b891e108f3405`）。Linux x86_64 的 check 已通过，但 QEMU 下全量测试的 cargo fork/exec 偶发死锁，未能取得可信全量结果，未构建 x86_64 release；Windows 与可发布 release 仍未验收。Shadowsocks与REALITY依赖要求AWS-LC原生工具链（C编译器及其构建依赖）；普通TLS仍局部ring，REALITY局部AWS-LC与精确rustls最小补丁。历史Shadowsocks验收输入已在Linux ARM64用精确Rust1.91.0及1.91.1完成全目标编译检查（含AWS-LC），三平台普通回归见[验收报告](shadowsocks-acceptance.md)；这些历史结果不覆盖新增Vision/VMess/REALITY/WS输入。项目许可证为 GPL-3.0-only（含 vendored Nowhere，原版权头保留）、Cargo `publish=false`；不要未经许可审查对外发布混入的上游代码。
@@ -189,7 +193,7 @@ Trojan 使用 `examples/trojan.json` 作为模板，必须替换证书链、私�
 
 ## 配置形态
 
-JSON 根对象为 `version:1`、`inbounds`、`outbounds`、`route`，以及可选的 `limits`、`dns`、`api`、`sniffing`、`nw3_egress`、`reverse_bridges`、`deployment_id`、`reverse_route_fallback`。
+JSON 根对象为 `version: 2`、`inbounds`、`outbounds`、`route`，以及可选的 `limits`、`dns`、`sniffing`、`geo`、`services`（统一承载 `admin_api`、`nw3_egress`、`reverse_bridge`）、`deployment_id`。入站与出站均采用正交结构：`type` 表示纯协议，传输层与安全层分别由独立的 `transport` 与 `security` 对象表达。`reverse` 出站的路由回退由该出站自身字段 `route_fallback` 控制。
 
 `deployment_id` 是**可选**的面板部署标签：正好 32 位小写十六进制字符串，例如 `bb8fb088975d49778b335fad474c54a2`。内核只把它当公开关联标记回显在 `GET /status` 的 `active_deployment_id`，用它回答「现在跑的是不是我提交的那一版」。它不是配置哈希、不是认证凭据，也不参与选路。面板每次提交生成新值；手写配置可以省略（此时 `active_deployment_id` 为 `null`，只能确认「某次应用的结果」，无法确认是哪份文件）。复用当前非空标签却改了业务内容会被拒绝（`deployment_id_reused`），避免一个标签指向两份不同配置。未知字段、未实现协议/扩展、重复标识、无效引用和不合法资源限制均拒绝，不静默忽略。监听端口 0 允许嵌入库与测试申请临时端口；普通 CLI 使用固定高端口。
 

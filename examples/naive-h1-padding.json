@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
       "type": "naive",
@@ -8,15 +8,30 @@
       "h3": false,
       "h1_padding": true,
       "users": [
-        { "name": "naive-user", "password": "REPLACE_WITH_A_RANDOM_NAIVE_PASSWORD" }
+        {
+          "name": "naive-user",
+          "password": "REPLACE_WITH_A_RANDOM_NAIVE_PASSWORD"
+        }
       ],
-      "certificate": "/absolute/path/to/naive/fullchain.pem",
-      "private_key": "/absolute/path/to/naive/private-key.pem"
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/naive/fullchain.pem",
+        "private_key": "/absolute/path/to/naive/private-key.pem"
+      }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct", "rules": [] }
+  "route": {
+    "default": "direct",
+    "rules": []
+  }
 }

@@ -44,7 +44,7 @@ pub(crate) async fn serve(
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
-    if !matches!(&*config, Inbound::Naive { .. }) {
+    if !matches!(&config.spec, crate::config::InboundSpec::Naive(_)) {
         return Err(io::Error::other("入口不是Naive"));
     }
     let mut tls = (*tls).clone();
@@ -91,7 +91,7 @@ pub(crate) async fn serve(
                     let _slot=slot;let _gauge=ctx.stats.enter(Gauge::Connection);
                     let wait=Duration::from_millis(ctx.limits.handshake_timeout_ms);
                     let Ok(Ok(connection))=timeout(wait,incoming).await else {return};
-                    if let Err(error)=serve_connection(connection,&config,ctx,crate::runtime::HandshakePermits::new(handshake, None),streams,stop,force).await {
+                    if let Err(error)=serve_connection(connection,&config,ctx,crate::admission::HandshakePermits::new(handshake, None),streams,stop,force).await {
                         tracing::debug!(?error,"Naive H3连接结束");
                     }
                 }));
@@ -118,7 +118,7 @@ async fn serve_connection(
     connection: quinn::Connection,
     config: &Arc<Inbound>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -236,11 +236,11 @@ async fn handle(
     force: CancellationToken,
     wait: Duration,
 ) -> io::Result<()> {
-    let Inbound::Naive { tag, users, .. } = config else {
+    let crate::config::InboundSpec::Naive(naive) = &config.spec else {
         return Err(io::Error::other("入口不是Naive"));
     };
-    let tag = tag.as_str();
-    let users = users.as_slice();
+    let tag = config.tag.as_str();
+    let users = naive.users.as_slice();
     // Naive使用普通CONNECT：只有 :authority，不接受扩展 :protocol、scheme/path。
     if request.method() != http::Method::CONNECT
         || request.extensions().get::<h3::ext::Protocol>().is_some()

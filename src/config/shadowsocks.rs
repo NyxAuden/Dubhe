@@ -1,15 +1,20 @@
 //! Shadowsocks显式方法、严格密钥校验与准备；不绑定socket或解析业务目标。
+#[cfg(feature = "shadowsocks")]
 use std::{collections::HashSet, fmt, sync::Arc};
 
+#[cfg(feature = "shadowsocks")]
 use anyhow::{Result, ensure};
+#[cfg(feature = "shadowsocks")]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(feature = "shadowsocks")]
 use shadowsocks::{
     config::{ServerUser, ServerUserManager},
     crypto::CipherKind,
 };
 
 use super::User;
+#[cfg(feature = "shadowsocks")]
 use super::validate::validate_users;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -29,6 +34,7 @@ pub enum ShadowsocksMethod {
 }
 
 impl ShadowsocksMethod {
+    #[cfg(feature = "shadowsocks")]
     pub fn cipher(self) -> CipherKind {
         match self {
             Self::Aes128Gcm => CipherKind::AES_128_GCM,
@@ -52,15 +58,7 @@ impl ShadowsocksMethod {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[REDACTED]")
-    }
-}
+pub use dubhe_core::secret::Secret;
 
 // 缺省字段为None；显式null不是有效的用户列表，不与缺省混同。
 pub(super) fn present_users<'de, D: Deserializer<'de>>(
@@ -69,12 +67,14 @@ pub(super) fn present_users<'de, D: Deserializer<'de>>(
     Vec::<User>::deserialize(deserializer).map(Some)
 }
 
+#[cfg(feature = "shadowsocks")]
 pub(crate) struct ShadowsocksKeys {
     pub method: CipherKind,
     pub key: Vec<u8>,
     pub users: Option<Arc<ServerUserManager>>,
 }
 
+#[cfg(feature = "shadowsocks")]
 impl fmt::Debug for ShadowsocksKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShadowsocksKeys")
@@ -88,6 +88,7 @@ impl fmt::Debug for ShadowsocksKeys {
     }
 }
 
+#[cfg(feature = "shadowsocks")]
 fn decode_psk(password: &str, length: usize) -> Result<Vec<u8>> {
     // 标准Base64要求规范padding；解码错误不可保留原始输入或外部错误链。
     ensure!(
@@ -104,6 +105,7 @@ fn decode_psk(password: &str, length: usize) -> Result<Vec<u8>> {
     Ok(key)
 }
 
+#[cfg(feature = "shadowsocks")]
 pub(crate) fn prepare(
     method: ShadowsocksMethod,
     password: &Secret,

@@ -56,6 +56,7 @@ async fn tls_target_with_alpn(group: TargetGroup, alpn: Vec<Vec<u8>>) -> TargetP
 
 fn reality(target: SocketAddr, seed: [u8; 32]) -> Value {
     json!({
+        "type": "reality",
         "target": {"host": target.ip().to_string(), "port": target.port()},
         "private_key": URL_SAFE_NO_PAD.encode(seed),
         "server_names": ["localhost"],
@@ -68,13 +69,13 @@ fn reality(target: SocketAddr, seed: [u8; 32]) -> Value {
 
 fn upstream(target: SocketAddr, seed: [u8; 32]) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-reality",
+            "type": "vless",
             "tag": "reality-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
-            "reality": reality(target, seed)
+            "security": reality(target, seed)
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -84,22 +85,21 @@ fn upstream(target: SocketAddr, seed: [u8; 32]) -> Value {
 
 fn downstream(upstream: SocketAddr, public: [u8; 32]) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{
             "type": "vless",
             "tag": "up",
             "endpoint": upstream.to_string(),
             "uuid": UUID,
-            "reality": {
+            "security": {
+                "type": "reality",
                 "public_key": URL_SAFE_NO_PAD.encode(public),
                 "short_id": SHORT_ID,
                 "server_name": "localhost",
                 "version": "26.10.31",
                 "mldsa65Verify": null
-            },
-            "tls": null,
-            "transport": null
+            }
         }],
         "route": {"default": "up"},
         "limits": {"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}
@@ -112,23 +112,23 @@ async fn relays_protocol_reality(kind: &str) {
     let (seed, public) = server_keys();
     let inbound = match kind {
         "vmess" => json!({
-            "type": "vmess-reality",
+            "type": "vmess",
             "tag": "reality-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
-            "reality": reality(target.address, seed)
+            "security": reality(target.address, seed)
         }),
         "trojan" => json!({
-            "type": "trojan-reality",
+            "type": "trojan",
             "tag": "reality-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "reality": reality(target.address, seed)
+            "security": reality(target.address, seed)
         }),
         _ => unreachable!(),
     };
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -139,7 +139,8 @@ async fn relays_protocol_reality(kind: &str) {
         "type": kind,
         "tag": "up",
         "endpoint": upstream.address.to_string(),
-        "reality": {
+        "security": {
+            "type": "reality",
             "public_key": URL_SAFE_NO_PAD.encode(public),
             "short_id": SHORT_ID,
             "server_name": "localhost"
@@ -151,7 +152,7 @@ async fn relays_protocol_reality(kind: &str) {
         outbound["password"] = json!(PASSWORD);
     }
     let downstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound],
         "route": {"default": "up"},
@@ -182,13 +183,13 @@ fn reality_outbound_verifies_mldsa65_extension() {
                     let mut reality = reality(target.address, seed);
                     reality["mldsa65_seed"] = json!(URL_SAFE_NO_PAD.encode(MLDSA_SEED));
                     let upstream = Running::start(json!({
-                        "version": 1,
+                        "version": 2,
                         "inbounds": [{
-                            "type": "vless-reality",
+                            "type": "vless",
                             "tag": "reality-up",
                             "listen": "127.0.0.1:0",
                             "users": [{"name": "u", "uuid": UUID}],
-                            "reality": reality
+                            "security": reality
                         }],
                         "outbounds": [{"type": "direct", "tag": "direct"}],
                         "route": {"default": "direct"},
@@ -198,14 +199,15 @@ fn reality_outbound_verifies_mldsa65_extension() {
                     let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &MLDSA_SEED).unwrap();
                     let mldsa_public = mldsa.public_key().as_ref().to_vec();
                     let downstream = Running::start(json!({
-                        "version": 1,
+                        "version": 2,
                         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
                         "outbounds": [{
                             "type": "vless",
                             "tag": "up",
                             "endpoint": upstream.address.to_string(),
                             "uuid": UUID,
-                            "reality": {
+                            "security": {
+                                "type": "reality",
                                 "public_key": URL_SAFE_NO_PAD.encode(public),
                                 "short_id": SHORT_ID,
                                 "server_name": "localhost",
@@ -252,13 +254,13 @@ async fn vless_reality_outbound_relays_vision_tcp() {
     let target = tls_target(TargetGroup::Hybrid).await;
     let (seed, public) = server_keys();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-reality",
+            "type": "vless",
             "tag": "reality-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID, "flow": "xtls-rprx-vision"}],
-            "reality": reality(target.address, seed)
+            "security": reality(target.address, seed)
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -266,7 +268,7 @@ async fn vless_reality_outbound_relays_vision_tcp() {
     }))
     .await;
     let downstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{
             "type": "vless",
@@ -274,7 +276,8 @@ async fn vless_reality_outbound_relays_vision_tcp() {
             "endpoint": upstream.address.to_string(),
             "uuid": UUID,
             "flow": "xtls-rprx-vision",
-            "reality": {
+            "security": {
+                "type": "reality",
                 "public_key": URL_SAFE_NO_PAD.encode(public),
                 "short_id": SHORT_ID,
                 "server_name": "localhost"
@@ -323,9 +326,9 @@ async fn vless_vmess_trojan_reality_outbound_over_grpc_relays_tcp() {
     for kind in ["vless", "vmess", "trojan"] {
         let trojan = kind == "trojan";
         let upstream = Running::start(json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{
-                "type": format!("{kind}-grpc"),
+                "type": kind,
                 "tag": "reality-grpc-up",
                 "listen": "127.0.0.1:0",
                 "users": [if trojan {
@@ -333,8 +336,8 @@ async fn vless_vmess_trojan_reality_outbound_over_grpc_relays_tcp() {
                 } else {
                     json!({"name": "u", "uuid": UUID})
                 }],
-                "reality": reality(target.address, seed),
-                "grpc": {"path": "/Svc/Tun", "multi_path": "/Svc/TunMulti"}
+                "security": reality(target.address, seed),
+                "transport": {"type": "grpc", "path": "/Svc/Tun", "multi_path": "/Svc/TunMulti"}
             }],
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"default": "direct"},
@@ -346,7 +349,8 @@ async fn vless_vmess_trojan_reality_outbound_over_grpc_relays_tcp() {
             "tag": "up",
             "endpoint": upstream.address.to_string(),
             "transport": {"type": "grpc", "path": "/Svc/Tun", "multi": false},
-            "reality": {
+            "security": {
+                "type": "reality",
                 "public_key": URL_SAFE_NO_PAD.encode(public),
                 "short_id": SHORT_ID,
                 "server_name": "localhost"
@@ -358,7 +362,7 @@ async fn vless_vmess_trojan_reality_outbound_over_grpc_relays_tcp() {
             outbound["uuid"] = json!(UUID);
         }
         let local = Running::start(json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
             "outbounds": [outbound],
             "route": {"default": "up"},
@@ -452,25 +456,28 @@ fn reality_outbound_rejects_bad_keys_and_tls_conflicts() {
     };
     assert!(validate(&base).is_ok());
     for (pointer, value) in [
-        ("/outbounds/0/reality/public_key", json!("not-base64")),
-        ("/outbounds/0/reality/short_id", json!("123")),
-        ("/outbounds/0/reality/server_name", json!("")),
-        ("/outbounds/0/reality/server_name", json!("127.0.0.1")),
-        ("/outbounds/0/reality/version", json!("26.10")),
-        ("/outbounds/0/reality/mldsa65Verify", json!("not-base64")),
+        ("/outbounds/0/security/public_key", json!("not-base64")),
+        ("/outbounds/0/security/short_id", json!("123")),
+        ("/outbounds/0/security/server_name", json!("")),
+        ("/outbounds/0/security/server_name", json!("127.0.0.1")),
+        ("/outbounds/0/security/version", json!("26.10")),
+        ("/outbounds/0/security/mldsa65Verify", json!("not-base64")),
         (
-            "/outbounds/0/reality/mldsa65Verify",
+            "/outbounds/0/security/mldsa65Verify",
             json!(URL_SAFE_NO_PAD.encode([0u8; 1951])),
-        ),
-        ("/outbounds/0/tls", json!({"ca_file": "/tmp/ca.pem"})),
-        ("/outbounds/0/transport", json!({"type": "ws"})),
-        (
-            "/outbounds/0/transport",
-            json!({"type": "httpupgrade", "path": "/up"}),
         ),
     ] {
         let mut bad = base.clone();
         *bad.pointer_mut(pointer).unwrap() = value;
         assert!(validate(&bad).is_err(), "{pointer}");
+    }
+    for (field, value) in [
+        ("tls", json!({"ca_file": "/tmp/ca.pem"})),
+        ("transport", json!({"type": "ws"})),
+        ("transport", json!({"type": "httpupgrade", "path": "/up"})),
+    ] {
+        let mut bad = base.clone();
+        bad["outbounds"][0][field] = value;
+        assert!(validate(&bad).is_err(), "{field}");
     }
 }

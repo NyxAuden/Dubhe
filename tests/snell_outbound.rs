@@ -22,27 +22,24 @@ const MODES: [(u8, Option<&str>); 5] = [
     (6, Some("unsafe-raw")),
 ];
 
-fn options(version: u8, mode: Option<&str>) -> Value {
-    let mut value = json!({"psk":PSK,"version":version,"userkey":KEY});
-    if let Some(mode) = mode {
-        value["mode"] = json!(mode);
-    }
-    value
-}
 fn downstream(outbound: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
         "outbounds":[outbound,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
         "limits":{"shutdown_timeout_ms":500,"dial_timeout_ms":700,"handshake_timeout_ms":700}})
 }
 fn outbound(address: SocketAddr, version: u8, mode: Option<&str>) -> Value {
-    json!({"type":"snell","tag":"up","endpoint":address.to_string(),"snell":options(version,mode)})
+    let mut value = json!({"type":"snell","tag":"up","endpoint":address.to_string(),"psk":PSK,"version":version,"userkey":KEY});
+    if let Some(mode) = mode {
+        value["mode"] = json!(mode);
+    }
+    value
 }
 async fn upstream(version: u8, mode: Option<&str>, reject: bool) -> Running {
     let mut inbound = json!({"type":"snell","tag":"snell","listen":"127.0.0.1:0","psk":PSK,"version":version,"users":[{"name":"u","userkey":KEY}]});
     if let Some(mode) = mode {
         inbound["mode"] = json!(mode);
     }
-    Running::start(json!({"version":1,"inbounds":[inbound],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
+    Running::start(json!({"version":2,"inbounds":[inbound],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
         "route":{"default":if reject{"reject"}else{"direct"}},"limits":{"shutdown_timeout_ms":500,"handshake_timeout_ms":700}})).await
 }
 async fn associate(address: SocketAddr) -> (TcpStream, UdpSocket) {
@@ -129,7 +126,7 @@ fn snell_config_rejects_unimplemented_fields_and_redacts_credentials() {
         assert!(!debug.contains(PSK));
         assert!(!debug.contains(KEY));
         assert_eq!(
-            serde_json::to_value(parsed).unwrap()["outbounds"][0]["snell"]["version"],
+            serde_json::to_value(parsed).unwrap()["outbounds"][0]["version"],
             version
         );
     }
@@ -145,7 +142,7 @@ fn snell_config_rejects_unimplemented_fields_and_redacts_credentials() {
         ("reuse", json!("invalid")),
     ] {
         let mut config = base.clone();
-        config["outbounds"][0]["snell"][field] = value;
+        config["outbounds"][0][field] = value;
         assert!(Config::from_json(&config.to_string()).is_err(), "{field}");
     }
     for (field, value) in [
@@ -165,8 +162,8 @@ fn snell_config_rejects_unimplemented_fields_and_redacts_credentials() {
         assert!(Config::from_json(&config.to_string()).is_err(), "{kind}");
     }
     let mut config = base;
-    config["outbounds"][0]["snell"]["version"] = json!(5);
-    config["outbounds"][0]["snell"]["mode"] = json!("default");
+    config["outbounds"][0]["version"] = json!(5);
+    config["outbounds"][0]["mode"] = json!("default");
     assert!(Config::from_json(&config.to_string()).is_err());
 }
 
@@ -244,8 +241,7 @@ async fn snell_wrong_psk_userkey_and_upstream_reject_never_direct() {
     for wrong_psk in [true, false] {
         let up = upstream(5, None, false).await;
         let mut proxy = outbound(up.address, 5, None);
-        proxy["snell"][if wrong_psk { "psk" } else { "userkey" }] =
-            json!("different-valid-length-key");
+        proxy[if wrong_psk { "psk" } else { "userkey" }] = json!("different-valid-length-key");
         let running = Running::start(downstream(proxy)).await;
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         rejected_connect(running.address, target.local_addr().unwrap()).await;
@@ -355,7 +351,7 @@ async fn snell_route_reject_is_zero_upstream_and_udp_limits_preserve_old_target(
 #[tokio::test]
 async fn snell_tcp_chains_on_either_side_of_socks5() {
     let up = upstream(5, None, false).await;
-    let socks=Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],
+    let socks=Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":500}})).await;
     let echo = Echo::tcp("127.0.0.1", false).await;
     for snell_last in [true, false] {

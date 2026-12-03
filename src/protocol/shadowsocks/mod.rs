@@ -111,7 +111,7 @@ pub(crate) async fn serve_tcp(
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
     tag: &str,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     serve_generic(stream, prepared, ctx, tag, handshake).await
 }
@@ -122,7 +122,7 @@ pub(crate) async fn serve_generic<S: DetourStream + 'static>(
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
     tag: &str,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     let method = prepared.keys.method;
     let is_2022 = method.is_aead_2022();
@@ -191,8 +191,7 @@ pub(crate) async fn serve_generic<S: DetourStream + 'static>(
     if target.port == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "无效目标端口"));
     }
-    let (stream, route, dial) =
-        crate::transport::sniff::sniff_route(&ctx, tag, stream, &target).await;
+    let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
     let target = ctx.connect_routed(tag, &route, &dial).await?;
     if is_2022 {
         return relay_2022(stream, target, ctx.stats.clone()).await;

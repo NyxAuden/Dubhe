@@ -18,7 +18,9 @@ mod httpupgrade;
 mod inbound;
 mod kcp;
 mod naive;
+mod outbound;
 mod reality;
+mod service;
 mod shadowsocks;
 mod v2ray_http;
 mod v2ray_quic;
@@ -38,9 +40,12 @@ pub use httpupgrade::HttpUpgrade;
 pub use inbound::*;
 pub use kcp::{Kcp, KcpHeader, KcpSecurity};
 pub use naive::{NaiveClientOptions, NaiveHttpVersion};
+pub use outbound::*;
 pub(crate) use reality::PreparedReality;
 pub use reality::{Reality, RealityTarget};
+pub use service::*;
 pub use shadowsocks::{Secret, ShadowsocksMethod};
+#[cfg(feature = "shadowsocks")]
 pub(crate) use shadowsocks::{ShadowsocksKeys, prepare as prepare_shadowsocks};
 pub use v2ray_http::V2rayHttp;
 pub use v2ray_quic::V2rayQuic;
@@ -65,9 +70,9 @@ pub struct Config {
     /// 可选 DNS 配置；省略时沿用系统解析器。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsConfig>,
-    /// NW3 Egress 出口服务：无本地监听，主动连接远端 Portal 并注册为出口。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nw3_egress: Option<Nw3Egress>,
+    /// 后台服务列表（如 `nw3_egress`、`reverse_bridge`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<Service>,
     /// 外部地理数据集；省略时不支持 `geosite:` / `geoip:` / `mmdb:` 规则。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo: Option<GeoConfig>,
@@ -77,16 +82,6 @@ pub struct Config {
     /// 流式入站的首包嗅探策略；dokodemo-door 使用自己的 `sniffing` 字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sniffing: Option<SniffingPolicy>,
-    /// Xray 反向 Mux 的 Bridge 角色：主动连接 Portal，并在隧道上运行 Mux 服务端。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reverse_bridges: Vec<ReverseBridge>,
-    /// 允许未声明 `users[].reverse.tag` 的账户按路由匹配成为 Portal 载体。
-    ///
-    /// 默认关闭：Xray 语义下只有显式声明的账户才能建立反向隧道。旧配置若
-    /// 依赖「命令 4 的固定域名被路由到 reverse 出站」，需要显式打开此开关；
-    /// 打开后任何已认证账户都能注册为载体，只适合受控部署。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reverse_route_fallback: bool,
     /// 部署标识：面板每次提交生成新的 32 位小写十六进制 ID。
     ///
     /// 内核只是把它当**公开关联标记**回显在 `GET /status` 里，用于确认「跑的
@@ -97,21 +92,26 @@ pub struct Config {
     pub deployment_id: Option<String>,
 }
 
-/// 反向 Mux Bridge：引用一个已配置的 VLESS 出站作为到 Portal 的连接。
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReverseBridge {
-    /// Bridge 的本地标识，作为 Mux 服务端的 inbound tag 参与路由。
-    pub tag: String,
-    /// 已配置的 `vless` 出站 tag；其 endpoint/TLS/transport/flow 全部复用。
-    pub outbound: String,
-    /// 断线重连间隔（毫秒），默认 5000。
-    #[serde(default = "default_bridge_reconnect_ms")]
-    pub reconnect_ms: u64,
-}
+impl Config {
+    /// 遍历配置中的 `nw3_egress` 服务。
+    pub fn nw3_egress_services(&self) -> impl Iterator<Item = (&str, &Nw3EgressService)> {
+        self.services
+            .iter()
+            .filter_map(|service| match &service.spec {
+                ServiceSpec::Nw3Egress(egress) => Some((service.tag.as_str(), egress)),
+                ServiceSpec::ReverseBridge(_) => None,
+            })
+    }
 
-const fn default_bridge_reconnect_ms() -> u64 {
-    5_000
+    /// 遍历配置中的 `reverse_bridge` 服务。
+    pub fn reverse_bridge_services(&self) -> impl Iterator<Item = (&str, &ReverseBridgeService)> {
+        self.services
+            .iter()
+            .filter_map(|service| match &service.spec {
+                ServiceSpec::ReverseBridge(bridge) => Some((service.tag.as_str(), bridge)),
+                ServiceSpec::Nw3Egress(_) => None,
+            })
+    }
 }
 
 fn default_sniff_timeout() -> u64 {
@@ -355,63 +355,6 @@ fn parse_dns_address(
     };
     ensure!(address.port() != 0, "{label} 端口不得为 0");
     Ok(address)
-}
-
-/// NW3 Egress 独立服务配置。
-///
-/// 出口服务不读取本内核的 route/outbounds，也不计入本内核统计；它把 Portal
-/// 分配的目标连接直接拨出，与 NW3 Portal 入站的既有边界一致。
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Nw3Egress {
-    pub tag: String,
-    /// 远端 Portal 端点。支持 `host:port`、`host/tcp:port`、`host/udp:port`；
-    /// 省略路径时使用 QUIC（与 Nowhere CLI 一致）。
-    pub endpoint: String,
-    /// 32 个小写十六进制字符的共享密钥。
-    pub key: String,
-    /// TLS 校验名；`none` 关闭 SNI。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sni: Option<String>,
-    /// 证书 SHA-256 指纹；`none` 交回系统 CA 校验。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<String>,
-    /// Morph 线格式伪装；默认开启，必须与 Portal 一致。
-    #[serde(default = "default_true")]
-    pub morph: bool,
-    /// 出站源地址绑定：`auto` 或具体 IP。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dial: Option<String>,
-    /// 仅 IPv4 源地址；与 `dial`/`dial6` 互斥。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dial4: Option<String>,
-    /// 仅 IPv6 源地址；与 `dial`/`dial4` 互斥。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dial6: Option<String>,
-    /// 源到目标限速（Mbps）；0 或省略表示不限制。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate: Option<u32>,
-    /// 目标到源限速（Mbps）；0 或省略表示不限制。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub etar: Option<u32>,
-}
-impl std::fmt::Debug for Nw3Egress {
-    /// `key` 是出口共享密钥，诊断输出里必须脱敏。
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Nw3Egress")
-            .field("tag", &self.tag)
-            .field("endpoint", &self.endpoint)
-            .field("key", &"<redacted>")
-            .field("sni", &self.sni)
-            .field("pin", &self.pin)
-            .field("morph", &self.morph)
-            .field("dial", &self.dial)
-            .field("dial4", &self.dial4)
-            .field("dial6", &self.dial6)
-            .field("rate", &self.rate)
-            .field("etar", &self.etar)
-            .finish()
-    }
 }
 
 /// NW3 Portal 的出口选择。
@@ -739,15 +682,6 @@ impl fmt::Debug for VlessUser {
 
 /// 仅接受标准 8-4-4-4-12 UUID 文本；大小写等价，不接受其他字符串派生身份。
 pub fn parse_uuid(value: &str) -> Option<[u8; 16]> {
-    fn hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
         return None;
@@ -761,102 +695,11 @@ pub fn parse_uuid(value: &str) -> Option<[u8; 16]> {
             }
             offset += 1;
         }
-        *byte = (hex(bytes[offset])? << 4) | hex(bytes[offset + 1])?;
+        *byte = (crate::util::hex_digit(bytes[offset])? << 4)
+            | crate::util::hex_digit(bytes[offset + 1])?;
         offset += 2;
     }
     Some(uuid)
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Outbound {
-    pub tag: String,
-    // 使用字段重命名而非 flatten，确保未知字段仍被严格拒绝。
-    #[serde(rename = "type")]
-    pub kind: OutboundKind,
-    /// `socks5`/`http` 上游地址 `HOST:PORT`；`direct`/`reject` 禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    /// 上游认证用户名；必须与 `password` 成对出现。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    /// 上游认证密码；不会出现在 `Debug` 输出中。
-    ///
-    /// `trojan`/`shadowsocks` 出站只用密码，不配置用户名。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    /// `vless` 出站的用户 UUID。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uuid: Option<String>,
-    /// `vless` 出站的 flow；`xtls-rprx-vision` 需要 TLS 1.3 裸承载。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flow: Option<VlessFlow>,
-    /// `vless` 出站的 VLESS Encryption 客户端配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encryption: Option<String>,
-    /// `shadowsocks` 出站的加密方法。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method: Option<ShadowsocksMethod>,
-    /// `shadowsocks` 出站是否使用 UoT（UDP over TCP，v2）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub udp_over_tcp: bool,
-    /// `vmess` 出站的正文安全类型；缺省 3（AES-128-GCM），也支持 4。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub security: Option<u8>,
-    /// VLESS/VMess/Trojan 出站的可选 HTTP/可靠 UDP/QUIC 承载。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<OutboundTransport>,
-    /// 到上游代理的 TLS；QUIC 承载直接使用它建立 TLS 1.3。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls: Option<OutboundTls>,
-    /// VLESS/VMess/Trojan 出站的 REALITY 客户端参数；与 `tls` 互斥。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reality: Option<OutboundReality>,
-    /// 链式出站的上一跳代理 tag；该出站经它再拨出。仅 TCP 支持链式。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
-    /// `reverse` portal 的匹配域名（通常是 `v1.rvs.cool`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-    /// `wireguard` 出站的隧道参数；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wireguard: Option<WireguardOptions>,
-    /// `hysteria2` 出站的 obfs 参数；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hysteria2: Option<Hysteria2ClientOptions>,
-    /// `tuic` 出站的 UDP 承载方式；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tuic: Option<TuicClientOptions>,
-    /// Snell v4/v5/v6 的记录承载参数；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snell: Option<SnellClientOptions>,
-    /// Naive原生HTTP/1.1、HTTP/2或HTTP/3出站；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub naive: Option<NaiveClientOptions>,
-    /// AnyTLS会话池参数，省略使用固定上游默认值。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anytls: Option<AnyTlsClientOptions>,
-    /// `nw3-vector` 出站的 `vector://` URL。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// `selector` 组的成员出站 tag；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outbounds: Vec<String>,
-    /// `selector` 组的默认成员；省略时使用成员列表第一项。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-    /// `urltest` 组的 TCP 探测目标 `HOST:PORT`；其他类型禁止配置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe: Option<String>,
-    /// `urltest` 探测周期（毫秒），默认 180000。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interval_ms: Option<u64>,
-    /// `urltest` 切换容差（毫秒），默认 50。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tolerance_ms: Option<u64>,
-    /// `urltest` 单次探测超时（毫秒），默认 2000。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_timeout_ms: Option<u64>,
 }
 
 /// WireGuard 出站的隧道参数。
@@ -1013,7 +856,8 @@ impl SnellClientOptions {
                 .is_none_or(|key| (1..=255).contains(&key.0.len())),
             "Snell userkey长度必须在1到255字节之间"
         );
-        crate::transport::snell_obfs::validate(
+        #[cfg(feature = "snell")]
+        crate::protocol::snell::obfs::validate(
             self.version,
             self.obfs_mode.as_deref(),
             self.obfs_host.as_deref(),
@@ -1022,6 +866,7 @@ impl SnellClientOptions {
         Ok(())
     }
 
+    #[cfg(feature = "snell")]
     pub(crate) fn record_mode(&self) -> crate::protocol::snell::Mode {
         if self.version != 6 {
             return crate::protocol::snell::Mode::Shaped;
@@ -1076,10 +921,13 @@ fn validate_wireguard_server(
         key.iter().any(|byte| *byte != 0),
         "inbounds[{index}].private_key 不得全为 0"
     );
+    #[cfg(feature = "wireguard")]
+    let max_iface_addrs = smoltcp::config::IFACE_MAX_ADDR_COUNT;
+    #[cfg(not(feature = "wireguard"))]
+    let max_iface_addrs = 2usize;
     ensure!(
-        (1..=smoltcp::config::IFACE_MAX_ADDR_COUNT).contains(&addresses.len()),
-        "inbounds[{index}].address 数量必须在 1-{} 之间（当前 smoltcp 接口容量）",
-        smoltcp::config::IFACE_MAX_ADDR_COUNT
+        (1..=max_iface_addrs).contains(&addresses.len()),
+        "inbounds[{index}].address 数量必须在 1-{max_iface_addrs} 之间（当前 smoltcp 接口容量）"
     );
     for (address_index, value) in addresses.iter().enumerate() {
         let network = value
@@ -1204,479 +1052,7 @@ fn validate_wireguard_server(
     Ok(())
 }
 
-/// 到上游代理的 TLS 参数。
-///
-/// 本内核不内置公网根证书：`ca_file` 必须是 PEM 证书链，避免把系统信任库
-/// 的存在当成隐式安全默认。
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutboundTls {
-    /// 信任锚 PEM 文件路径。
-    pub ca_file: String,
-    /// 证书校验名/SNI；省略时使用 `endpoint` 的主机名（IP 端点按 IP 校验）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_name: Option<String>,
-}
-
-/// REALITY 出站参数；公钥与 shortId 来自 Portal 服务端配置。
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutboundReality {
-    /// 服务端静态 X25519 公钥（base64，URL-safe 或标准字母表）。
-    pub public_key: String,
-    /// 8 字节以内十六进制 shortId；空表示未配置。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub short_id: String,
-    /// SNI 与 REALITY serverName；必须是 DNS 名，不能是 IP。
-    pub server_name: String,
-    /// 客户端版本三元组，例如 `26.10.31`；缺省使用当前固定基线。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    /// 可选的 ML-DSA-65 服务端临时证书公钥（base64）；启用后校验证书
-    /// 第一个扩展对 raw ClientHello/ServerHello 的签名。
-    #[serde(
-        rename = "mldsa65Verify",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub mldsa65_verify: Option<String>,
-}
-
-/// 出站传输包装；与代理协议、外层安全层分别配置。
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct OutboundTransport {
-    #[serde(rename = "type")]
-    pub kind: OutboundTransportType,
-    /// HTTP 类承载的路径，缺省 `/`；gRPC 必须显式指定。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// HTTP Host/authority；缺省使用 `endpoint`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// gRPC 是否使用 MultiHunk 批量编码；缺省 false。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi: Option<bool>,
-    /// gRPC 请求的 `:authority`；缺省按 Xray 语义从 TLS server_name/端点解析。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<String>,
-    /// gRPC 请求的 `user-agent`；支持 Xray 别名 chrome/firefox/edge/golang。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_agent: Option<String>,
-    /// gRPC keepalive 空闲 PING 间隔（秒）；0 或缺省表示不启用。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_timeout: Option<u32>,
-    /// gRPC keepalive PING 应答超时（秒）；0 或缺省使用 20 秒。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_check_timeout: Option<u32>,
-    /// 无活动流时仍允许 keepalive PING；当前单 RPC 连接模型下无额外影响。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permit_without_stream: Option<bool>,
-    /// h2 `SETTINGS_INITIAL_WINDOW_SIZE`；0 或缺省使用库默认值。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_windows_size: Option<u32>,
-    /// XHTTP 上行模式；缺省 auto。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<Mode>,
-    /// XHTTP 使用的 HTTP 版本；缺省 HTTP/2（明文为 h2c）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_version: Option<OutboundHttpVersion>,
-    /// XHTTP 请求附加头；受保护的协议头不能覆盖。
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub headers: std::collections::BTreeMap<String, String>,
-    /// XHTTP 请求 padding 长度范围；缺省使用协议默认范围。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x_padding: Option<XhttpPadding>,
-    /// XHTTP 单次上行块上限；缺省 64 KiB。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_post_bytes: Option<usize>,
-    /// mKCP 参数；省略时使用与入站相同的默认值。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kcp: Option<Kcp>,
-    /// QUIC 资源参数；也可用于 XHTTP/3。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quic: Option<V2rayQuic>,
-}
-
-impl fmt::Debug for OutboundTransport {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OutboundTransport")
-            .field("kind", &self.kind)
-            .field("path", &self.path)
-            .field("host", &self.host)
-            .field("multi", &self.multi)
-            .field("authority", &self.authority)
-            .field("user_agent", &self.user_agent)
-            .field("idle_timeout", &self.idle_timeout)
-            .field("health_check_timeout", &self.health_check_timeout)
-            .field("permit_without_stream", &self.permit_without_stream)
-            .field("initial_windows_size", &self.initial_windows_size)
-            .field("mode", &self.mode)
-            .field("http_version", &self.http_version)
-            .field("headers", &self.headers.keys().collect::<Vec<_>>())
-            .field("x_padding", &self.x_padding)
-            .field("max_post_bytes", &self.max_post_bytes)
-            .field("kcp", &self.kcp.as_ref().map(|_| "[CONFIGURED]"))
-            .field("quic", &self.quic)
-            .finish()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum OutboundHttpVersion {
-    #[serde(rename = "1.1")]
-    Http1,
-    #[default]
-    #[serde(rename = "2")]
-    Http2,
-    #[serde(rename = "3")]
-    Http3,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub enum OutboundTransportType {
-    #[serde(rename = "ws")]
-    Ws,
-    #[serde(rename = "grpc")]
-    Grpc,
-    #[serde(rename = "httpupgrade")]
-    HttpUpgrade,
-    #[serde(rename = "xhttp")]
-    Xhttp,
-    #[serde(rename = "kcp")]
-    Kcp,
-    /// sing-box `v2ray-quic` 形状；不含 Xray 旧 quicSettings 加密/混淆层。
-    #[serde(rename = "quic")]
-    Quic,
-}
-
-impl OutboundTransport {
-    pub(crate) fn http_version(&self) -> OutboundHttpVersion {
-        self.http_version.unwrap_or_default()
-    }
-
-    /// 这些承载直接使用 UDP，不能套在仅提供 TCP CONNECT 的上一跳内。
-    pub(crate) fn uses_udp_socket(&self) -> bool {
-        matches!(
-            self.kind,
-            OutboundTransportType::Kcp | OutboundTransportType::Quic
-        ) || self.kind == OutboundTransportType::Xhttp
-            && self.http_version() == OutboundHttpVersion::Http3
-    }
-
-    fn validate(&self, has_tls: bool, index: usize) -> Result<()> {
-        ensure!(
-            self.kind == OutboundTransportType::Grpc || self.multi.is_none(),
-            "outbounds[{index}].transport.multi 仅适用于 grpc"
-        );
-        ensure!(
-            self.kind == OutboundTransportType::Grpc
-                || (self.authority.is_none()
-                    && self.user_agent.is_none()
-                    && self.idle_timeout.is_none()
-                    && self.health_check_timeout.is_none()
-                    && self.permit_without_stream.is_none()
-                    && self.initial_windows_size.is_none()),
-            "outbounds[{index}].transport 的 authority/user_agent/idle_timeout/health_check_timeout/permit_without_stream/initial_windows_size 仅适用于 grpc"
-        );
-        if let Some(authority) = &self.authority {
-            ensure!(
-                (1..=255).contains(&authority.len())
-                    && authority.bytes().all(|byte| byte.is_ascii_graphic())
-                    && authority.parse::<http::uri::Authority>().is_ok(),
-                "outbounds[{index}].transport.authority 无效"
-            );
-        }
-        if let Some(user_agent) = &self.user_agent {
-            ensure!(
-                user_agent.len() <= 512
-                    && !user_agent.contains(['\r', '\n'])
-                    && http::header::HeaderValue::from_str(user_agent).is_ok(),
-                "outbounds[{index}].transport.user_agent 无效"
-            );
-        }
-        for (name, value) in [
-            ("idle_timeout", self.idle_timeout),
-            ("health_check_timeout", self.health_check_timeout),
-        ] {
-            ensure!(
-                value.is_none_or(|seconds| seconds <= 86_400),
-                "outbounds[{index}].transport.{name} 必须在0到86400秒之间"
-            );
-        }
-        ensure!(
-            self.initial_windows_size
-                .is_none_or(|size| size <= 2_147_483_647),
-            "outbounds[{index}].transport.initial_windows_size 必须在0到2147483647之间"
-        );
-        ensure!(
-            self.kind == OutboundTransportType::Xhttp
-                || (self.mode.is_none()
-                    && self.http_version.is_none()
-                    && self.headers.is_empty()
-                    && self.x_padding.is_none()
-                    && self.max_post_bytes.is_none()),
-            "outbounds[{index}].transport 的 mode/http_version/headers/x_padding/max_post_bytes 仅适用于 xhttp"
-        );
-        ensure!(
-            self.kind == OutboundTransportType::Kcp || self.kcp.is_none(),
-            "outbounds[{index}].transport.kcp 仅适用于 kcp"
-        );
-        let quic = self.kind == OutboundTransportType::Quic
-            || self.kind == OutboundTransportType::Xhttp
-                && self.http_version() == OutboundHttpVersion::Http3;
-        ensure!(
-            quic || self.quic.is_none(),
-            "outbounds[{index}].transport.quic 仅适用于 quic 或 xhttp HTTP/3"
-        );
-        ensure!(
-            !quic || has_tls,
-            "outbounds[{index}] QUIC 承载必须配置 tls（含 ca_file）"
-        );
-        if matches!(
-            self.kind,
-            OutboundTransportType::Kcp | OutboundTransportType::Quic
-        ) {
-            ensure!(
-                self.path.is_none() && self.host.is_none(),
-                "outbounds[{index}].transport 的 kcp/quic 不允许 path/host"
-            );
-        }
-        if self.kind == OutboundTransportType::Grpc {
-            ensure!(
-                self.path.is_some() && self.host.is_none(),
-                "outbounds[{index}].transport 的 grpc 需要 path 且不允许 host"
-            );
-        }
-        if let Some(path) = &self.path {
-            ensure!(
-                (1..=1024).contains(&path.len())
-                    && path.starts_with('/')
-                    && path.bytes().all(|byte| byte.is_ascii_graphic())
-                    && !path.contains('#')
-                    && (self.kind != OutboundTransportType::Grpc
-                        && self.kind != OutboundTransportType::Xhttp
-                        || !path.contains('?')),
-                "outbounds[{index}].transport.path 必须是以 / 开头的 ASCII 路径"
-            );
-        }
-        if let Some(host) = &self.host {
-            ensure!(
-                (1..=255).contains(&host.len())
-                    && host.bytes().all(|byte| byte.is_ascii_graphic())
-                    && host.parse::<http::uri::Authority>().is_ok(),
-                "outbounds[{index}].transport.host 无效"
-            );
-        }
-        if let Some(kcp) = &self.kcp {
-            kcp.validate(index)
-                .map_err(|_| anyhow!("outbounds[{index}].transport.kcp 参数无效"))?;
-        }
-        if let Some(quic) = &self.quic {
-            quic.validate(index)
-                .map_err(|_| anyhow!("outbounds[{index}].transport.quic 参数无效"))?;
-        }
-        if let Some(padding) = self.x_padding {
-            ensure!(
-                padding.from <= padding.to && padding.to <= 16_384,
-                "outbounds[{index}].transport.x_padding 必须满足 from<=to<=16384"
-            );
-        }
-        if let Some(max) = self.max_post_bytes {
-            ensure!(
-                (64..=65_536).contains(&max),
-                "outbounds[{index}].transport.max_post_bytes 必须在64到65536之间"
-            );
-        }
-        ensure!(
-            self.headers.len() <= 16,
-            "outbounds[{index}].transport.headers 最多16项"
-        );
-        for (name, value) in &self.headers {
-            ensure!(
-                name.len() <= 64
-                    && http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
-                    && !matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "host"
-                            | "connection"
-                            | "content-length"
-                            | "transfer-encoding"
-                            | "upgrade"
-                            | "te"
-                            | "trailer"
-                            | "cookie"
-                            | "x-padding"
-                            | "x-session"
-                            | "x_session"
-                            | "x-seq"
-                            | "x_seq"
-                            | "x_padding"
-                    )
-                    && value.len() <= 1024
-                    && value.is_ascii()
-                    && http::header::HeaderValue::from_str(value).is_ok(),
-                "outbounds[{index}].transport.headers 含无效或受保护的头"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Outbound {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Outbound")
-            .field("tag", &self.tag)
-            .field("kind", &self.kind)
-            .field("endpoint", &self.endpoint)
-            .field("username", &self.username)
-            .field("password", &self.password.as_deref().map(|_| "[REDACTED]"))
-            .field("uuid", &self.uuid.as_deref().map(|_| "[REDACTED]"))
-            .field("flow", &self.flow)
-            .field("encryption", &self.encryption)
-            .field("method", &self.method)
-            .field("udp_over_tcp", &self.udp_over_tcp)
-            .field("security", &self.security)
-            .field("transport", &self.transport)
-            .field("domain", &self.domain)
-            .field("wireguard", &self.wireguard)
-            .field("hysteria2", &self.hysteria2)
-            .field("tuic", &self.tuic)
-            .field("snell", &self.snell)
-            .field("naive", &self.naive)
-            .field("anytls", &self.anytls)
-            .field("url", &self.url)
-            .field("tls", &self.tls.is_some())
-            .field("reality", &self.reality)
-            .field("via", &self.via)
-            .field("outbounds", &self.outbounds)
-            .field("default", &self.default)
-            .field("probe", &self.probe)
-            .field("interval_ms", &self.interval_ms)
-            .field("tolerance_ms", &self.tolerance_ms)
-            .field("probe_timeout_ms", &self.probe_timeout_ms)
-            .finish()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OutboundKind {
-    Direct,
-    Reject,
-    Socks5,
-    Http,
-    /// VLESS v0 上游（可选 Vision 或 Encryption，TCP/UDP）。
-    Vless,
-    /// VMess AEAD 上游（仅 TCP、security 3/4）。
-    Vmess,
-    /// Trojan 上游（必须 TLS）。
-    Trojan,
-    /// Shadowsocks AEAD 上游（仅 TCP）。
-    Shadowsocks,
-    /// AnyTLS 上游（必须 TLS，TCP only）。
-    Anytls,
-    /// Snell v4/v5/v6 上游（TCP 与正式 UDP-over-stream）。
-    Snell,
-    /// Naive普通HTTP/1.1、HTTP/2或HTTP/3 CONNECT，可选正式UoT v2。
-    Naive,
-    /// ShadowTLS v3 客户端；无目标，仅作为其他 TCP 代理出站的 via detour。
-    ShadowTls,
-    /// Hysteria2 上游（QUIC/HTTP3，TCP 与 UDP DATAGRAM）。
-    Hysteria2,
-    /// TUIC v5 上游（QUIC，TCP 与 UDP native/quic）。
-    Tuic,
-    /// Nowhere Vector 客户端（`vector://`）。
-    #[serde(rename = "nw3-vector")]
-    Nw3Vector,
-    /// WireGuard 出站（隧道内 TCP）。
-    Wireguard,
-    /// 反向 Mux portal：普通流量经已注册的反向隧道转发。
-    Reverse,
-    /// 静态出站组：按 `default`（省略时第一项）解析到一个成员出站。
-    Selector,
-    /// 延迟探测组：周期性经各成员拨号 `probe`，选择延迟最低者。
-    Urltest,
-}
-
-impl OutboundKind {
-    /// 该出站是否通过上游代理转发。
-    pub fn is_proxy(self) -> bool {
-        matches!(
-            self,
-            Self::Socks5
-                | Self::Http
-                | Self::Vless
-                | Self::Vmess
-                | Self::Trojan
-                | Self::Shadowsocks
-                | Self::Anytls
-                | Self::Snell
-                | Self::Naive
-                | Self::ShadowTls
-                | Self::Hysteria2
-                | Self::Tuic
-                | Self::Nw3Vector
-                | Self::Wireguard
-        )
-    }
-
-    /// 管理接口展示用的稳定名称。
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Reject => "reject",
-            Self::Socks5 => "socks5",
-            Self::Http => "http",
-            Self::Vless => "vless",
-            Self::Vmess => "vmess",
-            Self::Trojan => "trojan",
-            Self::Shadowsocks => "shadowsocks",
-            Self::Anytls => "anytls",
-            Self::Snell => "snell",
-            Self::Naive => "naive",
-            Self::ShadowTls => "shadowtls",
-            Self::Hysteria2 => "hysteria2",
-            Self::Tuic => "tuic",
-            Self::Nw3Vector => "nw3-vector",
-            Self::Wireguard => "wireguard",
-            Self::Reverse => "reverse",
-            Self::Selector => "selector",
-            Self::Urltest => "urltest",
-        }
-    }
-}
-
-/// 外部地理数据集路径。
-///
-/// 内核**只读取、不内置、不下载、不校验**用户提供的文件：数据正确性由数据源
-/// 负责，本项目不为第三方列表背书。
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeoConfig {
-    /// Xray/Mihomo 的 `geosite.dat`（protobuf）；供 `geosite:<code>` 使用。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geosite: Option<PathBuf>,
-    /// Xray/Mihomo 的 `geoip.dat`（protobuf）；供 `geoip:<code>` 使用。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geoip: Option<PathBuf>,
-    /// MaxMind `mmdb` 数据库；供 `mmdb:<code>` 使用。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mmdb: Option<PathBuf>,
-    /// sing-box rule-set source JSON（非 SRS 二进制）；供 `rule_set:<tag>` 使用。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rule_sets: Vec<RuleSetSource>,
-}
-
-/// 一个 sing-box rule-set source JSON 文件。
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleSetSource {
-    pub tag: String,
-    pub path: PathBuf,
-}
+pub use dubhe_core::geo_config::{GeoConfig, RuleSetSource};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

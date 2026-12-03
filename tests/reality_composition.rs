@@ -6,17 +6,19 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 fn inbound(kind: &str) -> Value {
-    let users = if kind.starts_with("trojan") {
+    let base = kind.split('-').next().unwrap();
+    let users = if base == "trojan" {
         json!([{"name": "test", "password": "reality-composition"}])
     } else {
         json!([{"name": "test", "uuid": peer::UUID}])
     };
     let mut value = json!({
-        "type": kind,
+        "type": base,
         "tag": "reality",
         "listen": "127.0.0.1:0",
         "users": users,
-        "reality": {
+        "security": {
+            "type": "reality",
             "target": {"host": "127.0.0.1", "port": 443},
             "private_key": URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),
             "server_names": ["localhost"],
@@ -24,20 +26,21 @@ fn inbound(kind: &str) -> Value {
         }
     });
     if kind.ends_with("-grpc") {
-        value["grpc"] = json!({"path": "/Svc/Tun", "multi_path": "/Svc/TunMulti"});
+        value["transport"] =
+            json!({"type": "grpc", "path": "/Svc/Tun", "multi_path": "/Svc/TunMulti"});
     } else if kind.ends_with("-xhttp") {
-        value["xhttp"] = json!({"path": "/x"});
+        value["transport"] = json!({"type": "xhttp", "path": "/x"});
     } else if kind.ends_with("-ws") {
-        value["websocket"] = json!({"path": "/proxy"});
+        value["transport"] = json!({"type": "ws", "path": "/proxy"});
     } else if kind.ends_with("-httpupgrade") {
-        value["httpupgrade"] = json!({"path": "/up"});
+        value["transport"] = json!({"type": "httpupgrade", "path": "/up"});
     }
     value
 }
 
 fn config(kind: &str) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [inbound(kind)],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -70,7 +73,7 @@ fn reality_accepts_only_raw_xhttp_and_grpc_transports() {
     }
 
     let mut h3 = config("vless-xhttp");
-    h3["inbounds"][0]["xhttp"] = json!({"path": "/x", "h3": true});
+    h3["inbounds"][0]["transport"] = json!({"type": "xhttp", "path": "/x", "h3": true});
     assert!(parse(&h3).is_err(), "REALITY 不支持 XHTTP/3（QUIC）");
 }
 

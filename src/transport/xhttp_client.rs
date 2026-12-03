@@ -24,11 +24,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::{Buf, Bytes};
 use futures_util::task::AtomicWaker;
 use h3::client::RequestStream;
 use h3_quinn::{OpenStreams, RecvStream as H3RecvStream, SendStream as H3SendStream};
 use http::{Method, Request, StatusCode};
-use prost::bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -67,8 +67,7 @@ const MAX_POST_RESPONSE: usize = 16 * 1024;
 const MAX_REQUEST_HEAD: usize = 8_192;
 
 /// H1 分离模式需要新的端点流；工厂必须保留调用方的 TLS、via 与路由语义。
-pub(crate) type OpenStream =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<Upstream>> + Send>> + Send + Sync>;
+pub(crate) use crate::forward::OpenStream;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClientOptions {

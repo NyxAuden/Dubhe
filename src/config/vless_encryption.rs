@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "vless"), allow(dead_code))]
 //! VLESS Encryption（`mlkem768x25519plus`）配置解析。
 //!
 //! 语法（服务端 `decryption`）：`mlkem768x25519plus.<mode>.<time>[.<padding>].<key>[.<key>...]`
@@ -94,6 +95,7 @@ pub(crate) struct ClientEncryption {
 /// 两侧的 `time` 字段语义不同：服务端写票据有效期（如 `600s`），
 /// 客户端写 `0rtt`/`1rtt`。这里按服务端是否启用票据（`seconds_from > 0`
 /// 或 `seconds_to > 0`）选择 `0rtt`，否则 `1rtt`。
+#[cfg(any(feature = "tools", test))]
 pub(crate) fn client_from_decryption(value: &str) -> Result<Option<String>> {
     let Some(decryption) = parse(value)? else {
         return Ok(None);
@@ -122,6 +124,7 @@ pub(crate) fn client_from_decryption(value: &str) -> Result<Option<String>> {
 }
 
 /// 私钥/种子 → 线路公钥字节（X25519 32 字节 / ML-KEM-768 1184 字节）。
+#[cfg(any(feature = "tools", test))]
 fn public_of(key: &AuthenticationKey) -> Result<Vec<u8>> {
     match key {
         AuthenticationKey::X25519(seed) => {
@@ -143,6 +146,7 @@ fn public_of(key: &AuthenticationKey) -> Result<Vec<u8>> {
 }
 
 /// 还原 padding 串：每组用 `-` 连接，组间用 `.`；偶数组是长度、奇数组是间隔。
+#[cfg(any(feature = "tools", test))]
 fn format_padding(lens: &[[u32; 3]], gaps: &[[u32; 3]]) -> String {
     let mut groups = Vec::with_capacity(lens.len() + gaps.len());
     for index in 0..lens.len().max(gaps.len()) {

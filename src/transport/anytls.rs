@@ -75,7 +75,7 @@ pub(crate) async fn serve(
     config: Arc<Inbound>,
     tls: Option<crate::tls::ServerTls>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     _stop: CancellationToken,
     _force: CancellationToken,
 ) -> io::Result<()> {
@@ -86,16 +86,14 @@ pub(crate) async fn serve(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS TLS握手超时"))??;
     // 不再在认证前 `users.clone()`：`config` 已是 `Arc<Inbound>`，直接借用
     // 用户表即可，避免每次握手按「账户数 × 2 个 String」做一次深复制。
-    let (tag, users, raw_scheme) = match &*config {
-        Inbound::AnyTls {
-            tag,
-            users,
-            padding_scheme,
-            ..
-        } => (
-            tag.clone(),
-            users.as_slice(),
-            padding_scheme.as_deref().unwrap_or(DEFAULT_PADDING_SCHEME),
+    let (tag, users, raw_scheme) = match &config.spec {
+        crate::config::InboundSpec::AnyTls(anytls) => (
+            config.tag.clone(),
+            anytls.users.as_slice(),
+            anytls
+                .padding_scheme
+                .as_deref()
+                .unwrap_or(DEFAULT_PADDING_SCHEME),
         ),
         _ => return Err(io::Error::other("入口不是 AnyTLS")),
     };

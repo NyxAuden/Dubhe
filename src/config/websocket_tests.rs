@@ -3,26 +3,26 @@ use std::path::Path;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::{Config, EarlyData, Inbound, VlessFlow, WebSocket};
+use super::{Config, EarlyData, Inbound, InboundSpec, InboundTransport, VlessFlow, WebSocket};
 
-const KINDS: [&str; 3] = ["vless-ws", "vmess-ws", "trojan-ws"];
+const KINDS: [&str; 3] = ["vless", "vmess", "trojan"];
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 const OTHER_UUID: &str = "f0e1d2c3-b4a5-9687-7869-5a4b3c2d1e0f";
 const PASSWORD: &str = "ws-config-password-secret-918";
 const SECRET: &str = "ws-config-sensitive-input-918";
 
 fn valid_value(kind: &str) -> Value {
-    let user = if kind == "trojan-ws" {
+    let user = if kind == "trojan" {
         json!({"name": "alice", "password": PASSWORD})
     } else {
         json!({"name": "alice", "uuid": UUID})
     };
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": kind, "tag": kind, "listen": "127.0.0.1:0", "users": [user],
-            "certificate": "cert.pem", "private_key": "key.pem",
-            "websocket": {"path": "/proxy"}
+            "type": kind, "tag": format!("{kind}-ws"), "listen": "127.0.0.1:0", "users": [user],
+            "security": {"type": "tls", "certificate": "cert.pem", "private_key": "key.pem"},
+            "transport": {"type": "ws", "path": "/proxy"}
         }],
         "outbounds": [{"tag": "direct", "type": "direct"}],
         "route": {"default": "direct"}
@@ -34,16 +34,15 @@ fn parse(value: &Value) -> Result<Config> {
 }
 
 fn remove_tls(value: &mut Value) {
-    for field in ["certificate", "private_key"] {
-        value["inbounds"][0].as_object_mut().unwrap().remove(field);
-    }
+    value["inbounds"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("security");
 }
 
 fn websocket(inbound: &Inbound) -> &WebSocket {
-    match inbound {
-        Inbound::VlessWs { websocket, .. }
-        | Inbound::VmessWs { websocket, .. }
-        | Inbound::TrojanWs { websocket, .. } => websocket,
+    match &inbound.transport {
+        Some(InboundTransport::Ws(websocket)) => websocket,
         _ => panic!("错误的测试入口"),
     }
 }
@@ -69,32 +68,22 @@ fn websocket_new_types_defaults_tls_accessors_and_roundtrip() {
         value["inbounds"][0]["listen"] = json!("[::1]:8443");
         let config = parse(&value).unwrap();
         let inbound = &config.inbounds[0];
-        assert_eq!(inbound.tag(), kind);
+        assert_eq!(inbound.tag(), format!("{kind}-ws"));
         assert_eq!(inbound.listen(), "[::1]:8443".parse().unwrap());
         assert_eq!(
             inbound.tls_paths(),
             Some((Path::new("cert.pem"), Path::new("key.pem")))
         );
-        match inbound {
-            Inbound::VlessWs {
-                users,
-                xudp: true,
-                allow_insecure_transport: false,
-                ..
-            } => {
-                assert_eq!(users[0].flow, VlessFlow::None);
+        match &inbound.spec {
+            InboundSpec::Vless(v) if v.xudp && !v.allow_insecure_transport => {
+                assert_eq!(v.users[0].flow, VlessFlow::None);
             }
-            Inbound::VmessWs {
-                xudp: true,
-                packetaddr: false,
-                allow_insecure_body: false,
-                allow_authenticated_length: false,
-                ..
-            }
-            | Inbound::TrojanWs {
-                allow_insecure_transport: false,
-                ..
-            } => {}
+            InboundSpec::Vmess(v)
+                if v.xudp
+                    && !v.packetaddr
+                    && !v.allow_insecure_body
+                    && !v.allow_authenticated_length => {}
+            InboundSpec::Trojan(v) if !v.allow_insecure_transport => {}
             _ => panic!("新入口的缺省值发生变化"),
         }
         let ws = websocket(inbound);
@@ -104,9 +93,10 @@ fn websocket_new_types_defaults_tls_accessors_and_roundtrip() {
         ws.validate().unwrap();
         let serialized = serde_json::to_value(&config).unwrap();
         assert_eq!(serialized["inbounds"][0]["type"], kind);
-        assert!(serialized["inbounds"][0]["websocket"].get("host").is_none());
+        assert_eq!(serialized["inbounds"][0]["transport"]["type"], "ws");
+        assert!(serialized["inbounds"][0]["transport"].get("host").is_none());
         assert!(
-            serialized["inbounds"][0]["websocket"]
+            serialized["inbounds"][0]["transport"]
                 .get("early_data")
                 .is_none()
         );
@@ -124,15 +114,12 @@ fn websocket_plaintext_security_is_explicit_even_on_loopback() {
             let mut value = valid_value(kind);
             remove_tls(&mut value);
             value["inbounds"][0]["listen"] = json!(listen);
-            if kind == "vmess-ws" {
+            if kind == "vmess" {
                 let config = parse(&value).unwrap();
                 assert_eq!(config.inbounds[0].tls_paths(), None);
                 assert!(matches!(
-                    config.inbounds[0],
-                    Inbound::VmessWs {
-                        allow_insecure_body: false,
-                        ..
-                    }
+                    &config.inbounds[0].spec,
+                    InboundSpec::Vmess(v) if !v.allow_insecure_body
                 ));
                 value["inbounds"][0]["allow_insecure_transport"] = json!(true);
                 assert_sanitized(&parse(&value).unwrap_err());
@@ -147,8 +134,7 @@ fn websocket_plaintext_security_is_explicit_even_on_loopback() {
                     let config = parse(&candidate).unwrap();
                     assert_eq!(config.inbounds[0].tls_paths(), None);
                     let serialized = serde_json::to_value(config).unwrap();
-                    assert!(serialized["inbounds"][0].get("certificate").is_none());
-                    assert!(serialized["inbounds"][0].get("private_key").is_none());
+                    assert!(serialized["inbounds"][0].get("security").is_none());
                     parse(&serialized).unwrap();
                 } else {
                     let error = parse(&candidate).unwrap_err();
@@ -165,16 +151,18 @@ fn websocket_tls_pair_null_empty_and_wrong_types_are_rejected() {
     for kind in KINDS {
         for field in ["certificate", "private_key"] {
             let mut half = valid_value(kind);
-            half["inbounds"][0].as_object_mut().unwrap().remove(field);
+            half["inbounds"][0]["security"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
             half["inbounds"][0]["allow_insecure_transport"] = json!(true);
-            if kind == "vmess-ws" {
+            if kind == "vmess" {
                 half["inbounds"][0]
                     .as_object_mut()
                     .unwrap()
                     .remove("allow_insecure_transport");
             }
             let error = parse(&half).unwrap_err();
-            assert!(error.to_string().contains("必须成对配置"));
             assert_sanitized(&error);
             for invalid in [
                 json!(""),
@@ -187,13 +175,12 @@ fn websocket_tls_pair_null_empty_and_wrong_types_are_rejected() {
                 json!({SECRET: "path"}),
             ] {
                 let mut value = valid_value(kind);
-                value["inbounds"][0][field] = invalid;
+                value["inbounds"][0]["security"][field] = invalid;
                 assert_sanitized(&parse(&value).unwrap_err());
             }
         }
         let mut value = valid_value(kind);
-        value["inbounds"][0]["certificate"] = Value::Null;
-        value["inbounds"][0]["private_key"] = Value::Null;
+        value["inbounds"][0]["security"] = Value::Null;
         assert_sanitized(&parse(&value).unwrap_err());
     }
 }
@@ -204,7 +191,7 @@ fn websocket_early_data_modes_defaults_accessors_and_full_bounds() {
         for mode in ["header", "path"] {
             for max_bytes in [1, 8192] {
                 let mut value = valid_value(kind);
-                value["inbounds"][0]["websocket"]["early_data"] =
+                value["inbounds"][0]["transport"]["early_data"] =
                     json!({"mode": mode, "max_bytes": max_bytes});
                 let config = parse(&value).unwrap();
                 let early = websocket(&config.inbounds[0]).early_data.as_ref().unwrap();
@@ -220,13 +207,13 @@ fn websocket_early_data_modes_defaults_accessors_and_full_bounds() {
                 let serialized = serde_json::to_value(config).unwrap();
                 if mode == "path" {
                     assert!(
-                        serialized["inbounds"][0]["websocket"]["early_data"]
+                        serialized["inbounds"][0]["transport"]["early_data"]
                             .get("header_name")
                             .is_none()
                     );
                 } else {
                     assert_eq!(
-                        serialized["inbounds"][0]["websocket"]["early_data"]["header_name"],
+                        serialized["inbounds"][0]["transport"]["early_data"]["header_name"],
                         "Sec-WebSocket-Protocol"
                     );
                 }
@@ -248,7 +235,7 @@ fn websocket_early_data_modes_defaults_accessors_and_full_bounds() {
                 json!({SECRET: 1}),
             ] {
                 let mut value = valid_value(kind);
-                value["inbounds"][0]["websocket"]["early_data"] =
+                value["inbounds"][0]["transport"]["early_data"] =
                     json!({"mode": mode, "max_bytes": invalid});
                 assert_sanitized(&parse(&value).unwrap_err());
             }
@@ -266,14 +253,14 @@ fn websocket_path_preserves_case_slashes_plus_and_single_percent_decode() {
         "/!$&'()*+,;=:@-._~".to_owned(),
         format!("/{}", "a".repeat(1023)),
     ] {
-        let mut value = valid_value("vmess-ws");
-        value["inbounds"][0]["websocket"]["path"] = json!(path);
+        let mut value = valid_value("vmess");
+        value["inbounds"][0]["transport"]["path"] = json!(path);
         let config = parse(&value).unwrap();
         assert_eq!(websocket(&config.inbounds[0]).path, path);
-        value["inbounds"][0]["websocket"]["early_data"] =
+        value["inbounds"][0]["transport"]["early_data"] =
             json!({"mode": "header", "max_bytes": 8192});
         parse(&value).unwrap();
-        value["inbounds"][0]["websocket"]["early_data"] =
+        value["inbounds"][0]["transport"]["early_data"] =
             json!({"mode": "path", "max_bytes": 8192});
         assert_eq!(parse(&value).is_ok(), !path.contains('%'));
     }
@@ -308,8 +295,8 @@ fn websocket_rejects_malformed_raw_and_decoded_path_syntax() {
         "/%5c".to_owned(),
         format!("/{}", "a".repeat(1024)),
     ] {
-        let mut value = valid_value("vmess-ws");
-        value["inbounds"][0]["websocket"]["path"] = json!(path);
+        let mut value = valid_value("vmess");
+        value["inbounds"][0]["transport"]["path"] = json!(path);
         assert_sanitized(&parse(&value).unwrap_err());
     }
 }
@@ -327,8 +314,8 @@ fn websocket_host_authority_is_finite_ascii_and_preserves_original_text() {
         "[2001:db8::1]:8443",
         "[::ffff:192.0.2.1]:00443",
     ] {
-        let mut value = valid_value("vmess-ws");
-        value["inbounds"][0]["websocket"]["host"] = json!(host);
+        let mut value = valid_value("vmess");
+        value["inbounds"][0]["transport"]["host"] = json!(host);
         let config = parse(&value).unwrap();
         assert_eq!(websocket(&config.inbounds[0]).host.as_deref(), Some(host));
     }
@@ -370,8 +357,8 @@ fn websocket_host_authority_is_finite_ascii_and_preserves_original_text() {
         "[::1]:+443",
         "[fe80::1%lo0]:443",
     ] {
-        let mut value = valid_value("vmess-ws");
-        value["inbounds"][0]["websocket"]["host"] = json!(host);
+        let mut value = valid_value("vmess");
+        value["inbounds"][0]["transport"]["host"] = json!(host);
         assert_sanitized(&parse(&value).unwrap_err());
     }
 }
@@ -386,8 +373,8 @@ fn websocket_header_name_token_boundary_and_reserved_names() {
         "X-!#$%&'*+-.^_`|~".to_owned(),
         "x".repeat(64),
     ] {
-        let mut value = valid_value("vmess-ws");
-        value["inbounds"][0]["websocket"]["early_data"] =
+        let mut value = valid_value("vmess");
+        value["inbounds"][0]["transport"]["early_data"] =
             json!({"mode": "header", "max_bytes": 8192, "header_name": name});
         let config = parse(&value).unwrap();
         assert_eq!(
@@ -432,8 +419,8 @@ fn websocket_header_name_token_boundary_and_reserved_names() {
         "Via".to_owned(),
     ] {
         for name in [name.to_ascii_lowercase(), name.to_ascii_uppercase()] {
-            let mut value = valid_value("vmess-ws");
-            value["inbounds"][0]["websocket"]["early_data"] =
+            let mut value = valid_value("vmess");
+            value["inbounds"][0]["transport"]["early_data"] =
                 json!({"mode": "header", "max_bytes": 1, "header_name": name});
             assert_sanitized(&parse(&value).unwrap_err());
         }
@@ -444,19 +431,16 @@ fn websocket_header_name_token_boundary_and_reserved_names() {
 fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fields() {
     for kind in KINDS {
         for (pointer, fields) in [
-            (
-                "/inbounds/0",
-                &["type", "tag", "listen", "users", "websocket"][..],
-            ),
+            ("/inbounds/0", &["type", "tag", "listen", "users"][..]),
             (
                 "/inbounds/0/users/0",
-                if kind == "trojan-ws" {
+                if kind == "trojan" {
                     &["name", "password"][..]
                 } else {
                     &["name", "uuid"][..]
                 },
             ),
-            ("/inbounds/0/websocket", &["path"][..]),
+            ("/inbounds/0/transport", &["type", "path"][..]),
         ] {
             for field in fields {
                 let mut value = valid_value(kind);
@@ -472,15 +456,20 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
                 assert_sanitized(&parse(&value).unwrap_err());
             }
         }
+        for field in ["transport", "security"] {
+            let mut value = valid_value(kind);
+            value["inbounds"][0][field] = Value::Null;
+            assert_sanitized(&parse(&value).unwrap_err());
+        }
         for field in ["host", "early_data"] {
             let mut value = valid_value(kind);
-            value["inbounds"][0]["websocket"][field] = Value::Null;
+            value["inbounds"][0]["transport"][field] = Value::Null;
             assert_sanitized(&parse(&value).unwrap_err());
         }
         for pointer in [
             "/inbounds/0",
             "/inbounds/0/users/0",
-            "/inbounds/0/websocket",
+            "/inbounds/0/transport",
         ] {
             let mut value = valid_value(kind);
             value.pointer_mut(pointer).unwrap()[SECRET] = json!(SECRET);
@@ -488,7 +477,7 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
             assert!(error.to_string().contains("未知字段"));
             assert_sanitized(&error);
         }
-        for pointer in ["/inbounds/0/websocket", "/inbounds/0/websocket/early_data"] {
+        for pointer in ["/inbounds/0/transport", "/inbounds/0/transport/early_data"] {
             for invalid in [
                 json!(true),
                 json!(1),
@@ -500,7 +489,7 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
                 json!(["/proxy", "example.test"]),
             ] {
                 let mut value = valid_value(kind);
-                value.pointer_mut("/inbounds/0/websocket").unwrap()["early_data"] =
+                value.pointer_mut("/inbounds/0/transport").unwrap()["early_data"] =
                     json!({"mode": "header", "max_bytes": 1});
                 *value.pointer_mut(pointer).unwrap() = invalid;
                 assert_sanitized(&parse(&value).unwrap_err());
@@ -516,7 +505,7 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
                 json!({SECRET: SECRET}),
             ] {
                 let mut value = valid_value(kind);
-                value["inbounds"][0]["websocket"][field] = invalid;
+                value["inbounds"][0]["transport"][field] = invalid;
                 assert_sanitized(&parse(&value).unwrap_err());
             }
         }
@@ -538,7 +527,7 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
             json!({"mode": "path", "max_bytes": 1, "header_name": null}),
         ] {
             let mut value = valid_value(kind);
-            value["inbounds"][0]["websocket"]["early_data"] = early;
+            value["inbounds"][0]["transport"]["early_data"] = early;
             assert_sanitized(&parse(&value).unwrap_err());
         }
     }
@@ -547,9 +536,9 @@ fn websocket_objects_require_fields_and_reject_null_wrong_types_and_unknown_fiel
 #[test]
 fn websocket_boolean_options_are_independent_and_strict() {
     for (kind, fields) in [
-        ("vless-ws", &["xudp", "allow_insecure_transport"][..]),
+        ("vless", &["xudp", "allow_insecure_transport"][..]),
         (
-            "vmess-ws",
+            "vmess",
             &[
                 "xudp",
                 "packetaddr",
@@ -557,7 +546,7 @@ fn websocket_boolean_options_are_independent_and_strict() {
                 "allow_authenticated_length",
             ][..],
         ),
-        ("trojan-ws", &["allow_insecure_transport"][..]),
+        ("trojan", &["allow_insecure_transport"][..]),
     ] {
         for bits in 0..(1 << fields.len()) {
             let mut value = valid_value(kind);
@@ -567,8 +556,11 @@ fn websocket_boolean_options_are_independent_and_strict() {
             let serialized = serde_json::to_value(parse(&value).unwrap()).unwrap();
             for field in fields {
                 assert_eq!(
-                    serialized["inbounds"][0][*field],
-                    value["inbounds"][0][*field]
+                    serialized["inbounds"][0]
+                        .get(*field)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    value["inbounds"][0][*field].as_bool().unwrap()
                 );
             }
             assert_eq!(
@@ -601,7 +593,7 @@ fn websocket_user_count_boundaries_identity_uniqueness_and_placeholders() {
         for (count, valid) in [(0, false), (1, true), (1024, true), (1025, false)] {
             let mut value = valid_value(kind);
             value["inbounds"][0]["users"] = json!((0..count).map(|index| {
-                if kind == "trojan-ws" {
+                if kind == "trojan" {
                     json!({"name": format!("user-{index}"), "password": format!("password-{index}")})
                 } else {
                     json!({"name": format!("user-{index}"), "uuid": format!("00000000-0000-0000-0000-{index:012x}")})
@@ -609,23 +601,19 @@ fn websocket_user_count_boundaries_identity_uniqueness_and_placeholders() {
             }).collect::<Vec<_>>());
             assert_eq!(parse(&value).is_ok(), valid, "{kind}: 用户数 {count}");
         }
-        let identity = if kind == "trojan-ws" {
-            "password"
-        } else {
-            "uuid"
-        };
+        let identity = if kind == "trojan" { "password" } else { "uuid" };
         for duplicate_name in [false, true] {
             let mut value = valid_value(kind);
             let mut other = value["inbounds"][0]["users"][0].clone();
             if duplicate_name {
-                other[identity] = json!(if kind == "trojan-ws" {
+                other[identity] = json!(if kind == "trojan" {
                     SECRET.to_owned()
                 } else {
                     OTHER_UUID.to_owned()
                 });
             } else {
                 other["name"] = json!("bob");
-                if kind != "trojan-ws" {
+                if kind != "trojan" {
                     other[identity] = json!(UUID.to_uppercase());
                 }
             }
@@ -640,7 +628,7 @@ fn websocket_user_count_boundaries_identity_uniqueness_and_placeholders() {
             value["inbounds"][0]["users"][0][field] = json!("");
             assert_sanitized(&parse(&value).unwrap_err());
         }
-        if kind != "trojan-ws" {
+        if kind != "trojan" {
             for placeholder in ["replace-with-uuid", "YOUR_UUID", "<uuid>", SECRET] {
                 let mut value = valid_value(kind);
                 value["inbounds"][0]["users"][0]["uuid"] = json!(placeholder);
@@ -650,7 +638,7 @@ fn websocket_user_count_boundaries_identity_uniqueness_and_placeholders() {
         // 与旧协议一致：名字和 Trojan 密码不新增 SOCKS5 的255字节限制。
         let mut value = valid_value(kind);
         value["inbounds"][0]["users"][0]["name"] = json!("用户".repeat(256));
-        if kind == "trojan-ws" {
+        if kind == "trojan" {
             value["inbounds"][0]["users"][0]["password"] = json!("密".repeat(256));
         }
         parse(&value).unwrap();
@@ -668,19 +656,19 @@ fn websocket_vless_requires_all_flows_none_and_other_protocols_reject_flow() {
         json!({"": null}),
         json!(SECRET),
     ] {
-        let mut value = valid_value("vless-ws");
+        let mut value = valid_value("vless");
         value["inbounds"][0]["users"][0]["flow"] = flow.clone();
         assert_eq!(parse(&value).is_ok(), flow == json!(""));
         if flow != json!("") {
             assert_sanitized(&parse(&value).unwrap_err());
         }
-        for kind in ["vmess-ws", "trojan-ws"] {
+        for kind in ["vmess", "trojan"] {
             let mut value = valid_value(kind);
             value["inbounds"][0]["users"][0]["flow"] = flow.clone();
             assert_sanitized(&parse(&value).unwrap_err());
         }
     }
-    let mut value = valid_value("vless-ws");
+    let mut value = valid_value("vless");
     value["inbounds"][0]["users"]
         .as_array_mut()
         .unwrap()
@@ -710,8 +698,8 @@ fn websocket_rejects_illegal_layering_and_protocol_option_aliases() {
         }
         for alias in [
             kind.to_ascii_uppercase(),
-            kind.replace('-', ""),
-            kind.replace("-ws", "-websocket"),
+            format!("{kind}-ws"),
+            format!("{kind}-websocket"),
         ] {
             let mut value = valid_value(kind);
             value["inbounds"][0]["type"] = json!(alias);
@@ -725,9 +713,9 @@ fn websocket_rejects_illegal_layering_and_protocol_option_aliases() {
             "xudp",
         ] {
             let supported = match kind {
-                "vless-ws" => matches!(field, "xudp" | "allow_insecure_transport"),
-                "vmess-ws" => field != "allow_insecure_transport",
-                "trojan-ws" => field == "allow_insecure_transport",
+                "vless" => matches!(field, "xudp" | "allow_insecure_transport"),
+                "vmess" => field != "allow_insecure_transport",
+                "trojan" => field == "allow_insecure_transport",
                 _ => unreachable!(),
             };
             if !supported {
@@ -743,23 +731,24 @@ fn websocket_rejects_illegal_layering_and_protocol_option_aliases() {
 fn websocket_duplicate_fields_are_rejected_with_sanitized_errors() {
     for kind in KINDS {
         let mut value = valid_value(kind);
-        value["inbounds"][0]["websocket"]["host"] = json!("example.test");
-        value["inbounds"][0]["websocket"]["early_data"] =
+        value["inbounds"][0]["transport"]["host"] = json!("example.test");
+        value["inbounds"][0]["transport"]["early_data"] =
             json!({"mode": "header", "max_bytes": 8192, "header_name": "X-ED"});
         for (field, original) in [
             ("type", json!(kind)),
-            ("tag", json!(kind)),
+            ("tag", json!(format!("{kind}-ws"))),
             ("listen", json!("127.0.0.1:0")),
             ("users", value["inbounds"][0]["users"].clone()),
             ("name", json!("alice")),
-            ("websocket", value["inbounds"][0]["websocket"].clone()),
+            ("transport", value["inbounds"][0]["transport"].clone()),
+            ("security", value["inbounds"][0]["security"].clone()),
             ("certificate", json!("cert.pem")),
             ("private_key", json!("key.pem")),
             ("path", json!("/proxy")),
             ("host", json!("example.test")),
             (
                 "early_data",
-                value["inbounds"][0]["websocket"]["early_data"].clone(),
+                value["inbounds"][0]["transport"]["early_data"].clone(),
             ),
             ("mode", json!("header")),
             ("max_bytes", json!(8192)),
@@ -778,9 +767,12 @@ fn websocket_duplicate_fields_are_rejected_with_sanitized_errors() {
 fn websocket_debug_redacts_secrets_at_all_levels_including_paths() {
     for kind in KINDS {
         let mut value = valid_value(kind);
-        value["inbounds"][0]["certificate"] = json!(format!("{SECRET}-certificate.pem"));
-        value["inbounds"][0]["private_key"] = json!(format!("{SECRET}-private-key.pem"));
-        value["inbounds"][0]["websocket"] = json!({
+        value["inbounds"][0]["security"]["certificate"] =
+            json!(format!("{SECRET}-certificate.pem"));
+        value["inbounds"][0]["security"]["private_key"] =
+            json!(format!("{SECRET}-private-key.pem"));
+        value["inbounds"][0]["transport"] = json!({
+            "type": "ws",
             "path": format!("/{SECRET}"), "host": format!("{SECRET}.example"),
             "early_data": {"mode": "header", "max_bytes": 8192, "header_name": format!("X-{SECRET}")}
         });
@@ -842,15 +834,17 @@ fn websocket_direct_validation_keeps_guards_and_is_purely_static() {
         let mut value = valid_value(kind);
         // 非本机地址、确定不存在的路径也不触发 bind、文件读取或 DNS。
         value["inbounds"][0]["listen"] = json!("192.0.2.123:8443");
-        value["inbounds"][0]["certificate"] = json!(format!("/nonexistent-{SECRET}/cert.pem"));
-        value["inbounds"][0]["private_key"] = json!(format!("/nonexistent-{SECRET}/key.pem"));
-        value["inbounds"][0]["websocket"]["host"] = json!("does-not-exist.invalid");
+        value["inbounds"][0]["security"]["certificate"] =
+            json!(format!("/nonexistent-{SECRET}/cert.pem"));
+        value["inbounds"][0]["security"]["private_key"] =
+            json!(format!("/nonexistent-{SECRET}/key.pem"));
+        value["inbounds"][0]["transport"]["host"] = json!("does-not-exist.invalid");
         let mut config = parse(&value).unwrap();
         config.validate().unwrap();
-        match &mut config.inbounds[0] {
-            Inbound::VlessWs { users, .. } => users[0].flow = VlessFlow::Vision,
-            Inbound::VmessWs { users, .. } => users[0].uuid = SECRET.into(),
-            Inbound::TrojanWs { users, .. } => users.clear(),
+        match &mut config.inbounds[0].spec {
+            InboundSpec::Vless(v) => v.users[0].flow = VlessFlow::Vision,
+            InboundSpec::Vmess(v) => v.users[0].uuid = SECRET.into(),
+            InboundSpec::Trojan(v) => v.users.clear(),
             _ => panic!(),
         }
         assert_sanitized(&config.validate().unwrap_err());
@@ -859,39 +853,35 @@ fn websocket_direct_validation_keeps_guards_and_is_purely_static() {
 
 #[test]
 fn websocket_old_protocols_keep_tls_flow_and_unknown_field_contracts() {
-    let mut value = valid_value("vmess-ws");
+    let mut value = valid_value("vmess");
     value["inbounds"].as_array_mut().unwrap().extend([
         json!({"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}),
-        json!({"type": "trojan", "tag": "trojan", "listen": "127.0.0.1:0", "users": [{"name": "alice", "password": PASSWORD}], "certificate": "cert.pem", "private_key": "key.pem"}),
-        json!({"type": "vless", "tag": "vless", "listen": "127.0.0.1:0", "users": [{"name": "alice", "uuid": UUID}, {"name": "vision", "uuid": OTHER_UUID, "flow": "xtls-rprx-vision"}], "certificate": "cert.pem", "private_key": "key.pem"}),
+        json!({"type": "trojan", "tag": "trojan", "listen": "127.0.0.1:0", "users": [{"name": "alice", "password": PASSWORD}], "security": {"type": "tls", "certificate": "cert.pem", "private_key": "key.pem"}}),
+        json!({"type": "vless", "tag": "vless", "listen": "127.0.0.1:0", "users": [{"name": "alice", "uuid": UUID}, {"name": "vision", "uuid": OTHER_UUID, "flow": "xtls-rprx-vision"}], "security": {"type": "tls", "certificate": "cert.pem", "private_key": "key.pem"}}),
         json!({"type": "vmess", "tag": "vmess", "listen": "127.0.0.1:0", "users": [{"name": "alice", "uuid": UUID}]}),
         json!({"type": "shadowsocks", "tag": "ss", "listen": "127.0.0.1:0", "method": "aes-128-gcm", "password": PASSWORD}),
     ]);
     let config = parse(&value).unwrap();
-    assert!(
-        matches!(&config.inbounds[1], Inbound::Socks5 { users, allow_insecure: false, .. } if users.is_empty())
-    );
-    let Inbound::Vless { users, xudp, .. } = &config.inbounds[3] else {
+    assert!(matches!(
+        &config.inbounds[1].spec,
+        InboundSpec::Socks5(s) if s.users.is_empty() && !s.allow_insecure
+    ));
+    let InboundSpec::Vless(vless) = &config.inbounds[3].spec else {
         panic!()
     };
-    assert!(*xudp);
-    assert_eq!(users[0].flow, VlessFlow::None);
-    assert_eq!(users[1].flow, VlessFlow::Vision);
+    assert!(vless.xudp);
+    assert_eq!(vless.users[0].flow, VlessFlow::None);
+    assert_eq!(vless.users[1].flow, VlessFlow::Vision);
     assert!(matches!(
-        config.inbounds[4],
-        Inbound::Vmess {
-            xudp: true,
-            packetaddr: false,
-            allow_insecure_body: false,
-            allow_authenticated_length: false,
-            ..
-        }
+        &config.inbounds[4].spec,
+        InboundSpec::Vmess(v)
+            if v.xudp && !v.packetaddr && !v.allow_insecure_body && !v.allow_authenticated_length
     ));
     assert_eq!(config.inbounds[4].tls_paths(), None);
     for index in [2, 3] {
         for field in ["certificate", "private_key"] {
             let mut missing = value.clone();
-            missing["inbounds"][index]
+            missing["inbounds"][index]["security"]
                 .as_object_mut()
                 .unwrap()
                 .remove(field);

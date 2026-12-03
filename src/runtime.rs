@@ -1,8 +1,9 @@
-use std::{
-    collections::HashMap, future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
-};
+#[cfg(feature = "wireguard")]
+use std::pin::Pin;
+use std::{collections::HashMap, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Result;
+#[cfg(feature = "wireguard")]
 use ipnet::IpNet;
 use tokio::{
     io::AsyncReadExt as _,
@@ -11,14 +12,30 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+#[cfg(feature = "transport-kcp")]
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(feature = "vless", feature = "vmess"))]
+use crate::forward::Lease;
+#[cfg(feature = "shadowsocks")]
+use crate::protocol::shadowsocks;
+#[cfg(feature = "snell")]
+use crate::protocol::snell;
+#[cfg(feature = "trojan")]
+use crate::protocol::trojan;
+#[cfg(feature = "vless")]
+use crate::protocol::vless;
+#[cfg(feature = "vmess")]
+use crate::protocol::vmess;
+#[cfg(any(feature = "vless", feature = "vmess"))]
+use crate::session::{Host, Network, Target};
 use crate::{
-    config::{Config, Inbound},
-    forward::{self, Context, Lease},
-    protocol::{http, shadowsocks, snell, socks5, trojan, vless, vmess},
-    session::{Command, Host, Network, Target},
+    config::{Config, Inbound, InboundSpec, InboundTransport},
+    forward::{self, Context},
+    plugin::InboundInstance as _,
+    protocol::{http, socks5},
+    session::Command,
     telemetry::{Gauge, Stats},
     tls, transport, udp,
 };
@@ -29,6 +46,7 @@ mod accept;
 ///
 /// 只有 `out=direct` 才改写：`egress` 与用户显式配置的 SOCKS 上游必须保持
 /// 原样，否则同进程里的 Egress Portal 会被指向回环，出口语义被改。
+#[cfg(feature = "nw3")]
 fn nw3_relay_for(
     out: &crate::config::Nw3Out,
     tag: &str,
@@ -46,6 +64,7 @@ fn nw3_relay_for(
 }
 
 /// 生成内部 relay 的随机凭据；十六进制，无需 URL 转义。
+#[cfg(feature = "nw3")]
 fn relay_credential(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
     aws_lc_rs::rand::fill(&mut buffer).expect("系统随机源不可用");
@@ -58,142 +77,79 @@ fn relay_credential(bytes: usize) -> String {
 pub(crate) const NW3_RELAY_PREFIX: &str = "__nw3_relay:";
 
 pub(crate) use accept::{ACCEPT_BACKOFF, recoverable_accept_error};
-/// 握手期的两个名额（全局并发 + 单 IP 在途）。协议实现只需按原样持有并在
-/// 握手完成时 `drop`，两者的释放时机因此自动对齐。
-pub(crate) use accept::{AuthSlot, HandshakePermits, PerIpHandshakes, WeakAuthSlot};
+mod inbounds;
 mod listener;
 mod reload;
 mod serve;
+mod services;
+#[cfg(feature = "wireguard")]
 mod wireguard;
 use accept::*;
+use inbounds::*;
 use listener::*;
 pub use reload::HotReloadHandle;
 pub(crate) use serve::*;
+#[cfg(feature = "wireguard")]
 use wireguard::*;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "vless",
+    feature = "vmess",
+    feature = "trojan",
+    feature = "shadowsocks",
+    feature = "transport-http"
+))]
 #[path = "runtime_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "vless",
+    feature = "vmess",
+    feature = "trojan",
+    feature = "transport-http"
+))]
 #[path = "runtime_reality_tests.rs"]
 mod reality_tests;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "vless",
+    feature = "vmess",
+    feature = "trojan",
+    feature = "transport-http"
+))]
 #[path = "runtime_websocket_tests.rs"]
 mod websocket_tests;
 
 /// 构造 VMess 协议状态；非 VMess 入站返回 `None`。
+#[cfg(feature = "vmess")]
 fn prepare_vmess(
     inbound: &Inbound,
     replay: Arc<vmess::replay::ReplayPool>,
 ) -> Result<Option<Arc<vmess::Prepared>>> {
-    // QUIC 传输总是有 TLS，不存在明文正文；其余字段与 VMess 入口一致。
-    if let Inbound::VmessQuic {
-        users,
-        xudp,
-        packetaddr,
-        allow_authenticated_length,
-        ..
-    } = inbound
-    {
-        return Ok(Some(Arc::new(vmess::Prepared::new(
-            users,
-            replay,
-            vmess::Policy {
-                xudp: *xudp,
-                packetaddr: *packetaddr,
-                allow_insecure_body: false,
-                allow_authenticated_length: *allow_authenticated_length,
-            },
-        )?)));
-    }
-    let (Inbound::Vmess {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessHttp {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessReality {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessWs {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessGrpc {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessXhttp {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessHttpUpgrade {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }
-    | Inbound::VmessKcp {
-        users,
-        xudp,
-        packetaddr,
-        allow_insecure_body,
-        allow_authenticated_length,
-        ..
-    }) = inbound
-    else {
+    let InboundSpec::Vmess(vmess) = &inbound.spec else {
         return Ok(None);
     };
+    let is_quic = matches!(inbound.transport, Some(InboundTransport::Quic(_)));
     Ok(Some(Arc::new(vmess::Prepared::new(
-        users,
+        &vmess.users,
         replay,
         vmess::Policy {
-            xudp: *xudp,
-            packetaddr: *packetaddr,
-            allow_insecure_body: *allow_insecure_body,
-            allow_authenticated_length: *allow_authenticated_length,
+            xudp: vmess.xudp,
+            packetaddr: vmess.packetaddr,
+            allow_insecure_body: !is_quic && vmess.allow_insecure_body,
+            allow_authenticated_length: vmess.allow_authenticated_length,
         },
     )?)))
 }
 
 pub struct Server {
-    listeners: Vec<Listener>,
-    udp: Vec<UdpListener>,
-    /// NW3 Portal 自行绑定同端口的 TCP 与 UDP，因此不进入通用监听路径。
-    portals: Vec<(String, nowhere::Portal)>,
-    /// NW3 Egress 出口服务：无本地监听，主动连接远端 Portal。
-    nw3_egress: Option<(String, nowhere::Egress)>,
+    /// 全部已绑定入站实例（TCP / UDP / QUIC / KCP / WireGuard / NW3 Portal）。
+    inbounds: Vec<Box<dyn crate::plugin::InboundInstance>>,
+    /// 顶层后台服务（如 `nw3_egress`、`reverse_bridge`），统一通过 `ServiceInstance` 驱动。
+    services: Vec<Box<dyn crate::plugin::ServiceInstance>>,
     /// 管理/统计 API 监听；与代理业务监听分开计量。
     api: Option<(TcpListener, crate::config::ApiConfig)>,
     api_address: Option<SocketAddr>,
@@ -217,8 +173,7 @@ fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
         &config.inbounds,
         &config.limits,
         &config.api,
-        &config.nw3_egress,
-        &config.reverse_bridges,
+        &config.services,
     ))
     .ok()
 }
@@ -235,6 +190,120 @@ impl Server {
         // 走到这里，否则配置写错要等到真正启动才暴露。
         crate::route::Router::new(config)?;
         for inbound in &config.inbounds {
+            #[cfg(not(feature = "vless"))]
+            if matches!(inbound.spec, InboundSpec::Vless(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 vless 功能（编译时需启用 --features vless）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "vmess"))]
+            if matches!(inbound.spec, InboundSpec::Vmess(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 vmess 功能（编译时需启用 --features vmess）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "trojan"))]
+            if matches!(inbound.spec, InboundSpec::Trojan(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 trojan 功能（编译时需启用 --features trojan）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "shadowsocks"))]
+            if matches!(inbound.spec, InboundSpec::Shadowsocks(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 shadowsocks 功能（编译时需启用 --features shadowsocks）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "hysteria2"))]
+            if matches!(inbound.spec, InboundSpec::Hysteria2(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 hysteria2 功能（编译时需启用 --features hysteria2）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "tuic"))]
+            if matches!(inbound.spec, InboundSpec::Tuic(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 tuic 功能（编译时需启用 --features tuic）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "anytls"))]
+            if matches!(inbound.spec, InboundSpec::AnyTls(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 anytls 功能（编译时需启用 --features anytls）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "snell"))]
+            if matches!(inbound.spec, InboundSpec::Snell(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 snell 功能（编译时需启用 --features snell）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "naive"))]
+            if matches!(inbound.spec, InboundSpec::Naive(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 naive 功能（编译时需启用 --features naive）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "shadowtls"))]
+            if matches!(inbound.spec, InboundSpec::ShadowTls(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 shadowtls 功能（编译时需启用 --features shadowtls）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "transport-http"))]
+            if matches!(
+                inbound.transport,
+                Some(
+                    InboundTransport::Ws(_)
+                        | InboundTransport::Grpc(_)
+                        | InboundTransport::HttpUpgrade(_)
+                        | InboundTransport::Xhttp(_)
+                        | InboundTransport::Http(_)
+                )
+            ) {
+                anyhow::bail!(
+                    "入口 {} 需要 transport-http 功能（编译时需启用 --features transport-http）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "nw3"))]
+            if matches!(inbound.spec, InboundSpec::Nw3(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 nw3 功能（编译时需启用 --features nw3）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "wireguard"))]
+            if matches!(inbound.spec, InboundSpec::Wireguard(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 wireguard 功能（编译时需启用 --features wireguard）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "transport-kcp"))]
+            if matches!(inbound.transport, Some(InboundTransport::Kcp(_))) {
+                anyhow::bail!(
+                    "入口 {} 需要 transport-kcp 功能（编译时需启用 --features transport-kcp）",
+                    inbound.tag
+                );
+            }
+            #[cfg(not(feature = "transport-quic"))]
+            if matches!(inbound.transport, Some(InboundTransport::Quic(_))) {
+                anyhow::bail!(
+                    "入口 {} 需要 transport-quic 功能（编译时需启用 --features transport-quic）",
+                    inbound.tag
+                );
+            }
             if let Some((certificate, private_key)) = inbound.tls_paths() {
                 tls::load(certificate, private_key)?;
             }
@@ -242,19 +311,19 @@ impl Server {
                 tls::reality::check(reality)?;
             }
         }
-        if config.nw3_egress.is_some() {
-            // 端点、密钥与 TLS 选项由 Nowhere 的解析器一次性校验。
-            drop(crate::transport::nw3::prepare_egress(config)?);
-        }
+        services::check_services(config)?;
         Ok(())
     }
     pub async fn bind(config: Config) -> Result<Self> {
-        Self::bind_with_udp_probe(config, udp::shadowsocks::dual_stack_socket).await
+        Self::bind_with_udp_probe(config, udp::dual_stack_socket).await
     }
 
     async fn bind_with_udp_probe(
         config: Config,
-        probe: fn() -> io::Result<UdpSocket>,
+        #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] probe: fn()
+            -> io::Result<
+            UdpSocket,
+        >,
     ) -> Result<Self> {
         Self::check(&config)?;
         let context = Arc::new(Context::new(&config)?);
@@ -263,21 +332,63 @@ impl Server {
         let shared = crate::forward::SharedContext::new();
         let probe_root = CancellationToken::new();
         let probe_stop = Arc::new(std::sync::Mutex::new(probe_root.child_token()));
+        #[cfg(feature = "shadowsocks")]
         let replay = Arc::new(shadowsocks::replay::ReplayPool::new(
             config.limits.max_replay_entries,
         ));
+        #[cfg(feature = "vmess")]
         let vmess_replay = Arc::new(vmess::replay::ReplayPool::new(
             config.limits.max_vmess_replay_entries,
         ));
+        #[cfg_attr(
+            not(any(
+                feature = "vless",
+                feature = "vmess",
+                feature = "trojan",
+                feature = "transport-http"
+            )),
+            allow(unused_variables)
+        )]
         let reality_replay = Arc::new(tls::reality::replay::ReplayPool::new(
             config.limits.max_reality_replay_entries,
         )?);
-        let mut reality_pending = Vec::new();
+        #[cfg_attr(
+            not(any(
+                feature = "vless",
+                feature = "vmess",
+                feature = "trojan",
+                feature = "transport-http"
+            )),
+            allow(dead_code)
+        )]
+        struct RealityPending {
+            socket: TcpListener,
+            address: SocketAddr,
+            config: Arc<Inbound>,
+            handshakes: Arc<Semaphore>,
+            #[cfg(feature = "vmess")]
+            vmess: Option<Arc<vmess::Prepared>>,
+            #[cfg(feature = "transport-http")]
+            xhttp: Option<Arc<crate::transport::xhttp::Pool>>,
+            reality: crate::config::Reality,
+            imported: crate::config::PreparedReality,
+        }
+        #[cfg(feature = "shadowtls")]
+        struct ShadowTlsPending {
+            socket: TcpListener,
+            address: SocketAddr,
+            tag: String,
+            handshakes: Arc<Semaphore>,
+            prepared: Arc<crate::transport::shadowtls::Prepared>,
+            detour_tag: String,
+        }
+        let mut reality_pending: Vec<RealityPending> = Vec::new();
+        #[cfg(feature = "shadowtls")]
+        let mut shadowtls_pending: Vec<ShadowTlsPending> = Vec::new();
         let mut reality_windows = HashMap::<[u8; 32], u64>::new();
-        let mut listeners = Vec::new();
+        let mut instances: Vec<Box<dyn crate::plugin::InboundInstance>> = Vec::new();
+        let mut detours: HashMap<String, Arc<dyn crate::plugin::StreamHandler>> = HashMap::new();
         let mut cert_reloads = Vec::new();
-        let mut udp_listeners = Vec::new();
-        let mut portals = Vec::new();
         let mut addresses = HashMap::new();
         // 所有监听准备成功后才会进入 run；失败时局部对象析构关闭套接字。
         // NW3 的 `out` 为 `direct`（默认）时，注入一个**仅供本进程使用**的
@@ -287,75 +398,75 @@ impl Server {
         // 不用「改 vendor 注入 dialer」的理由：`Outlet`/`OutboundDialer` 都是
         // `pub(crate)`，注入要在 GPL 代码里维护分叉；而 `out=` 是 Nowhere 的
         // 公开契约。代价是多一次回环往返（实测 SOCKS5 转发延迟 +0.235ms）。
+        #[cfg_attr(not(feature = "nw3"), allow(unused_mut))]
         let mut inbounds = config.inbounds.clone();
-        // 每个 `out=direct` 的 NW3 入口各配一个内部 SOCKS5，tag 为
-        // `__nw3_relay:<原 tag>`。逐一配而不是共用一个，是因为共用会让所有
-        // Portal 的出站指向同一地址（`out=egress` 也被改写），且丢失入口身份。
-        let relays: Vec<(String, String)> = inbounds
-            .iter()
-            .filter_map(|inbound| match inbound {
-                Inbound::Nw3 {
-                    tag,
-                    out: crate::config::Nw3Out::Direct,
-                    ..
-                } => Some((tag.clone(), format!("{NW3_RELAY_PREFIX}{tag}"))),
-                _ => None,
-            })
-            .collect();
+        #[cfg(feature = "nw3")]
         let mut relay_auth: HashMap<String, (String, String)> = HashMap::new();
-        for (_, relay_tag) in relays.iter().rev() {
-            // 放在最前：NW3 分支要能查到它实际绑定的端口（listen 端口为 0）。
-            // 随机凭据只存在于本进程内存，构造的 `out` URL 不会写日志。
-            let user = relay_credential(16);
-            let password = relay_credential(24);
-            relay_auth.insert(relay_tag.clone(), (user.clone(), password.clone()));
-            inbounds.insert(
-                0,
-                Inbound::Socks5 {
-                    tag: relay_tag.clone(),
-                    listen: "127.0.0.1:0".parse().expect("静态回环地址"),
-                    users: vec![crate::config::User {
-                        name: user,
-                        password,
-                    }],
-                    allow_insecure: false,
-                },
-            );
+        #[cfg(feature = "nw3")]
+        {
+            // 每个 `out=direct` 的 NW3 入口各配一个内部 SOCKS5，tag 为
+            // `__nw3_relay:<原 tag>`。逐一配而不是共用一个，是因为共用会让所有
+            // Portal 的出站指向同一地址（`out=egress` 也被改写），且丢失入口身份。
+            let relays: Vec<(String, String)> = inbounds
+                .iter()
+                .filter_map(|inbound| match &inbound.spec {
+                    InboundSpec::Nw3(nw3) if matches!(nw3.out, crate::config::Nw3Out::Direct) => {
+                        Some((
+                            inbound.tag.clone(),
+                            format!("{NW3_RELAY_PREFIX}{}", inbound.tag),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (_, relay_tag) in relays.iter().rev() {
+                // 放在最前：NW3 分支要能查到它实际绑定的端口（listen 端口为 0）。
+                // 随机凭据只存在于本进程内存，构造的 `out` URL 不会写日志。
+                let user = relay_credential(16);
+                let password = relay_credential(24);
+                relay_auth.insert(relay_tag.clone(), (user.clone(), password.clone()));
+                inbounds.insert(
+                    0,
+                    Inbound {
+                        tag: relay_tag.clone(),
+                        listen: "127.0.0.1:0".parse().expect("静态回环地址"),
+                        transport: None,
+                        security: None,
+                        spec: InboundSpec::Socks5(crate::config::Socks5Inbound {
+                            users: vec![crate::config::User {
+                                name: user,
+                                password,
+                            }],
+                            allow_insecure: false,
+                        }),
+                    },
+                );
+            }
         }
+        #[cfg_attr(not(feature = "wireguard"), allow(unused_variables))]
         for (index, inbound) in inbounds.iter().enumerate() {
             // WireGuard 只监听 UDP，握手与会话由 boringtun 驱动；隧道内 TCP/UDP
             // 经 route/direct 拨号，不创建 TUN。
-            if let Inbound::Wireguard {
-                tag,
-                listen,
-                private_key,
-                address,
-                peers,
-                mtu,
-                max_peers,
-                max_tcp_connections,
-                max_udp_associations,
-                max_queued_datagrams,
-                max_handshake_inits_per_sec,
-                peer_idle_timeout_secs,
-            } = inbound
-            {
+            #[cfg(feature = "wireguard")]
+            if let InboundSpec::Wireguard(wg) = &inbound.spec {
+                let tag = &inbound.tag;
+                let listen = inbound.listen;
                 // 将新增入口的准备状态放到堆上，不扩大所有入口共用的 bind future。
                 let (bound, server) = Box::pin(async {
                     let prepared = wireguard_server_config(
                         index,
-                        private_key,
-                        address,
-                        peers,
-                        *mtu,
-                        *max_peers,
-                        *max_tcp_connections,
-                        *max_udp_associations,
-                        *max_queued_datagrams,
-                        *max_handshake_inits_per_sec,
-                        *peer_idle_timeout_secs,
+                        &wg.private_key,
+                        &wg.address,
+                        &wg.peers,
+                        wg.mtu,
+                        wg.max_peers,
+                        wg.max_tcp_connections,
+                        wg.max_udp_associations,
+                        wg.max_queued_datagrams,
+                        wg.max_handshake_inits_per_sec,
+                        wg.peer_idle_timeout_secs,
                     )?;
-                    let socket = UdpSocket::bind(*listen).await.map_err(|error| {
+                    let socket = UdpSocket::bind(listen).await.map_err(|error| {
                         anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
                     })?;
                     let bound = socket.local_addr()?;
@@ -376,32 +487,23 @@ impl Server {
                 })
                 .await?;
                 addresses.insert(tag.clone(), bound);
-                udp_listeners.push(UdpListener::Wireguard {
+                instances.push(Box::new(WireguardInbound {
                     tag: tag.clone(),
+                    address: bound,
                     server,
-                });
+                }));
                 continue;
             }
             // Hysteria2/TUIC 只监听 UDP，不能通过通用 TCP 监听路径。
-            if let Inbound::Hysteria2 {
-                tag,
-                listen,
-                users,
-                certificate,
-                private_key,
-                obfs,
-                udp: udp_enabled,
-                up_mbps,
-                down_mbps,
-                ignore_client_bandwidth,
-                idle_timeout_ms,
-                masquerade,
-                ..
-            } = inbound
-            {
+            #[cfg(feature = "hysteria2")]
+            if let InboundSpec::Hysteria2(hy2) = &inbound.spec {
+                let tag = &inbound.tag;
+                let (certificate, private_key) = inbound
+                    .tls_paths()
+                    .ok_or_else(|| anyhow::anyhow!("入口 {} Hysteria2 缺少 TLS 证书", tag))?;
                 let mut loaded = tls::load(certificate, private_key)?;
                 Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
-                let obfs_mode = obfs.as_ref().map(|obfs| {
+                let obfs_mode = hy2.obfs.as_ref().map(|obfs| {
                     let password = obfs.password.0.clone().into_bytes();
                     match obfs.kind {
                         crate::config::Hysteria2ObfsType::Salamander => {
@@ -416,71 +518,68 @@ impl Server {
                         }
                     }
                 });
-                let masquerade = masquerade.as_ref().map(|masquerade| match masquerade.kind {
-                    crate::config::Hysteria2MasqueradeType::String => {
-                        crate::transport::hysteria2::Masquerade::String {
-                            status: masquerade.status_code.unwrap_or(200),
-                            content: masquerade.content.clone().unwrap_or_default().into_bytes(),
+                let masquerade = hy2
+                    .masquerade
+                    .as_ref()
+                    .map(|masquerade| match masquerade.kind {
+                        crate::config::Hysteria2MasqueradeType::String => {
+                            crate::transport::hysteria2::Masquerade::String {
+                                status: masquerade.status_code.unwrap_or(200),
+                                content: masquerade
+                                    .content
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .into_bytes(),
+                            }
                         }
-                    }
-                    crate::config::Hysteria2MasqueradeType::File => {
-                        crate::transport::hysteria2::Masquerade::File {
-                            directory: std::path::PathBuf::from(
-                                masquerade.directory.clone().unwrap_or_default(),
-                            ),
+                        crate::config::Hysteria2MasqueradeType::File => {
+                            crate::transport::hysteria2::Masquerade::File {
+                                directory: std::path::PathBuf::from(
+                                    masquerade.directory.clone().unwrap_or_default(),
+                                ),
+                            }
                         }
-                    }
-                });
+                    });
                 let bandwidth =
-                    crate::transport::hysteria2::Bandwidth::from_mbps(*up_mbps, *down_mbps)
+                    crate::transport::hysteria2::Bandwidth::from_mbps(hy2.up_mbps, hy2.down_mbps)
                         .map_err(|error| {
-                            anyhow::anyhow!(
-                                "入口 {} Hysteria2 带宽配置无效: {error}",
-                                inbound.tag()
-                            )
-                        })?;
+                        anyhow::anyhow!("入口 {} Hysteria2 带宽配置无效: {error}", inbound.tag())
+                    })?;
                 let options = crate::transport::hysteria2::Options::with_bandwidth(
                     tag.clone(),
-                    users,
+                    &hy2.users,
                     obfs_mode,
                     masquerade,
-                    *udp_enabled,
+                    hy2.udp,
                     bandwidth,
-                    *ignore_client_bandwidth,
-                    Duration::from_millis(idle_timeout_ms.unwrap_or(30_000)),
+                    hy2.ignore_client_bandwidth,
+                    Duration::from_millis(hy2.idle_timeout_ms.unwrap_or(30_000)),
                 )
                 .map_err(|error| {
                     anyhow::anyhow!("入口 {} Hysteria2 配置无效: {error}", inbound.tag())
                 })?;
-                let socket = UdpSocket::bind(*listen).await.map_err(|error| {
+                let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
                 })?;
                 let address = socket.local_addr()?;
                 addresses.insert(tag.clone(), address);
-                udp_listeners.push(UdpListener::Hysteria2 {
+                instances.push(Box::new(Hysteria2Inbound {
+                    tag: tag.clone(),
+                    address,
                     socket,
                     tls: loaded,
                     options,
-                });
+                }));
                 continue;
             }
-            if let Inbound::Tuic {
-                tag,
-                listen,
-                users,
-                certificate,
-                private_key,
-                alpn,
-                auth_timeout_ms,
-                heartbeat_ms,
-                idle_timeout_ms,
-                max_streams,
-                congestion_control,
-                zero_rtt_handshake,
-                ..
-            } = inbound
-            {
-                let credentials = users
+            #[cfg(feature = "tuic")]
+            if let InboundSpec::Tuic(tuic) = &inbound.spec {
+                let tag = &inbound.tag;
+                let (certificate, private_key) = inbound
+                    .tls_paths()
+                    .ok_or_else(|| anyhow::anyhow!("入口 {} TUIC 缺少 TLS 证书", tag))?;
+                let credentials = tuic
+                    .users
                     .iter()
                     .map(|user| {
                         crate::transport::tuic::Credential::parse(
@@ -495,57 +594,66 @@ impl Server {
                     credentials,
                     &config.limits,
                 );
-                if let Some(ms) = auth_timeout_ms {
-                    options.auth_timeout = Duration::from_millis(*ms);
+                if let Some(ms) = tuic.auth_timeout_ms {
+                    options.auth_timeout = Duration::from_millis(ms);
                 }
-                if let Some(ms) = heartbeat_ms {
-                    options.heartbeat = Duration::from_millis(*ms);
+                if let Some(ms) = tuic.heartbeat_ms {
+                    options.heartbeat = Duration::from_millis(ms);
                 }
-                if let Some(ms) = idle_timeout_ms {
-                    options.idle_timeout = Duration::from_millis(*ms);
+                if let Some(ms) = tuic.idle_timeout_ms {
+                    options.idle_timeout = Duration::from_millis(ms);
                 }
-                if let Some(value) = max_streams {
-                    options.max_streams = *value;
+                if let Some(value) = tuic.max_streams {
+                    options.max_streams = value;
                 }
-                if let Some(value) = congestion_control {
+                if let Some(value) = &tuic.congestion_control {
                     options.set_congestion_control(value).map_err(|error| {
                         anyhow::anyhow!("入口 {} TUIC 拥塞控制配置无效: {error}", inbound.tag())
                     })?;
                 }
-                options.set_zero_rtt(zero_rtt_handshake.unwrap_or(false));
-                options.alpn = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
+                options.set_zero_rtt(tuic.zero_rtt_handshake.unwrap_or(false));
+                options.alpn = tuic
+                    .alpn
+                    .iter()
+                    .map(|value| value.as_bytes().to_vec())
+                    .collect();
                 let prepared =
                     crate::transport::tuic::prepare(options, tls::load(certificate, private_key)?)?;
-                let socket = UdpSocket::bind(*listen).await.map_err(|error| {
+                let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
                 })?;
                 let address = socket.local_addr()?;
                 let socket = socket.into_std()?;
                 addresses.insert(tag.clone(), address);
-                udp_listeners.push(UdpListener::Tuic { socket, prepared });
+                instances.push(Box::new(TuicInbound {
+                    tag: tag.clone(),
+                    address,
+                    socket,
+                    prepared,
+                }));
                 continue;
             }
             // NW3 由 Nowhere Portal 在 run 阶段自行绑定同端口的 TCP（TLS 1.3）与 QUIC。
-            if let Inbound::Nw3 {
-                tag, listen, out, ..
-            } = inbound
-            {
+            #[cfg(feature = "nw3")]
+            if let InboundSpec::Nw3(nw3) = &inbound.spec {
+                let tag = &inbound.tag;
                 // 只有 `out=direct` 的 Portal 才走内部 relay。`egress` 与用户
                 // 显式配置的 SOCKS 上游必须保持原样——早期实现无条件覆盖，
                 // 导致同进程里的 Egress Portal 也被指向回环，出口语义被改。
-                let relay = nw3_relay_for(out, tag, &addresses, &relay_auth);
+                let relay = nw3_relay_for(&nw3.out, tag, &addresses, &relay_auth);
                 let portal = transport::nw3::prepare_with_out(inbound, relay.as_deref())?;
-                addresses.insert(tag.clone(), *listen);
-                portals.push((tag.clone(), portal));
+                addresses.insert(tag.clone(), inbound.listen);
+                instances.push(Box::new(Nw3PortalInbound {
+                    tag: tag.clone(),
+                    address: inbound.listen,
+                    portal,
+                }));
                 continue;
             }
             // XHTTP/3 只监听 UDP；QUIC 端点取代 TCP 监听路径。
-            if let Some(xhttp) = match inbound {
-                Inbound::VlessXhttp { xhttp, .. }
-                | Inbound::VmessXhttp { xhttp, .. }
-                | Inbound::TrojanXhttp { xhttp, .. } => Some(xhttp),
-                _ => None,
-            } && xhttp.h3
+            #[cfg(all(feature = "transport-http", feature = "quic"))]
+            if let Some(InboundTransport::Xhttp(xhttp)) = &inbound.transport
+                && xhttp.h3
             {
                 let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
                     anyhow::anyhow!("入口 {} XHTTP/3 缺少 TLS 证书", inbound.tag())
@@ -556,7 +664,10 @@ impl Server {
                 let pool = transport::xhttp::Pool::new(
                     xhttp,
                     &config.limits,
-                    context.xhttp_bytes.clone(),
+                    context.budget(
+                        forward::XHTTP_BYTES_BUDGET,
+                        config.limits.xhttp_buffer_bytes,
+                    ),
                     context.stats.clone(),
                 );
                 let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
@@ -564,40 +675,38 @@ impl Server {
                 })?;
                 let address = socket.local_addr()?;
                 addresses.insert(inbound.tag().to_owned(), address);
-                udp_listeners.push(UdpListener::XhttpH3 {
+                instances.push(Box::new(XhttpH3Inbound {
+                    tag: inbound.tag().to_owned(),
+                    address,
                     socket,
                     tls: loaded,
-                    config: inbound.clone(),
+                    config: Arc::new(inbound.clone()),
                     vmess,
                     pool,
-                });
+                }));
                 continue;
             }
             // 纯 UDP 的 dokodemo-door 直接绑定 UDP；tcp,udp 在 TCP 绑定后复用同一端口。
-            if let Inbound::DokodemoDoor {
-                tag,
-                listen,
-                network,
-                ..
-            } = inbound
-                && crate::config::dokodemo_networks(network).is_some_and(|(tcp, udp)| udp && !tcp)
+            if let InboundSpec::DokodemoDoor(dokodemo) = &inbound.spec
+                && crate::config::dokodemo_networks(&dokodemo.network)
+                    .is_some_and(|(tcp, udp)| udp && !tcp)
             {
-                let socket = UdpSocket::bind(*listen).await.map_err(|error| {
-                    anyhow::anyhow!("入口 {tag} UDP绑定失败: {:?}", error.kind())
+                let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
+                    anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag, error.kind())
                 })?;
                 let address = socket.local_addr()?;
-                addresses.insert(tag.clone(), address);
-                udp_listeners.push(UdpListener::Dokodemo {
+                addresses.insert(inbound.tag.clone(), address);
+                instances.push(Box::new(DokodemoUdpInbound {
+                    tag: inbound.tag.clone(),
+                    address,
                     socket,
-                    config: inbound.clone(),
-                });
+                    config: Arc::new(inbound.clone()),
+                }));
                 continue;
             }
             // V2Ray QUIC 只占用 UDP；TLS 1.3 与 h3 ALPN 由 QUIC 端点强制。
-            if matches!(
-                inbound,
-                Inbound::VlessQuic { .. } | Inbound::VmessQuic { .. } | Inbound::TrojanQuic { .. }
-            ) {
+            #[cfg(feature = "transport-quic")]
+            if matches!(inbound.transport, Some(InboundTransport::Quic(_))) {
                 let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
                     anyhow::anyhow!("入口 {} V2Ray QUIC 缺少 TLS 证书", inbound.tag())
                 })?;
@@ -609,21 +718,19 @@ impl Server {
                 })?;
                 let address = socket.local_addr()?;
                 addresses.insert(inbound.tag().to_owned(), address);
-                udp_listeners.push(UdpListener::V2rayQuic {
+                instances.push(Box::new(V2rayQuicInbound {
+                    tag: inbound.tag().to_owned(),
+                    address,
                     socket,
                     tls: loaded,
-                    config: inbound.clone(),
+                    config: Arc::new(inbound.clone()),
                     vmess,
-                });
+                }));
                 continue;
             }
             // mKCP 只占用 UDP：KCP 会话之上再按需套 TLS，随后复用协议入站处理。
-            if let Some(kcp) = match inbound {
-                Inbound::VlessKcp { kcp, .. }
-                | Inbound::VmessKcp { kcp, .. }
-                | Inbound::TrojanKcp { kcp, .. } => Some(kcp),
-                _ => None,
-            } {
+            #[cfg(feature = "transport-kcp")]
+            if let Some(InboundTransport::Kcp(kcp)) = &inbound.transport {
                 let prepared = transport::kcp::prepare(kcp)?;
                 let tls = match inbound.tls_paths() {
                     Some((certificate, private_key)) => {
@@ -637,53 +744,28 @@ impl Server {
                 })?;
                 let address = socket.local_addr()?;
                 addresses.insert(inbound.tag().to_owned(), address);
-                udp_listeners.push(UdpListener::Kcp {
+                instances.push(Box::new(KcpInbound {
+                    tag: inbound.tag().to_owned(),
+                    address,
                     socket,
                     prepared,
                     tls,
-                    config: inbound.clone(),
+                    config: Arc::new(inbound.clone()),
                     vmess,
-                });
+                }));
                 continue;
             }
             let tls = if let Some((certificate, private_key)) = inbound.tls_paths() {
-                let alpn = if matches!(
-                    inbound,
-                    Inbound::VlessWs { .. } | Inbound::VmessWs { .. } | Inbound::TrojanWs { .. }
-                ) {
-                    // 此入口只提供 HTTP/1.1 Upgrade，不借 ALPN 声称 HTTP/2 WebSocket。
-                    vec![b"http/1.1".to_vec()]
-                } else if matches!(
-                    inbound,
-                    Inbound::VlessGrpc { .. }
-                        | Inbound::VmessGrpc { .. }
-                        | Inbound::TrojanGrpc { .. }
-                ) {
-                    // gRPC 承载的 TLS 只提供 h2；运行时仍要求实际协商到 h2。
-                    vec![b"h2".to_vec()]
-                } else if matches!(
-                    inbound,
-                    Inbound::VlessHttpUpgrade { .. }
-                        | Inbound::VmessHttpUpgrade { .. }
-                        | Inbound::TrojanHttpUpgrade { .. }
-                ) {
-                    // HTTPUpgrade 只使用 HTTP/1.1 Upgrade。
-                    vec![b"http/1.1".to_vec()]
-                } else if matches!(
-                    inbound,
-                    Inbound::VlessXhttp { .. }
-                        | Inbound::VmessXhttp { .. }
-                        | Inbound::TrojanXhttp { .. }
-                        | Inbound::VlessHttp { .. }
-                        | Inbound::VmessHttp { .. }
-                        | Inbound::TrojanHttp { .. }
-                        | Inbound::Http { .. }
-                        | Inbound::Naive { .. }
-                ) {
-                    // XHTTP 与 V2Ray HTTP 传输同时接受 HTTP/2 与 HTTP/1.1；h2 优先。
-                    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-                } else {
-                    Vec::new()
+                let alpn = match (&inbound.spec, &inbound.transport) {
+                    (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_))) => {
+                        vec![b"http/1.1".to_vec()]
+                    }
+                    (_, Some(InboundTransport::Grpc(_))) => vec![b"h2".to_vec()],
+                    (_, Some(InboundTransport::Xhttp(_) | InboundTransport::Http(_)))
+                    | (InboundSpec::Http(_) | InboundSpec::Naive(_), _) => {
+                        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+                    }
+                    _ => Vec::new(),
                 };
                 let server_tls = tls::ServerTls::new(tls::load(certificate, private_key)?, alpn);
                 cert_reloads.push((
@@ -695,11 +777,14 @@ impl Server {
             } else {
                 None
             };
-            let paired_udp = matches!(
-                inbound,
-                Inbound::Shadowsocks { .. } | Inbound::Naive { h3: true, .. }
-            ) || matches!(inbound, Inbound::DokodemoDoor { network, .. }
-                    if crate::config::dokodemo_networks(network).is_some_and(|(_, udp)| udp));
+            let paired_udp = matches!(inbound.spec, InboundSpec::Shadowsocks(_))
+                || matches!(&inbound.spec, InboundSpec::Naive(naive) if naive.h3)
+                || matches!(
+                    &inbound.spec,
+                    InboundSpec::DokodemoDoor(dokodemo)
+                        if crate::config::dokodemo_networks(&dokodemo.network)
+                            .is_some_and(|(_, udp)| udp)
+                );
             let (socket, mut bound_udp) = if paired_udp {
                 let (tcp, udp) = bind_tcp_udp(inbound.listen()).await.map_err(|error| {
                     anyhow::anyhow!(
@@ -720,33 +805,34 @@ impl Server {
             let address = socket.local_addr()?;
             // 同一 Naive 入口的 TCP/TLS 与 QUIC 共用握手预算。
             let handshakes = Arc::new(Semaphore::new(config.limits.max_handshakes));
-            if let Inbound::Naive {
-                h3: true,
-                certificate,
-                private_key,
-                ..
-            } = inbound
+            #[cfg(feature = "naive")]
+            if let InboundSpec::Naive(naive) = &inbound.spec
+                && naive.h3
             {
+                let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
+                    anyhow::anyhow!("入口 {} Naive H3 缺少 TLS 证书", inbound.tag)
+                })?;
                 let udp = bound_udp
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("Naive H3 UDP未联合准备"))?;
-                udp_listeners.push(UdpListener::NaiveH3 {
+                instances.push(Box::new(NaiveH3Inbound {
+                    tag: inbound.tag.clone(),
+                    address,
                     socket: udp,
                     tls: tls::load(certificate, private_key)?,
-                    config: inbound.clone(),
+                    config: Arc::new(inbound.clone()),
                     handshakes: handshakes.clone(),
-                });
+                }));
             }
-            let shadowsocks = if let Inbound::Shadowsocks {
-                method,
-                password,
-                users,
-                ..
-            } = inbound
-            {
-                let keys =
-                    crate::config::prepare_shadowsocks(*method, password, users.as_deref(), index)?;
-                if method.is_2022() {
+            #[cfg(feature = "shadowsocks")]
+            let shadowsocks = if let InboundSpec::Shadowsocks(ss) = &inbound.spec {
+                let keys = crate::config::prepare_shadowsocks(
+                    ss.method,
+                    &ss.password,
+                    ss.users.as_deref(),
+                    index,
+                )?;
+                if ss.method.is_2022() {
                     let probe = probe().map_err(|error| {
                         anyhow::anyhow!(
                             "入口 {} 双栈UDP能力不可用: {:?}",
@@ -759,124 +845,40 @@ impl Server {
                 let udp = bound_udp
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("Shadowsocks UDP未联合准备"))?;
-                udp::shadowsocks::prepare_buffers(&udp).map_err(|error| {
+                crate::util::prepare_udp_buffers(&udp).map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP缓冲准备失败: {:?}", inbound.tag(), error.kind())
                 })?;
-                Some(ShadowsocksListener {
-                    prepared: Arc::new(shadowsocks::Prepared {
-                        keys,
-                        inbound: index,
-                        replay: replay.clone(),
-                    }),
-                    udp,
-                })
+                let prepared = Arc::new(shadowsocks::Prepared {
+                    keys,
+                    inbound: index,
+                    replay: replay.clone(),
+                });
+                instances.push(Box::new(ShadowsocksUdpInbound {
+                    tag: inbound.tag.clone(),
+                    address,
+                    socket: udp,
+                    prepared: prepared.clone(),
+                }));
+                Some(prepared)
             } else {
                 None
             };
+            #[cfg(feature = "vmess")]
             let vmess = prepare_vmess(inbound, vmess_replay.clone())?;
-            if let Some(reality) = inbound.reality() {
-                let imported = reality.prepare()?;
-                reality_windows
-                    .entry(imported.public_key)
-                    .and_modify(|window| *window = (*window).max(reality.max_time_diff_ms))
-                    .or_insert(reality.max_time_diff_ms);
-                // 记录的是**即将 push 进 `listeners` 的下标**，不是入口枚举的
-                // 下标。NW3/WireGuard 等入口在到达这里之前就 `continue` 了，
-                // 用全入口下标会在稍后索引 `listeners` 时越界（实测
-                // `NW3 + REALITY` 的合法配置 `check` 通过、`run` panic）。
-                reality_pending.push((listeners.len(), reality.clone(), imported));
-            }
-            let xhttp = match inbound {
-                Inbound::VlessXhttp { xhttp, .. }
-                | Inbound::VmessXhttp { xhttp, .. }
-                | Inbound::TrojanXhttp { xhttp, .. } => Some(crate::transport::xhttp::Pool::new(
+            #[cfg(feature = "transport-http")]
+            let xhttp = match &inbound.transport {
+                Some(InboundTransport::Xhttp(xhttp)) => Some(crate::transport::xhttp::Pool::new(
                     xhttp,
                     &config.limits,
-                    context.xhttp_bytes.clone(),
+                    context.budget(
+                        forward::XHTTP_BYTES_BUDGET,
+                        config.limits.xhttp_buffer_bytes,
+                    ),
                     context.stats.clone(),
                 )),
                 _ => None,
             };
-            let snell = if let Inbound::Snell {
-                psk,
-                version,
-                users,
-                mode,
-                obfs_mode,
-                ..
-            } = inbound
-            {
-                let snell_mode = if *version == 6 {
-                    match mode.as_deref() {
-                        None | Some("default") => crate::protocol::snell::Mode::Default,
-                        Some("unshaped") => crate::protocol::snell::Mode::Unshaped,
-                        Some("unsafe-raw") => crate::protocol::snell::Mode::UnsafeRaw,
-                        _ => return Err(anyhow::anyhow!("Snell v6 mode 无效")),
-                    }
-                } else {
-                    crate::protocol::snell::Mode::Shaped
-                };
-                Some(Arc::new(
-                    crate::protocol::snell::Prepared::new(
-                        psk.0.clone().into_bytes(),
-                        users
-                            .iter()
-                            .map(|user| crate::protocol::snell::SnellUser {
-                                name: user.name.clone(),
-                                user_key: user.userkey.0.clone().into_bytes(),
-                            })
-                            .collect(),
-                        *version,
-                        snell_mode,
-                        config.limits.max_replay_entries,
-                    )
-                    .and_then(|prepared| prepared.with_obfs(obfs_mode.as_deref()))
-                    .map_err(|error| {
-                        anyhow::anyhow!("入口 {} Snell 配置无效: {error}", inbound.tag())
-                    })?,
-                ))
-            } else {
-                None
-            };
-            let shadowtls = if let Inbound::ShadowTls {
-                tag,
-                users,
-                handshake,
-                handshake_for_server_name,
-                strict_mode,
-                wildcard_sni,
-                ..
-            } = inbound
-            {
-                let mut server_targets = Vec::with_capacity(handshake_for_server_name.len());
-                for (name, target) in handshake_for_server_name {
-                    server_targets.push((name.clone(), target.target()?));
-                }
-                let wildcard = match wildcard_sni {
-                    None => crate::transport::shadowtls::WildcardSni::Off,
-                    Some(crate::config::ShadowTlsWildcardSni::Authed) => {
-                        crate::transport::shadowtls::WildcardSni::Authed
-                    }
-                    Some(crate::config::ShadowTlsWildcardSni::All) => {
-                        crate::transport::shadowtls::WildcardSni::All
-                    }
-                };
-                Some(Arc::new(
-                    crate::transport::shadowtls::Prepared::new(
-                        tag.clone(),
-                        users,
-                        handshake.target()?,
-                        server_targets,
-                        *strict_mode,
-                        wildcard,
-                    )
-                    .map_err(|error| {
-                        anyhow::anyhow!("入口 {} ShadowTLS 配置无效: {error}", inbound.tag())
-                    })?,
-                ))
-            } else {
-                None
-            };
+            #[cfg(feature = "vless")]
             let vless_encryption = if let Some(value) = inbound.decryption() {
                 match crate::config::vless_encryption::parse(value)? {
                     Some(decryption) => Some(Arc::new(
@@ -896,85 +898,403 @@ impl Server {
             } else {
                 None
             };
-            if let Inbound::DokodemoDoor { network, .. } = inbound
-                && crate::config::dokodemo_networks(network).is_some_and(|(_, udp)| udp)
+            if let Some(reality) = inbound.reality() {
+                let imported = reality.prepare()?;
+                reality_windows
+                    .entry(imported.public_key)
+                    .and_modify(|window| *window = (*window).max(reality.max_time_diff_ms))
+                    .or_insert(reality.max_time_diff_ms);
+                addresses.insert(inbound.tag().to_owned(), address);
+                reality_pending.push(RealityPending {
+                    socket,
+                    address,
+                    config: Arc::new(inbound.clone()),
+                    handshakes,
+                    #[cfg(feature = "vmess")]
+                    vmess,
+                    #[cfg(feature = "transport-http")]
+                    xhttp,
+                    reality: reality.clone(),
+                    imported,
+                });
+                continue;
+            }
+            #[cfg(feature = "shadowtls")]
+            if let InboundSpec::ShadowTls(stls) = &inbound.spec {
+                let mut server_targets = Vec::with_capacity(stls.handshake_for_server_name.len());
+                for (name, target) in &stls.handshake_for_server_name {
+                    server_targets.push((name.clone(), target.target()?));
+                }
+                let wildcard = match stls.wildcard_sni {
+                    None => crate::transport::shadowtls::WildcardSni::Off,
+                    Some(crate::config::ShadowTlsWildcardSni::Authed) => {
+                        crate::transport::shadowtls::WildcardSni::Authed
+                    }
+                    Some(crate::config::ShadowTlsWildcardSni::All) => {
+                        crate::transport::shadowtls::WildcardSni::All
+                    }
+                };
+                let prepared = Arc::new(
+                    crate::transport::shadowtls::Prepared::new(
+                        inbound.tag.clone(),
+                        &stls.users,
+                        stls.handshake.target()?,
+                        server_targets,
+                        stls.strict_mode,
+                        wildcard,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("入口 {} ShadowTLS 配置无效: {error}", inbound.tag())
+                    })?,
+                );
+                addresses.insert(inbound.tag().to_owned(), address);
+                shadowtls_pending.push(ShadowTlsPending {
+                    socket,
+                    address,
+                    tag: inbound.tag.clone(),
+                    handshakes,
+                    prepared,
+                    detour_tag: stls.detour.clone(),
+                });
+                continue;
+            }
+            if let InboundSpec::DokodemoDoor(dokodemo) = &inbound.spec
+                && crate::config::dokodemo_networks(&dokodemo.network).is_some_and(|(_, udp)| udp)
             {
-                // 与 TCP 复用同一监听端口（包括 :0 解析出的实际端口）。
                 let socket = bound_udp
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("Dokodemo UDP未联合准备"))?;
-                udp_listeners.push(UdpListener::Dokodemo {
+                instances.push(Box::new(DokodemoUdpInbound {
+                    tag: inbound.tag.clone(),
+                    address,
                     socket,
-                    config: inbound.clone(),
-                });
+                    config: Arc::new(inbound.clone()),
+                }));
             }
+            #[cfg(feature = "snell")]
+            let snell = if let InboundSpec::Snell(snell) = &inbound.spec {
+                let snell_mode = if snell.version == 6 {
+                    match snell.mode.as_deref() {
+                        None | Some("default") => crate::protocol::snell::Mode::Default,
+                        Some("unshaped") => crate::protocol::snell::Mode::Unshaped,
+                        Some("unsafe-raw") => crate::protocol::snell::Mode::UnsafeRaw,
+                        _ => return Err(anyhow::anyhow!("Snell v6 mode 无效")),
+                    }
+                } else {
+                    crate::protocol::snell::Mode::Shaped
+                };
+                Some(Arc::new(
+                    crate::protocol::snell::Prepared::new(
+                        snell.psk.0.clone().into_bytes(),
+                        snell
+                            .users
+                            .iter()
+                            .map(|user| crate::protocol::snell::SnellUser {
+                                name: user.name.clone(),
+                                user_key: user.userkey.0.clone().into_bytes(),
+                            })
+                            .collect(),
+                        snell.version,
+                        snell_mode,
+                        config.limits.max_replay_entries,
+                    )
+                    .and_then(|prepared| prepared.with_obfs(snell.obfs_mode.as_deref()))
+                    .map_err(|error| {
+                        anyhow::anyhow!("入口 {} Snell 配置无效: {error}", inbound.tag())
+                    })?,
+                ))
+            } else {
+                None
+            };
+            let inbound_arc = Arc::new(inbound.clone());
+            #[cfg(feature = "transport-http")]
+            let security = tls
+                .as_ref()
+                .filter(|_| uses_security(inbound))
+                .map(|tls| tls::InboundSecurity::Tls(tls.clone()));
+            let detour: Option<Arc<dyn crate::plugin::StreamHandler>> =
+                if inbound.transport.is_none() {
+                    match &inbound.spec {
+                        #[cfg(feature = "shadowsocks")]
+                        InboundSpec::Shadowsocks(_) => shadowsocks.as_ref().map(|prepared| {
+                            Arc::new(ShadowsocksStreamHandler {
+                                tag: inbound.tag.clone(),
+                                prepared: prepared.clone(),
+                            }) as Arc<dyn crate::plugin::StreamHandler>
+                        }),
+                        #[cfg(feature = "snell")]
+                        InboundSpec::Snell(_) => snell.as_ref().map(|prepared| {
+                            Arc::new(SnellStreamHandler {
+                                tag: inbound.tag.clone(),
+                                prepared: prepared.clone(),
+                            }) as Arc<dyn crate::plugin::StreamHandler>
+                        }),
+                        InboundSpec::Socks5(v) => Some(Arc::new(Socks5StreamHandler {
+                            tag: inbound.tag.clone(),
+                            users: v.users.clone(),
+                        })),
+                        InboundSpec::Http(v) => Some(Arc::new(HttpStreamHandler {
+                            tag: inbound.tag.clone(),
+                            users: v.users.clone(),
+                        })),
+                        InboundSpec::Mixed(v) => Some(Arc::new(MixedStreamHandler {
+                            tag: inbound.tag.clone(),
+                            users: v.users.clone(),
+                        })),
+                        #[cfg(feature = "vmess")]
+                        InboundSpec::Vmess(_) if tls.is_none() => vmess.as_ref().map(|prepared| {
+                            Arc::new(PlainVmessStreamHandler {
+                                tag: inbound.tag.clone(),
+                                prepared: prepared.clone(),
+                            }) as Arc<dyn crate::plugin::StreamHandler>
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            let handler: Arc<dyn crate::plugin::TcpHandler> =
+                match (&inbound.spec, &inbound.transport) {
+                    #[cfg(feature = "transport-http")]
+                    (_, Some(InboundTransport::Grpc(_))) => Arc::new(GrpcTcpHandler {
+                        config: inbound_arc.clone(),
+                        security,
+                        vmess,
+                    }),
+                    #[cfg(feature = "naive")]
+                    (InboundSpec::Naive(_), _) => Arc::new(NaiveTcpHandler {
+                        config: inbound_arc.clone(),
+                        tls,
+                    }),
+                    #[cfg(feature = "anytls")]
+                    (InboundSpec::AnyTls(_), _) => Arc::new(AnyTlsTcpHandler {
+                        config: inbound_arc.clone(),
+                        tls,
+                    }),
+                    #[cfg(feature = "transport-http")]
+                    (_, Some(InboundTransport::HttpUpgrade(_))) => {
+                        Arc::new(HttpUpgradeTcpHandler {
+                            config: inbound_arc.clone(),
+                            security,
+                            vmess,
+                        })
+                    }
+                    (InboundSpec::DokodemoDoor(_), _) => Arc::new(DokodemoTcpHandler {
+                        config: inbound_arc.clone(),
+                    }),
+                    #[cfg(feature = "transport-http")]
+                    (_, Some(InboundTransport::Http(_))) => Arc::new(V2rayHttpTcpHandler {
+                        config: inbound_arc.clone(),
+                        tls,
+                        vmess,
+                    }),
+                    #[cfg(feature = "transport-http")]
+                    (_, Some(InboundTransport::Xhttp(_))) => Arc::new(XhttpTcpHandler {
+                        config: inbound_arc.clone(),
+                        security,
+                        vmess,
+                        pool: xhttp.ok_or_else(|| anyhow::anyhow!("XHTTP 会话表未准备"))?,
+                    }),
+                    #[cfg(feature = "transport-http")]
+                    (_, Some(InboundTransport::Ws(_))) => Arc::new(WsTcpHandler {
+                        config: inbound_arc.clone(),
+                        security,
+                        vmess,
+                    }),
+                    #[cfg(feature = "snell")]
+                    (InboundSpec::Snell(_), _) => Arc::new(SnellTcpHandler {
+                        tag: inbound.tag.clone(),
+                        prepared: snell.ok_or_else(|| anyhow::anyhow!("Snell 状态未准备"))?,
+                    }),
+                    #[cfg(feature = "vmess")]
+                    (InboundSpec::Vmess(_), None) => Arc::new(VmessTcpHandler {
+                        tag: inbound.tag.clone(),
+                        tls,
+                        vmess: vmess.ok_or_else(|| anyhow::anyhow!("VMess 状态未准备"))?,
+                    }),
+                    (InboundSpec::Socks5(s), None) => Arc::new(Socks5TcpHandler {
+                        tag: inbound.tag.clone(),
+                        users: s.users.clone(),
+                    }),
+                    (InboundSpec::Http(h), None) => Arc::new(HttpTcpHandler {
+                        tag: inbound.tag.clone(),
+                        users: h.users.clone(),
+                        tls,
+                    }),
+                    (InboundSpec::Mixed(m), None) => Arc::new(MixedTcpHandler {
+                        tag: inbound.tag.clone(),
+                        users: m.users.clone(),
+                        tls,
+                    }),
+                    #[cfg(feature = "shadowsocks")]
+                    (InboundSpec::Shadowsocks(_), None) => Arc::new(ShadowsocksTcpHandler {
+                        tag: inbound.tag.clone(),
+                        prepared: shadowsocks
+                            .ok_or_else(|| anyhow::anyhow!("Shadowsocks 状态未准备"))?,
+                    }),
+                    #[cfg(feature = "trojan")]
+                    (InboundSpec::Trojan(t), None) => Arc::new(TrojanTcpHandler {
+                        tag: inbound.tag.clone(),
+                        users: t.users.clone(),
+                        fallbacks: t.fallbacks.clone(),
+                        tls: tls.ok_or_else(|| anyhow::anyhow!("Trojan 缺少 TLS 配置"))?,
+                    }),
+                    #[cfg(feature = "vless")]
+                    (InboundSpec::Vless(v), None) => Arc::new(VlessTcpHandler {
+                        tag: inbound.tag.clone(),
+                        users: v.users.clone(),
+                        xudp: v.xudp,
+                        fallbacks: v.fallbacks.clone(),
+                        tls,
+                        vless_encryption,
+                    }),
+                    _ => anyhow::bail!("入站 {} 缺少受支持的 TCP 处理器", inbound.tag()),
+                };
             addresses.insert(inbound.tag().to_owned(), address);
-            listeners.push(Listener {
+            let instance = TcpInbound {
+                tag: inbound.tag.clone(),
+                address,
                 socket,
-                config: Arc::new(inbound.clone()),
-                tls: tls.clone(),
-                security: tls
-                    .as_ref()
-                    .filter(|_| uses_security(inbound))
-                    .map(|tls| tls::InboundSecurity::Tls(tls.clone())),
                 handshakes,
                 per_ip_handshakes: config.limits.per_ip_handshakes,
                 max_handshakes: config.limits.max_handshakes,
-                shadowsocks,
-                prepared: None,
-                snell,
-                vmess,
-                reality: None,
-                xhttp,
-                shadowtls,
-                vless_encryption,
-                detour: None,
-            });
+                route_classified: is_route_classified(inbound),
+                handler,
+                detour,
+            };
+            if let Some(detour) = instance.as_detour() {
+                detours.insert(instance.tag().to_owned(), detour);
+            }
+            instances.push(Box::new(instance));
         }
-        let bound: Arc<[SocketAddr]> = addresses.values().copied().collect::<Vec<_>>().into();
-        for (index, reality, imported) in reality_pending {
-            let window = reality_windows[&imported.public_key];
-            let prepared = Arc::new(tls::reality::Prepared::new(
-                reality.clone(),
-                imported,
-                reality_replay.clone(),
-                Duration::from_millis(2 * window + 1000),
-                bound.clone(),
-                reality_alpn(&listeners[index].config),
-            )?);
-            listeners[index].reality = Some(prepared.clone());
-            if uses_security(&listeners[index].config) {
-                listeners[index].security = Some(tls::InboundSecurity::Reality(prepared));
+        #[cfg(not(any(
+            feature = "vless",
+            feature = "vmess",
+            feature = "trojan",
+            feature = "transport-http"
+        )))]
+        if let Some(pending) = reality_pending.into_iter().next() {
+            anyhow::bail!(
+                "REALITY 入站 {} 缺少受支持的 TCP 处理器",
+                pending.config.tag()
+            );
+        }
+        #[cfg(any(
+            feature = "vless",
+            feature = "vmess",
+            feature = "trojan",
+            feature = "transport-http"
+        ))]
+        {
+            let bound: Arc<[SocketAddr]> = addresses.values().copied().collect::<Vec<_>>().into();
+            for pending in reality_pending {
+                let window = reality_windows[&pending.imported.public_key];
+                let prepared = Arc::new(tls::reality::Prepared::new(
+                    pending.reality,
+                    pending.imported,
+                    reality_replay.clone(),
+                    Duration::from_millis(2 * window + 1000),
+                    bound.clone(),
+                    reality_alpn(&pending.config),
+                )?);
+                #[cfg(feature = "transport-http")]
+                let security = uses_security(&pending.config)
+                    .then(|| tls::InboundSecurity::Reality(prepared.clone()));
+                let handler: Arc<dyn crate::plugin::TcpHandler> =
+                    match (&pending.config.spec, &pending.config.transport) {
+                        #[cfg(feature = "transport-http")]
+                        (_, Some(InboundTransport::Grpc(_))) => Arc::new(GrpcTcpHandler {
+                            config: pending.config.clone(),
+                            security,
+                            vmess: pending.vmess,
+                        }),
+                        #[cfg(feature = "transport-http")]
+                        (_, Some(InboundTransport::HttpUpgrade(_))) => {
+                            Arc::new(HttpUpgradeTcpHandler {
+                                config: pending.config.clone(),
+                                security,
+                                vmess: pending.vmess,
+                            })
+                        }
+                        #[cfg(feature = "transport-http")]
+                        (_, Some(InboundTransport::Xhttp(_))) => Arc::new(XhttpTcpHandler {
+                            config: pending.config.clone(),
+                            security,
+                            vmess: pending.vmess,
+                            pool: pending
+                                .xhttp
+                                .ok_or_else(|| anyhow::anyhow!("XHTTP 会话表未准备"))?,
+                        }),
+                        #[cfg(feature = "transport-http")]
+                        (_, Some(InboundTransport::Ws(_))) => Arc::new(WsTcpHandler {
+                            config: pending.config.clone(),
+                            security,
+                            vmess: pending.vmess,
+                        }),
+                        #[cfg(feature = "vmess")]
+                        (InboundSpec::Vmess(_), None) => Arc::new(VmessRealityTcpHandler {
+                            tag: pending.config.tag.clone(),
+                            vmess: pending
+                                .vmess
+                                .ok_or_else(|| anyhow::anyhow!("VMess 状态未准备"))?,
+                            reality: prepared,
+                        }),
+                        #[cfg(feature = "trojan")]
+                        (InboundSpec::Trojan(t), None) => Arc::new(TrojanRealityTcpHandler {
+                            tag: pending.config.tag.clone(),
+                            users: t.users.clone(),
+                            reality: prepared,
+                        }),
+                        #[cfg(feature = "vless")]
+                        (InboundSpec::Vless(v), None) => Arc::new(VlessRealityTcpHandler {
+                            tag: pending.config.tag.clone(),
+                            users: v.users.clone(),
+                            xudp: v.xudp,
+                            reality: prepared,
+                        }),
+                        _ => anyhow::bail!(
+                            "REALITY 入站 {} 缺少受支持的 TCP 处理器",
+                            pending.config.tag()
+                        ),
+                    };
+                instances.push(Box::new(TcpInbound {
+                    tag: pending.config.tag.clone(),
+                    address: pending.address,
+                    socket: pending.socket,
+                    handshakes: pending.handshakes,
+                    per_ip_handshakes: config.limits.per_ip_handshakes,
+                    max_handshakes: config.limits.max_handshakes,
+                    route_classified: is_route_classified(&pending.config),
+                    handler,
+                    detour: None,
+                }));
             }
         }
         // ShadowTLS 的 detour 目标在同一次绑定完成后解析，避免入口顺序依赖。
-        let shadowtls_detours: Vec<usize> = listeners
-            .iter()
-            .enumerate()
-            .filter(|(_, listener)| matches!(&*listener.config, Inbound::ShadowTls { .. }))
-            .map(|(index, _)| index)
-            .collect();
-        for index in shadowtls_detours {
-            let detour_tag = match &*listeners[index].config {
-                Inbound::ShadowTls { detour, .. } => detour.clone(),
-                _ => unreachable!("仅处理 ShadowTLS 入口"),
-            };
-            let resolved = {
-                let target = listeners
-                    .iter()
-                    .find(|listener| listener.config.tag() == detour_tag)
-                    .ok_or_else(|| anyhow::anyhow!("ShadowTLS detour 目标未绑定"))?;
-                Detour::from_listener(target).ok_or_else(|| {
-                    anyhow::anyhow!("ShadowTLS detour 目标 {detour_tag} 不是受支持的明文入站")
-                })?
-            };
-            listeners[index].detour = Some(resolved);
+        #[cfg(feature = "shadowtls")]
+        for pending in shadowtls_pending {
+            let detour = detours.get(&pending.detour_tag).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ShadowTLS detour 目标 {} 不是受支持的明文入站",
+                    pending.detour_tag
+                )
+            })?;
+            instances.push(Box::new(TcpInbound {
+                tag: pending.tag,
+                address: pending.address,
+                socket: pending.socket,
+                handshakes: pending.handshakes,
+                per_ip_handshakes: config.limits.per_ip_handshakes,
+                max_handshakes: config.limits.max_handshakes,
+                route_classified: true,
+                handler: Arc::new(ShadowTlsTcpHandler {
+                    prepared: pending.prepared,
+                    detour,
+                }),
+                detour: None,
+            }));
         }
-        let nw3_egress = if config.nw3_egress.is_some() {
-            Some(transport::nw3::prepare_egress(&config)?)
-        } else {
-            None
-        };
+        let services = services::prepare_services(&config, &context)?;
         let (api, api_address) = match &config.api {
             Some(api) => {
                 let listener = TcpListener::bind(api.listen)
@@ -985,19 +1305,13 @@ impl Server {
             }
             None => (None, None),
         };
-        // Shadowsocks 入口始终额外绑定 UDP；其长期任务持有启动时 Context，
-        // 因此必须与其它 UDP 入口一样阻止原地热替换。
-        // NW3 Egress 不读取该 Context，未变化时可由 reload_fingerprint 判定并热替换。
-        let has_udp_listeners = !udp_listeners.is_empty()
-            || !portals.is_empty()
-            || listeners
-                .iter()
-                .any(|listener| listener.shadowsocks.is_some());
+        let has_udp_listeners = instances
+            .iter()
+            .any(|instance| instance.blocks_hot_reload())
+            || services.iter().any(|service| !service.allows_hot_reload());
         Ok(Self {
-            listeners,
-            udp: udp_listeners,
-            portals,
-            nw3_egress,
+            inbounds: instances,
+            services,
             api,
             api_address,
             context,
@@ -1037,6 +1351,14 @@ impl Server {
         self
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn handshakes(&self, index: usize) -> Arc<Semaphore> {
+        self.inbounds[index]
+            .handshakes()
+            .expect("测试入口应为 TCP 入站")
+    }
+
     pub fn local_addr(&self, tag: &str) -> Option<SocketAddr> {
         self.addresses.get(tag).copied()
     }
@@ -1063,14 +1385,17 @@ impl Server {
         let force = CancellationToken::new();
         let probe_token = crate::sync::locked(&self.probe_stop).clone();
         self.context.spawn_urltest_probes(probe_token.clone());
-        for (tag, proxy, reconnect) in self.context.reverse_bridges().iter().cloned() {
-            let context = self.context.clone();
-            let stop = stop.clone();
-            let force = force.clone();
-            tasks.spawn(async move {
-                crate::reverse::bridge_loop(context, tag, proxy, reconnect, stop, force).await;
-                Ok(())
-            });
+        let run_ctx = crate::plugin::InboundRunContext {
+            context: self.context.clone(),
+            shared: self.shared.clone(),
+            slots,
+            grpc_slots,
+            stop: stop.clone(),
+            force: force.clone(),
+        };
+        for service in self.services {
+            tracing::debug!(event = "service_starting", service = service.tag());
+            tasks.spawn(service.run(self.context.clone(), stop.clone(), force.clone()));
         }
         if let Some((listener, api)) = self.api {
             tasks.spawn(crate::admin::serve(
@@ -1083,210 +1408,13 @@ impl Server {
                 force.clone(),
             ));
         }
-        for udp in self.udp {
-            match udp {
-                UdpListener::Hysteria2 {
-                    socket,
-                    tls,
-                    options,
-                } => {
-                    tasks.spawn(crate::transport::hysteria2::serve(
-                        socket,
-                        tls,
-                        options,
-                        self.context.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::Tuic { socket, prepared } => {
-                    tasks.spawn(crate::transport::tuic::serve(
-                        socket,
-                        prepared,
-                        self.context.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::XhttpH3 {
-                    socket,
-                    tls,
-                    config,
-                    vmess,
-                    pool,
-                } => {
-                    tasks.spawn(crate::transport::xhttp::serve_quic(
-                        socket,
-                        tls,
-                        Arc::new(config),
-                        vmess,
-                        self.context.clone(),
-                        pool,
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::Kcp {
-                    socket,
-                    prepared,
-                    tls,
-                    config,
-                    vmess,
-                } => {
-                    tasks.spawn(crate::transport::kcp::serve(
-                        socket,
-                        prepared,
-                        tls,
-                        Arc::new(config),
-                        vmess,
-                        self.context.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::V2rayQuic {
-                    socket,
-                    tls,
-                    config,
-                    vmess,
-                } => {
-                    tasks.spawn(crate::transport::v2ray_quic::serve(
-                        socket,
-                        tls,
-                        Arc::new(config),
-                        vmess,
-                        self.context.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::Dokodemo { socket, config } => {
-                    tasks.spawn(crate::transport::dokodemo::serve_udp(
-                        socket,
-                        Arc::new(config),
-                        self.context.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::NaiveH3 {
-                    socket,
-                    tls,
-                    config,
-                    handshakes,
-                } => {
-                    tasks.spawn(crate::transport::naive_h3::serve(
-                        socket,
-                        tls,
-                        Arc::new(config),
-                        self.context.clone(),
-                        slots.clone(),
-                        handshakes,
-                        grpc_slots.clone(),
-                        stop.clone(),
-                        force.clone(),
-                    ));
-                }
-                UdpListener::Wireguard { tag, server } => {
-                    let initial = server.stats();
-                    tracing::info!(
-                        event = "inbound_ready",
-                        inbound = tag,
-                        rx = initial.received_datagrams,
-                        tx = initial.sent_datagrams,
-                        queued = initial.queued_datagrams
-                    );
-                    let stop = stop.clone();
-                    let force = force.clone();
-                    // WireGuard 的认证失败要能出现在 /metrics 上。
-                    // 它在 bind 阶段就构造完毕，那时全局 Stats 还没创建，
-                    // 所以在这里周期采样两个认证计数的增量并入全局 rejected。
-                    // 细分（invalid_packets / unknown_peers）仍保留在
-                    // WireguardServerStats 里。
-                    let sampler = server.clone();
-                    let global = self.context.stats.clone();
-                    let interval = Duration::from_millis(self.context.limits.stats_interval_ms);
-                    let sampler_stop = stop.clone();
-                    tasks.spawn(async move {
-                        let mut last = sampler.stats();
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = sampler_stop.cancelled() => return Ok(()),
-                                _ = tokio::time::sleep(interval) => {}
-                            }
-                            let now = sampler.stats();
-                            let auth = (now.invalid_packets + now.unknown_peers)
-                                .saturating_sub(last.invalid_packets + last.unknown_peers);
-                            global.reject_many(auth);
-                            last = now;
-                        }
-                    });
-                    tasks.spawn(async move {
-                        let driver = server.clone().run();
-                        tokio::pin!(driver);
-                        tokio::select! {
-                            biased;
-                            result = &mut driver => result,
-                            _ = stop.cancelled() => {
-                                server.shutdown();
-                                driver.await
-                            }
-                            _ = force.cancelled() => {
-                                server.shutdown();
-                                driver.await
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        for (tag, portal) in self.portals {
-            tracing::info!(event = "inbound_ready", inbound = tag);
-            let stop = stop.clone();
-            let force = force.clone();
-            tasks.spawn(async move {
-                // 强制关闭阶段直接丢弃 Portal future，其内部 JoinSet 随之中止子任务。
-                tokio::select! {
-                    result = transport::nw3::serve(portal, stop) => result,
-                    _ = force.cancelled() => Ok(()),
-                }
-            });
-        }
-        if let Some((tag, egress)) = self.nw3_egress {
-            tracing::info!(event = "nw3_egress_ready", service = tag);
-            let stop = stop.clone();
-            let force = force.clone();
-            tasks.spawn(async move {
-                tokio::select! {
-                    result = transport::nw3::serve_egress(egress, stop) => result,
-                    _ = force.cancelled() => Ok(()),
-                }
-            });
-        }
-        for mut listener in self.listeners {
-            if let Some(native) = listener.shadowsocks.take() {
-                let prepared = native.prepared;
-                tasks.spawn(udp::shadowsocks::serve(
-                    native.udp,
-                    prepared.clone(),
-                    self.context.clone(),
-                    listener.config.tag().to_owned(),
-                    stop.clone(),
-                    force.clone(),
-                ));
-                // UDP所有权已经移到受同一屏障管理的任务，TCP仅保留共享协议状态。
-                listener.prepared = Some(prepared);
-            }
-            tracing::info!(event = "inbound_ready", inbound = listener.config.tag());
-            tasks.spawn(accept_loop(
-                listener,
-                self.shared.clone(),
-                slots.clone(),
-                grpc_slots.clone(),
-                stop.clone(),
-                force.clone(),
-            ));
+        for inbound in self.inbounds {
+            tracing::debug!(
+                event = "inbound_starting",
+                inbound = inbound.tag(),
+                address = ?inbound.local_addr()
+            );
+            tasks.spawn(inbound.run(run_ctx.clone()));
         }
         tracing::info!(event = "ready", listeners = self.addresses.len());
         // 启动就绪才提交待定终态：把「取得 socket」报成「已启动」会让面板
@@ -1347,6 +1475,7 @@ impl Server {
         }
         // GlobalID 宽限期关联属于本实例，停机时必须主动释放，否则其映射
         // 任务会阻塞下面的子任务等待，最长可达宽限期。
+        #[cfg(any(feature = "vless", feature = "vmess"))]
         crate::mux::release_instance(&self.context);
         // 关闭出站池的等待/空闲资源，不能让children屏障等到协议空闲期限。
         self.context.outbound_stop.cancel();
@@ -1364,7 +1493,7 @@ impl Server {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nw3"))]
 mod nw3_relay_tests {
     use super::*;
     use crate::config::Nw3Out;

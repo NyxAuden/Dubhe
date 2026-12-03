@@ -329,9 +329,9 @@ async fn active_native_xudp_vision_and_old_udp_share_limit_and_force_join_mappin
 }
 
 fn inbound(target: SocketAddr, tag: &str) -> Value {
-    json!({"type":"vless-reality","tag":tag,"listen":"127.0.0.1:0",
+    json!({"type":"vless","tag":tag,"listen":"127.0.0.1:0",
         "users":[{"name":"alice","uuid":reality_peer::UUID}],"xudp":true,
-        "reality":{"target":{"host":target.ip().to_string(),"port":target.port()},
+        "security":{"type":"reality","target":{"host":target.ip().to_string(),"port":target.port()},
             "private_key":URL_SAFE_NO_PAD.encode(reality_peer::SERVER_PRIVATE_KEY),
             "server_names":["localhost"],"short_ids":["8172635445362718"],
             "max_time_diff_ms":120000,"fallback_idle_timeout_ms":100,
@@ -514,12 +514,12 @@ async fn replay_survives_failed_handshake_across_equivalent_private_keys_and_max
     let mut configuration = config(target.address);
     let mut first = inbound(target.address, "short");
     let mut second = inbound(target.address, "long");
-    first["reality"]["max_time_diff_ms"] = json!(1000);
-    second["reality"]["max_time_diff_ms"] = json!(600000);
+    first["security"]["max_time_diff_ms"] = json!(1000);
+    second["security"]["max_time_diff_ms"] = json!(600000);
     let mut equivalent = reality_peer::SERVER_PRIVATE_KEY;
     equivalent[0] ^= 7;
     equivalent[31] ^= 0x80;
-    second["reality"]["private_key"] = json!(URL_SAFE_NO_PAD.encode(equivalent));
+    second["security"]["private_key"] = json!(URL_SAFE_NO_PAD.encode(equivalent));
     configuration["inbounds"] = json!([first, second]);
     let server = Running::start(configuration).await;
     let p = PreparedClient::new(ClientOptions::default()).unwrap();
@@ -578,8 +578,8 @@ async fn idle_and_total_fallback_deadlines_close_without_business_counting() {
     .await
     .unwrap();
     let mut configuration = config(target.address);
-    configuration["inbounds"][0]["reality"]["fallback_idle_timeout_ms"] = json!(120);
-    configuration["inbounds"][0]["reality"]["fallback_max_duration_ms"] = json!(350);
+    configuration["inbounds"][0]["security"]["fallback_idle_timeout_ms"] = json!(120);
+    configuration["inbounds"][0]["security"]["fallback_max_duration_ms"] = json!(350);
     let server = Running::start(configuration).await;
     let wrong = || {
         PreparedClient::new(ClientOptions {
@@ -713,8 +713,8 @@ async fn handshake_slots_release_on_fallback_and_global_slots_span_old_inbounds(
     let mut configuration = config(target.address);
     configuration["limits"]["max_handshakes"] = json!(1);
     configuration["limits"]["max_connections"] = json!(2);
-    configuration["inbounds"][0]["reality"]["fallback_idle_timeout_ms"] = json!(3000);
-    configuration["inbounds"][0]["reality"]["fallback_max_duration_ms"] = json!(3000);
+    configuration["inbounds"][0]["security"]["fallback_idle_timeout_ms"] = json!(3000);
+    configuration["inbounds"][0]["security"]["fallback_max_duration_ms"] = json!(3000);
     configuration["inbounds"]
         .as_array_mut()
         .unwrap()
@@ -765,8 +765,8 @@ async fn forced_shutdown_joins_half_header_and_active_fallback_and_returns_ports
     .unwrap();
     let mut configuration = config(target.address);
     configuration["limits"]["handshake_timeout_ms"] = json!(30000);
-    configuration["inbounds"][0]["reality"]["fallback_idle_timeout_ms"] = json!(10000);
-    configuration["inbounds"][0]["reality"]["fallback_max_duration_ms"] = json!(60000);
+    configuration["inbounds"][0]["security"]["fallback_idle_timeout_ms"] = json!(10000);
+    configuration["inbounds"][0]["security"]["fallback_max_duration_ms"] = json!(60000);
     let server = Running::start(configuration).await;
     let mut half = raw_send(server.address, &[22, 3, 3, 0, 100, 1]).await;
     let mut active = PreparedClient::new(ClientOptions {
@@ -826,13 +826,13 @@ async fn check_cli_is_local_no_bind_no_target_and_secret_safe_on_errors() {
     let mut configuration = config(target.local_addr().unwrap());
     configuration["inbounds"][0]["listen"] = json!(occupied.local_addr().unwrap());
     let seed = URL_SAFE_NO_PAD.encode([0x45; 32]);
-    configuration["inbounds"][0]["reality"]["mldsa65_seed"] = json!(seed);
+    configuration["inbounds"][0]["security"]["mldsa65_seed"] = json!(seed);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     for invalid in [false, true] {
         let mut value = configuration.clone();
         if invalid {
-            value["inbounds"][0]["reality"]["max_time_diff_ms"] = json!(0);
+            value["inbounds"][0]["security"]["max_time_diff_ms"] = json!(0);
         }
         std::fs::write(&path, value.to_string()).unwrap();
         struct ChildGuard(std::process::Child);
@@ -891,6 +891,6 @@ async fn check_cli_is_local_no_bind_no_target_and_secret_safe_on_errors() {
         );
     }
     let mut no_dns = configuration;
-    no_dns["inbounds"][0]["reality"]["target"]["host"] = json!("must-not-resolve.invalid");
+    no_dns["inbounds"][0]["security"]["target"]["host"] = json!("must-not-resolve.invalid");
     Server::check(&Config::from_json(&no_dns.to_string()).unwrap()).unwrap();
 }

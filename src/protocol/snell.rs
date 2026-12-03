@@ -4,6 +4,7 @@
 //! 服务端不处理 TLS/obfs，传输层由运行时负责。
 
 pub(crate) mod client;
+pub(crate) mod obfs;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -136,7 +137,7 @@ pub(crate) struct Prepared {
     users: Vec<PreparedUser>,
     version: u8,
     mode: Mode,
-    obfs: crate::transport::snell_obfs::Mode,
+    obfs: obfs::Mode,
     replay: SaltReplay,
 }
 
@@ -201,13 +202,13 @@ impl Prepared {
             users: prepared,
             version,
             mode,
-            obfs: crate::transport::snell_obfs::Mode::None,
+            obfs: obfs::Mode::None,
             replay: SaltReplay::new(replay_capacity),
         })
     }
 
     pub(crate) fn with_obfs(mut self, name: Option<&str>) -> io::Result<Self> {
-        self.obfs = crate::transport::snell_obfs::validate(self.version, name, None, None)?;
+        self.obfs = obfs::validate(self.version, name, None, None)?;
         Ok(self)
     }
 
@@ -246,7 +247,7 @@ pub(crate) async fn serve(
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
     tag: &str,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     serve_stream(stream, prepared, ctx, tag, handshake).await
 }
@@ -256,18 +257,18 @@ pub(crate) fn serve_stream<'a, S>(
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
     tag: &'a str,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
 {
     let obfs = prepared.obfs;
     // 在承载选择边界类型擦除，避免把两套记录状态机内联进所有入口。
-    if obfs == crate::transport::snell_obfs::Mode::None {
+    if obfs == obfs::Mode::None {
         Box::pin(serve_stream_impl(stream, prepared, ctx, tag, handshake))
     } else {
         Box::pin(serve_stream_impl(
-            crate::transport::snell_obfs::Stream::server(stream, obfs),
+            obfs::Stream::server(stream, obfs),
             prepared,
             ctx,
             tag,
@@ -281,7 +282,7 @@ async fn serve_stream_impl<S>(
     prepared: Arc<Prepared>,
     ctx: Arc<forward::Context>,
     tag: &str,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -342,7 +343,7 @@ async fn serve_tunnel<S>(
     mode: Mode,
     first: Request,
     first_early: Vec<u8>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -941,7 +942,7 @@ impl UdpAssociation {
                 SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
             };
             let socket = Arc::new(UdpSocket::bind(bind).await?);
-            crate::udp::shadowsocks::prepare_buffers(&socket)?;
+            crate::util::prepare_udp_buffers(&socket)?;
             socket.connect(address).await?;
 
             let read_socket = socket.clone();

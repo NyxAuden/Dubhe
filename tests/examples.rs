@@ -19,14 +19,14 @@ async fn documented_examples_check_start_and_transfer() {
     let cert = Certificate::new();
     let mut trojan: Value = serde_json::from_str(include_str!("../examples/trojan.json")).unwrap();
     trojan["inbounds"][0]["listen"] = "127.0.0.1:0".into();
-    trojan["inbounds"][0]["certificate"] = cert
+    trojan["inbounds"][0]["security"]["certificate"] = cert
         .dir
         .path()
         .join("cert.pem")
         .to_string_lossy()
         .as_ref()
         .into();
-    trojan["inbounds"][0]["private_key"] = cert
+    trojan["inbounds"][0]["security"]["private_key"] = cert
         .dir
         .path()
         .join("key.pem")
@@ -83,9 +83,9 @@ fn grpc_example_templates_parse_after_replacing_secrets() {
         } else {
             inbound["users"][0]["password"] = "replaced-secret-password".into();
         }
-        if inbound["certificate"].is_string() {
-            inbound["certificate"] = "/tmp/replaced-cert.pem".into();
-            inbound["private_key"] = "/tmp/replaced-key.pem".into();
+        if inbound["security"]["certificate"].is_string() {
+            inbound["security"]["certificate"] = "/tmp/replaced-cert.pem".into();
+            inbound["security"]["private_key"] = "/tmp/replaced-key.pem".into();
         }
         dubhe::Config::from_json(&value.to_string()).expect("替换占位值后应可解析");
     }
@@ -136,9 +136,9 @@ fn new_entry_templates_parse_after_replacing_placeholders() {
         if inbound["users"][0]["password"].is_string() {
             inbound["users"][0]["password"] = "replaced-secret-password".into();
         }
-        if inbound["certificate"].is_string() {
-            inbound["certificate"] = "/tmp/replaced-cert.pem".into();
-            inbound["private_key"] = "/tmp/replaced-key.pem".into();
+        if inbound["security"]["certificate"].is_string() {
+            inbound["security"]["certificate"] = "/tmp/replaced-cert.pem".into();
+            inbound["security"]["private_key"] = "/tmp/replaced-key.pem".into();
         }
         dubhe::Config::from_json(&value.to_string()).expect("替换占位值后应可解析");
     }

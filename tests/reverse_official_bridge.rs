@@ -119,15 +119,18 @@ fn pick_port() -> SocketAddr {
 /// 归属必须来自 Xray 写法的 `reverse.tag`，而不是域名匹配。
 fn portal_config(certificate: &common::Certificate, listen: SocketAddr) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             {
                 "type": "vless",
                 "tag": "portal-in",
                 "listen": listen.to_string(),
                 "users": [{"name": "u", "uuid": UUID, "reverse": {"tag": "portal"}}],
-                "certificate": certificate.dir.path().join("cert.pem"),
-                "private_key": certificate.dir.path().join("key.pem")
+                "security": {
+                    "type": "tls",
+                    "certificate": certificate.dir.path().join("cert.pem"),
+                    "private_key": certificate.dir.path().join("key.pem")
+                }
             },
             {"type": "socks5", "tag": "users", "listen": "127.0.0.1:0"}
         ],

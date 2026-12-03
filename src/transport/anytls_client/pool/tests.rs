@@ -121,8 +121,8 @@ fn options_defaults_limits_redaction_and_outbound_instances_are_isolated() {
     assert_eq!(options.idle_session_check_interval_ms, 30000);
     assert_eq!(options.idle_session_timeout_ms, 30000);
     assert_eq!(options.min_idle_session, 0);
-    let value = serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[
-        {"type":"anytls","tag":"up","endpoint":"127.0.0.1:1234","password":PASSWORD,"tls":{"ca_file":"/not-used"},"anytls":{}}],"route":{"default":"up"}});
+    let value = serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[
+        {"type":"anytls","tag":"up","endpoint":"127.0.0.1:1234","password":PASSWORD,"security":{"type":"tls","ca_file":"/not-used"}}],"route":{"default":"up"}});
     let config = Config::from_json(&value.to_string()).unwrap();
     assert!(!format!("{:?}", config.outbounds).contains(PASSWORD));
     Config::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
@@ -134,15 +134,16 @@ fn options_defaults_limits_redaction_and_outbound_instances_are_isolated() {
         ("unknown", serde_json::json!(true)),
     ] {
         let mut invalid = value.clone();
-        invalid["outbounds"][0]["anytls"][key] = text;
+        invalid["outbounds"][0][key] = text;
         assert!(Config::from_json(&invalid.to_string()).is_err());
     }
     let mut invalid = value.clone();
-    invalid["outbounds"][0]["anytls"] =
-        serde_json::json!({"disable_reuse":true,"min_idle_session":1});
+    invalid["outbounds"][0]["disable_reuse"] = serde_json::json!(true);
+    invalid["outbounds"][0]["min_idle_session"] = serde_json::json!(1);
     assert!(Config::from_json(&invalid.to_string()).is_err());
     let mut invalid = value;
     invalid["outbounds"][0]["type"] = serde_json::json!("http");
+    invalid["outbounds"][0]["disable_reuse"] = serde_json::json!(true);
     assert!(Config::from_json(&invalid.to_string()).is_err());
     let first = pool(options.clone());
     let other = pool(options);

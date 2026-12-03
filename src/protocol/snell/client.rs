@@ -80,11 +80,11 @@ async fn begin(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Snell出站参数无效"))?;
     let bytes = request(options, target)?;
     let mode = options.record_mode();
-    let obfs = crate::transport::snell_obfs::Mode::parse(options.obfs_mode.as_deref())?;
-    let stream = if obfs != crate::transport::snell_obfs::Mode::None {
+    let obfs = super::obfs::Mode::parse(options.obfs_mode.as_deref())?;
+    let stream = if obfs != super::obfs::Mode::None {
         let local = stream.local_addr().ok();
         Upstream::new_send(
-            crate::transport::snell_obfs::Stream::client(
+            super::obfs::Stream::client(
                 stream,
                 obfs,
                 options.obfs_host.as_deref(),

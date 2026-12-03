@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -52,23 +50,5 @@ pub(super) fn validate(grpc: &Grpc, inbound_index: usize) -> Result<()> {
             "inbounds[{inbound_index}].grpc.multi_path 不得与 path 相同"
         );
     }
-    Ok(())
-}
-
-/// gRPC 承载的 TLS 策略：VLESS/Trojan 允许显式明文，VMess 必须真实 TLS。
-pub(super) fn validate_tls(
-    certificate: Option<&Path>,
-    private_key: Option<&Path>,
-    allow_plaintext: bool,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        certificate.is_some() == private_key.is_some(),
-        "inbounds[{inbound_index}].certificate 和 private_key 必须成对配置"
-    );
-    ensure!(
-        certificate.is_some() || allow_plaintext,
-        "inbounds[{inbound_index}] 无 TLS 的 gRPC 入口必须显式设置 allow_insecure_transport=true"
-    );
     Ok(())
 }

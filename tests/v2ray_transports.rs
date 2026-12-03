@@ -102,10 +102,10 @@ async fn vless_tcp_and_udp_over_http1() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let udp = Echo::udp("127.0.0.1").await;
     let server = Running::start(config(json!({
-        "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
         "allow_insecure_transport": true,
-        "http":{"path":"/tunnel","host":["example.com"],"method":"PUT",
+        "transport":{"type":"http","path":"/tunnel","host":["example.com"],"method":"PUT",
                 "headers":{"x-transport":"v2ray"}}
     })))
     .await;
@@ -151,11 +151,14 @@ async fn vless_over_http2_tls() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let cert = Certificate::new();
     let server = Running::start(config(json!({
-        "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
-        "http":{"path":"/h2","host":["localhost"]},
-        "certificate": cert.dir.path().join("cert.pem"),
-        "private_key": cert.dir.path().join("key.pem")
+        "transport":{"type":"http","path":"/h2","host":["localhost"]},
+        "security":{
+            "type":"tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem")
+        }
     })))
     .await;
     let tls = cert.connect_alpn(server.address, &[b"h2"]).await;
@@ -195,11 +198,14 @@ async fn vless_over_http2_tls() {
 async fn http2_unused_connection_releases_handshake_permit_at_deadline() {
     let cert = Certificate::new();
     let mut cfg = config(json!({
-        "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
-        "http":{"path":"/h2","host":["localhost"]},
-        "certificate": cert.dir.path().join("cert.pem"),
-        "private_key": cert.dir.path().join("key.pem")
+        "transport":{"type":"http","path":"/h2","host":["localhost"]},
+        "security":{
+            "type":"tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem")
+        }
     }));
     cfg["limits"] = json!({"handshake_timeout_ms": 300, "max_handshakes": 1});
     let server = Running::start(cfg).await;
@@ -229,11 +235,14 @@ async fn http2_releases_handshake_permit_after_authentication() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let cert = Certificate::new();
     let mut cfg = config(json!({
-        "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
-        "http":{"path":"/h2","host":["localhost"]},
-        "certificate": cert.dir.path().join("cert.pem"),
-        "private_key": cert.dir.path().join("key.pem")
+        "transport":{"type":"http","path":"/h2","host":["localhost"]},
+        "security":{
+            "type":"tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem")
+        }
     }));
     // 只给 1 个握手名额：许可不归还时第二条连接必然被拒。
     cfg["limits"] = json!({"max_handshakes": 1, "per_ip_handshakes": 4});
@@ -302,10 +311,10 @@ async fn http2_releases_handshake_permit_after_authentication() {
 async fn vmess_over_http1_plain_transport() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(json!({
-        "type":"vmess-http","tag":"vmess","listen":"127.0.0.1:0",
+        "type":"vmess","tag":"vmess","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":vmess_client::UUID}],
         "allow_insecure_body": true,
-        "http":{"path":"/vm"}
+        "transport":{"type":"http","path":"/vm"}
     })))
     .await;
     let mut stream = TcpStream::connect(server.address).await.unwrap();
@@ -330,10 +339,10 @@ async fn vmess_over_http1_plain_transport() {
 async fn trojan_over_http1_plain_transport() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(json!({
-        "type":"trojan-http","tag":"trojan","listen":"127.0.0.1:0",
+        "type":"trojan","tag":"trojan","listen":"127.0.0.1:0",
         "users":[{"name":"test","password":PASSWORD}],
         "allow_insecure_transport": true,
-        "http":{"path":"/tj"}
+        "transport":{"type":"http","path":"/tj"}
     })))
     .await;
     let mut stream = TcpStream::connect(server.address).await.unwrap();
@@ -372,10 +381,14 @@ async fn vless_tcp_and_udp_over_quic() {
     let udp = Echo::udp("127.0.0.1").await;
     let cert = Certificate::new();
     let server = Running::start(config(json!({
-        "type":"vless-quic","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
-        "certificate": cert.dir.path().join("cert.pem"),
-        "private_key": cert.dir.path().join("key.pem")
+        "transport":{"type":"quic"},
+        "security":{
+            "type":"tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem")
+        }
     })))
     .await;
 
@@ -421,10 +434,10 @@ async fn vless_tcp_and_udp_over_quic() {
 #[tokio::test]
 async fn http1_rejects_wrong_path_host_and_method() {
     let server = Running::start(config(json!({
-        "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
         "users":[{"name":"test","uuid":UUID}],
         "allow_insecure_transport": true,
-        "http":{"path":"/ok","host":["example.com"],"method":"PUT"}
+        "transport":{"type":"http","path":"/ok","host":["example.com"],"method":"PUT"}
     })))
     .await;
 
@@ -467,28 +480,28 @@ async fn transport_settings_are_validated() {
     let parse = |inbound: Value| dubhe::config::Config::from_json(&config(inbound).to_string());
     assert!(
         parse(json!({
-            "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+            "type":"vless","tag":"vless","listen":"127.0.0.1:0",
             "users":[{"name":"test","uuid":UUID}],
             "allow_insecure_transport": true,
-            "http":{"path":"/ok","headers":{"x-bad":"a\r\nb"}}
+            "transport":{"type":"http","path":"/ok","headers":{"x-bad":"a\r\nb"}}
         }))
         .is_err()
     );
     assert!(
         parse(json!({
-            "type":"vless-quic","tag":"vless","listen":"127.0.0.1:0",
+            "type":"vless","tag":"vless","listen":"127.0.0.1:0",
             "users":[{"name":"test","uuid":UUID}],
-            "quic":{"idle_timeout_ms":0},
-            "certificate":"cert.pem","private_key":"key.pem"
+            "transport":{"type":"quic","idle_timeout_ms":0},
+            "security":{"type":"tls","certificate":"cert.pem","private_key":"key.pem"}
         }))
         .is_err()
     );
     assert!(
         parse(json!({
-            "type":"vless-http","tag":"vless","listen":"127.0.0.1:0",
+            "type":"vless","tag":"vless","listen":"127.0.0.1:0",
             "users":[{"name":"test","uuid":UUID,"flow":"xtls-rprx-vision"}],
             "allow_insecure_transport": true,
-            "http":{"path":"/ok"}
+            "transport":{"type":"http","path":"/ok"}
         }))
         .is_err()
     );

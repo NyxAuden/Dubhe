@@ -20,18 +20,21 @@ const PATH: &str = "/GunService/Tun";
 
 fn upstream(mode: &str, version: &str, cert: Option<&Certificate>) -> Value {
     let mut inbound = json!({
-        "type": "vless-xhttp", "tag": "remote", "listen": "127.0.0.1:0",
+        "type": "vless", "tag": "remote", "listen": "127.0.0.1:0",
         "users": [{"name": "u", "uuid": UUID}], "xudp": false,
         "allow_insecure_transport": cert.is_none(),
-        "xhttp": {"path": PATH, "host": "localhost", "mode": mode,
+        "transport": {"type": "xhttp", "path": PATH, "host": "localhost", "mode": mode,
             "h3": version == "3", "sc_max_each_post_bytes": 1024}
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     }
     json!({
-        "version": 1, "inbounds": [inbound],
+        "version": 2, "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}], "route": {"default": "direct"},
         "limits": {"handshake_timeout_ms": 2000, "shutdown_timeout_ms": 100}
     })
@@ -50,11 +53,14 @@ fn downstream(
             "headers": {"x-client-test": "bounded"}, "x_padding": {"from": 100, "to": 100}}
     });
     if let Some(cert) = cert {
-        outbound["tls"] =
-            json!({"ca_file": cert.dir.path().join("cert.pem"), "server_name": "localhost"});
+        outbound["security"] = json!({
+            "type": "tls",
+            "ca_file": cert.dir.path().join("cert.pem"),
+            "server_name": "localhost"
+        });
     }
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound], "route": {"default": "up"},
         "limits": {"handshake_timeout_ms": 2000, "dial_timeout_ms": 2000, "shutdown_timeout_ms": 100}

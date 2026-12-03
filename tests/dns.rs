@@ -48,7 +48,7 @@ async fn route_only_connects_to_original_peer_without_resolving_sniffed_domain()
     let address = listener.local_addr().unwrap();
     let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let value = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "d"}, {"type": "reject", "tag": "r"}],
         "route": {"default": "r", "rules": [
@@ -76,7 +76,7 @@ async fn route_only_connects_to_original_peer_without_resolving_sniffed_domain()
 async fn missing_required_dns_evidence_fails_closed() {
     let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let value = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "d"}, {"type": "reject", "tag": "r"}],
         "route": {"default": "d", "rules": [{"ip_is_private": true, "outbound": "r"}]}
@@ -101,7 +101,7 @@ async fn missing_required_dns_evidence_fails_closed() {
 #[tokio::test]
 async fn direct_dial_requires_a_concrete_destination() {
     let mut value = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "d"}, {"type": "reject", "tag": "r"}],
         "route": {"default": "d", "rules": [{"ip_cidrs": ["127.0.0.0/8"], "outbound": "r"}]},
@@ -258,7 +258,7 @@ async fn dns_limits_timeout_and_cancel_return_slots() {
 #[tokio::test]
 async fn total_dial_timeout_cancels_slow_dns_and_returns_budget() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let value = serde_json::json!({"version":1,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"dial_timeout_ms":40,"dial_attempt_timeout_ms":20,"dns_timeout_ms":500}});
+    let value = serde_json::json!({"version":2,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"dial_timeout_ms":40,"dial_attempt_timeout_ms":20,"dns_timeout_ms":500}});
     let config = dubhe::Config::from_json(&value.to_string()).unwrap();
     let mut ctx = dubhe::forward::Context::new(&config).unwrap();
     ctx.dns = Dns::new(
@@ -309,7 +309,7 @@ async fn answer_with(ip: Ipv4Addr) -> SocketAddr {
 
 fn routed_config(primary: SocketAddr, secondary: SocketAddr) -> Config {
     let value = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -345,7 +345,7 @@ async fn dns_rules_select_servers_by_exact_and_suffix_match() {
 fn dns_rule_configuration_is_validated() {
     let parse = |dns: serde_json::Value| {
         let value = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"default": "direct"},
@@ -502,7 +502,7 @@ async fn race_rule_cache_honours_the_record_ttl() {
     });
     let config = Config::from_json(&format!(
         r#"{{
-            "version": 1,
+            "version": 2,
             "inbounds": [{{"type":"socks5","tag":"s","listen":"127.0.0.1:0"}}],
             "outbounds": [{{"type":"direct","tag":"d"}}],
             "route": {{"default":"d"}},
@@ -550,7 +550,7 @@ async fn race_rule_returns_the_first_successful_server() {
         delayed_dns(Ipv4Addr::new(127, 0, 0, 3), Duration::from_millis(0)).await;
     let config = Config::from_json(&format!(
         r#"{{
-            "version": 1,
+            "version": 2,
             "inbounds": [{{"type":"socks5","tag":"s","listen":"127.0.0.1:0"}}],
             "outbounds": [{{"type":"direct","tag":"d"}}],
             "route": {{"default":"d"}},

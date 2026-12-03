@@ -30,13 +30,16 @@ async fn shutdown_waits_for_in_flight_h2_streams() {
     let certificate = Certificate::new();
     let echo = Echo::tcp("127.0.0.1", false).await;
     let config = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-http", "tag": "in", "listen": "127.0.0.1:0",
+            "type": "vless", "tag": "in", "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
-            "http": {"path": "/flow", "host": ["localhost"]},
-            "certificate": certificate.dir.path().join("cert.pem"),
-            "private_key": certificate.dir.path().join("key.pem")
+            "transport": {"type": "http", "path": "/flow", "host": ["localhost"]},
+            "security": {
+                "type": "tls",
+                "certificate": certificate.dir.path().join("cert.pem"),
+                "private_key": certificate.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "d"}],
         "route": {"default": "d"},

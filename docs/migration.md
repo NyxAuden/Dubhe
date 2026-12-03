@@ -27,18 +27,18 @@ dubhe check -c dubhe.json
 | Xray | 本项目 | 说明 |
 |---|---|---|
 | `protocol: "vless"` + `security: "none"` | `type: "vless"` | 无证书为明文 VLESS |
-| `protocol: "vless"` + `security: "tls"` | `type: "vless"` + `certificate`/`private_key` | |
-| `protocol: "vless"` + `security: "reality"` | `type: "vless-reality"` + `reality` | |
-| `network: "ws"` | `type: "vless-ws"` 等 | 传输层是类型的一部分，不是独立字段（见下方「与出站不一致」） |
-| `network: "grpc"` | `type: "vless-grpc"` + `grpc.path` | `path` 必填完整 RPC 路径 |
-| `network: "xhttp"` | `type: "vless-xhttp"` + `xhttp` | 四种模式；`downloadSettings` 直接拒绝 |
+| `protocol: "vless"` + `security: "tls"` | `type: "vless"` + `security: {"type": "tls", ...}` | |
+| `protocol: "vless"` + `security: "reality"` | `type: "vless"` + `security: {"type": "reality", ...}` | |
+| `network: "ws"` | `transport: {"type": "ws", ...}` | 与出站、上游一致的正交结构 |
+| `network: "grpc"` | `transport: {"type": "grpc", "path": ...}` | `path` 必填完整 RPC 路径 |
+| `network: "xhttp"` | `transport: {"type": "xhttp", ...}` | 四种模式；`downloadSettings` 直接拒绝 |
 | `extra` 里的 `downloadSettings` | **拒绝转换** | 会改变下行语义，需手工配置 |
-| `network: "httpupgrade"` | `type: "vless-httpupgrade"` + `httpupgrade` | |
-| `network: "kcp"` | `type: "vless-kcp"` + `kcp` | mKCP 自带认证层，不需 `allow_insecure_transport` |
+| `network: "httpupgrade"` | `transport: {"type": "httpupgrade", ...}` | |
+| `network: "kcp"` | `transport: {"type": "kcp", ...}` | mKCP 自带认证层，不需 `allow_insecure_transport` |
 | `listen` + `port` | `listen: "HOST:PORT"` | 本项目是一个 SocketAddr 字符串 |
 | `settings.clients[].id` | `users[].uuid` | 标准 36 字符 UUID |
 | `settings.clients[].email` | `users[].name` | 同时是统计归因的键 |
-| — | — | **入站与出站的表达方式不同**：出站是 `type: "vless"` + `transport: {"type": "ws"}`（与上游一致的正交设计）；入站把承载写进类型名（`vless-ws`）。三种协议 × 九种承载 = 27 个入站类型值，没有 `transport` 字段。这是已知的结构债，见 `docs/architecture.md` 的「入站结构」一节 |
+| — | — | Schema v2 下入站与出站完全对称：均为 `type`（纯协议）+ `transport`（承载）+ `security`（`tls`/`reality`）三层正交结构 |
 | `settings.clients[].flow` | `users[].flow` | 仅支持 `xtls-rprx-vision` |
 | `settings.decryption` | `decryption` | `none` 省略；VLESS Encryption 原样保留 |
 | `streamSettings.tlsSettings.certificates[]` | `certificate` / `private_key` | 只取第一组 |
@@ -112,16 +112,16 @@ dubhe check -c dubhe.json
 | `inbounds[].type: "vless"` | `type: "vless"`（无 TLS）或加 `certificate` |
 | `inbounds[].listen` + `listen_port` | `listen: "HOST:PORT"` |
 | `inbounds[].users[]` | 同名 `users[]`；VLESS 用 `uuid`，Trojan/AnyTLS 用 `password` |
-| `inbounds[].tls.enabled` | 配置 `certificate`/`private_key` 即启用 TLS |
-| `inbounds[].tls.reality` | 独立类型 `vless-reality` + `reality` |
-| `inbounds[].transport.type: "ws"` | 独立类型 `vless-ws` + `websocket` |
-| `inbounds[].transport.type: "grpc"` | 独立类型 `vless-grpc` + `grpc.path` |
+| `inbounds[].tls.enabled` | `security: {"type": "tls", "certificate": "...", "private_key": "..."}` |
+| `inbounds[].tls.reality` | `security: {"type": "reality", ...}` |
+| `inbounds[].transport.type: "ws"` | `transport: {"type": "ws", ...}` |
+| `inbounds[].transport.type: "grpc"` | `transport: {"type": "grpc", "path": ...}` |
 | `outbounds[].type: "direct"` | `type: "direct"` |
 | `outbounds[].type: "block"` | `type: "reject"` |
 | `outbounds[].server` + `server_port` | `endpoint: "HOST:PORT"` |
-| `outbounds[].tls.enabled` | `tls: {"ca_file": "..."}` |
-| `outbounds[].tls.reality` | `reality: {...}` |
-| `outbounds[].transport.type: "ws"` | `transport: {"type":"ws",...}` |
+| `outbounds[].tls.enabled` | `security: {"type": "tls", "ca_file": "..."}` |
+| `outbounds[].tls.reality` | `security: {"type": "reality", ...}` |
+| `outbounds[].transport.type: "ws"` | `transport: {"type": "ws", ...}` |
 | `route.rules[].domain_suffix` | `route.rules[].domain_suffix` |
 | `route.rules[].rule_set` | **不支持**，需要展开成具体域名/IP |
 | `route.final` | `route.default` |
@@ -133,11 +133,12 @@ VLESS + REALITY 入站：
 
 ```json
 {
-  "type": "vless-reality",
+  "type": "vless",
   "tag": "reality",
   "listen": "0.0.0.0:443",
   "users": [{"name": "alice", "uuid": "<uuid>", "flow": "xtls-rprx-vision"}],
-  "reality": {
+  "security": {
+    "type": "reality",
     "target": {"host": "www.example.com", "port": 443},
     "private_key": "<private-key>",
     "server_names": ["www.example.com"],
@@ -154,8 +155,11 @@ Trojan over TLS 入站：
   "tag": "trojan",
   "listen": "0.0.0.0:8443",
   "users": [{"name": "alice", "password": "<strong-password>"}],
-  "certificate": "/etc/dubhe/cert.pem",
-  "private_key": "/etc/dubhe/key.pem"
+  "security": {
+    "type": "tls",
+    "certificate": "/etc/dubhe/cert.pem",
+    "private_key": "/etc/dubhe/key.pem"
+  }
 }
 ```
 

@@ -21,7 +21,7 @@ const PASSWORD: &str = "outbound-udp-loopback";
 
 fn downstream(outbound: serde_json::Value) -> serde_json::Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound],
         "route": {"default": "up"},
@@ -31,6 +31,7 @@ fn downstream(outbound: serde_json::Value) -> serde_json::Value {
 
 fn tls(cert: &common::Certificate) -> serde_json::Value {
     json!({
+        "type": "tls",
         "ca_file": cert.dir.path().join("cert.pem").to_string_lossy(),
         "server_name": "localhost"
     })
@@ -116,7 +117,7 @@ async fn assert_udp_relayed_payload(
 #[tokio::test]
 async fn vless_outbound_relays_native_udp_per_target() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "vless",
             "tag": "vless-up",
@@ -141,14 +142,17 @@ async fn vless_outbound_relays_native_udp_per_target() {
 async fn trojan_outbound_relays_native_udp() {
     let cert = common::Certificate::new();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "trojan",
             "tag": "trojan-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -160,7 +164,7 @@ async fn trojan_outbound_relays_native_udp() {
         "tag": "up",
         "endpoint": upstream.address.to_string(),
         "password": PASSWORD,
-        "tls": tls(&cert)
+        "security": tls(&cert)
     });
     assert_udp_relayed(upstream, outbound).await;
 }
@@ -168,7 +172,7 @@ async fn trojan_outbound_relays_native_udp() {
 #[tokio::test]
 async fn shadowsocks_outbound_relays_native_udp() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "shadowsocks",
             "tag": "ss-up",
@@ -196,14 +200,17 @@ async fn vmess_outbound_relays_native_udp() {
     for security in [3, 4] {
         let cert = common::Certificate::new();
         let upstream = Running::start(json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{
                 "type": "vmess",
                 "tag": "vmess-up",
                 "listen": "127.0.0.1:0",
                 "users": [{"name": "u", "uuid": UUID}],
-                "certificate": cert.dir.path().join("cert.pem"),
-                "private_key": cert.dir.path().join("key.pem")
+                "security": {
+                    "type": "tls",
+                    "certificate": cert.dir.path().join("cert.pem"),
+                    "private_key": cert.dir.path().join("key.pem")
+                }
             }],
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"default": "direct"},
@@ -215,8 +222,8 @@ async fn vmess_outbound_relays_native_udp() {
             "tag": "up",
             "endpoint": upstream.address.to_string(),
             "uuid": UUID,
-            "security": security,
-            "tls": tls(&cert)
+            "cipher": security,
+            "security": tls(&cert)
         });
         assert_udp_relayed(upstream, outbound).await;
     }
@@ -225,14 +232,14 @@ async fn vmess_outbound_relays_native_udp() {
 #[tokio::test]
 async fn vless_outbound_relays_udp_over_websocket() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-ws",
+            "type": "vless",
             "tag": "vless-ws-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "allow_insecure_transport": true,
-            "websocket": {"path": "/proxy"}
+            "transport": {"type": "ws", "path": "/proxy"}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -252,14 +259,14 @@ async fn vless_outbound_relays_udp_over_websocket() {
 #[tokio::test]
 async fn vmess_outbound_relays_udp_over_websocket() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vmess-ws",
+            "type": "vmess",
             "tag": "vmess-ws-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "allow_insecure_body": true,
-            "websocket": {"path": "/proxy"}
+            "transport": {"type": "ws", "path": "/proxy"}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -279,14 +286,14 @@ async fn vmess_outbound_relays_udp_over_websocket() {
 #[tokio::test]
 async fn vless_outbound_relays_udp_over_grpc() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-grpc",
+            "type": "vless",
             "tag": "vless-grpc-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "allow_insecure_transport": true,
-            "grpc": {"path": "/GunService/Tun", "multi_path": "/GunService/TunMulti"}
+            "transport": {"type": "grpc", "path": "/GunService/Tun", "multi_path": "/GunService/TunMulti"}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -315,15 +322,18 @@ async fn vless_outbound_encryption_relays_native_udp() {
     let private = URL_SAFE_NO_PAD.encode(seed);
     let public = URL_SAFE_NO_PAD.encode(public.as_ref());
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "vless",
             "tag": "vless-enc-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "decryption": format!("mlkem768x25519plus.native.0.{private}"),
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -335,7 +345,7 @@ async fn vless_outbound_encryption_relays_native_udp() {
         "tag": "up",
         "endpoint": upstream.address.to_string(),
         "uuid": UUID,
-        "tls": tls(&cert),
+        "security": tls(&cert),
         "encryption": format!("mlkem768x25519plus.native.1rtt.{public}")
     });
     assert_udp_relayed(upstream, outbound).await;
@@ -344,7 +354,7 @@ async fn vless_outbound_encryption_relays_native_udp() {
 #[tokio::test]
 async fn shadowsocks_outbound_relays_udp_over_tcp() {
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "shadowsocks",
             "tag": "ss-up",
@@ -372,14 +382,17 @@ async fn shadowsocks_outbound_relays_udp_over_tcp() {
 async fn anytls_outbound_relays_udp_over_tcp() {
     let cert = common::Certificate::new();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "anytls",
             "tag": "anytls-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -391,7 +404,7 @@ async fn anytls_outbound_relays_udp_over_tcp() {
         "tag": "up",
         "endpoint": upstream.address.to_string(),
         "password": PASSWORD,
-        "tls": tls(&cert)
+        "security": tls(&cert)
     });
     assert_udp_relayed_payload(upstream, outbound, &vec![0x77; 3000]).await;
 }
@@ -400,14 +413,17 @@ async fn anytls_outbound_relays_udp_over_tcp() {
 async fn hysteria2_outbound_relays_udp_datagrams() {
     let cert = common::Certificate::new();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "hysteria2",
             "tag": "hy2-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -419,7 +435,7 @@ async fn hysteria2_outbound_relays_udp_datagrams() {
         "tag": "up",
         "endpoint": upstream.address.to_string(),
         "password": PASSWORD,
-        "tls": tls(&cert)
+        "security": tls(&cert)
     });
     assert_udp_relayed_payload(upstream, outbound, &vec![0x5a; 3000]).await;
 }
@@ -428,14 +444,17 @@ async fn hysteria2_outbound_relays_udp_datagrams() {
 async fn tuic_outbound_relays_udp_stream_mode() {
     let cert = common::Certificate::new();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "tuic",
             "tag": "tuic-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID, "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -448,8 +467,8 @@ async fn tuic_outbound_relays_udp_stream_mode() {
         "endpoint": upstream.address.to_string(),
         "uuid": UUID,
         "password": PASSWORD,
-        "tls": tls(&cert),
-        "tuic": {"udp_relay_mode": "quic"}
+        "security": tls(&cert),
+        "udp_relay_mode": "quic"
     });
     assert_udp_relayed_payload(upstream, outbound, &vec![0x3c; 3000]).await;
 }
@@ -458,14 +477,17 @@ async fn tuic_outbound_relays_udp_stream_mode() {
 async fn tuic_outbound_relays_udp_datagrams() {
     let cert = common::Certificate::new();
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "tuic",
             "tag": "tuic-up",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID, "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -478,7 +500,7 @@ async fn tuic_outbound_relays_udp_datagrams() {
         "endpoint": upstream.address.to_string(),
         "uuid": UUID,
         "password": PASSWORD,
-        "tls": tls(&cert)
+        "security": tls(&cert)
     });
     assert_udp_relayed_payload(upstream, outbound, &vec![0xa5; 3000]).await;
 }

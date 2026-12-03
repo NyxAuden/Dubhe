@@ -1,25 +1,44 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "vless-ws",
+      "type": "vless",
       "tag": "vless-wss-in",
       "listen": "127.0.0.1:10441",
       "users": [
-        { "name": "vless-wss-user", "uuid": "REPLACE_WITH_A_RANDOM_VLESS_WSS_UUID_BEFORE_USE" }
+        {
+          "name": "vless-wss-user",
+          "uuid": "REPLACE_WITH_A_RANDOM_VLESS_WSS_UUID_BEFORE_USE"
+        }
       ],
       "xudp": false,
-      "certificate": "/absolute/path/to/vless-wss/fullchain.pem",
-      "private_key": "/absolute/path/to/vless-wss/private-key.pem",
-      "websocket": {
+      "transport": {
+        "type": "ws",
         "path": "/proxy",
-        "early_data": { "mode": "header", "max_bytes": 2048 }
+        "early_data": {
+          "mode": "header",
+          "max_bytes": 2048
+        }
+      },
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/vless-wss/fullchain.pem",
+        "private_key": "/absolute/path/to/vless-wss/private-key.pem"
       }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct", "rules": [] }
+  "route": {
+    "default": "direct",
+    "rules": []
+  }
 }

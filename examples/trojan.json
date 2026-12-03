@@ -1,20 +1,35 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
       "type": "trojan",
       "tag": "trojan-tls",
       "listen": "127.0.0.1:8443",
       "users": [
-        { "name": "example-user", "password": "REPLACE_WITH_A_RANDOM_SECRET_BEFORE_USE" }
+        {
+          "name": "example-user",
+          "password": "REPLACE_WITH_A_RANDOM_SECRET_BEFORE_USE"
+        }
       ],
-      "certificate": "/absolute/path/to/fullchain.pem",
-      "private_key": "/absolute/path/to/private-key.pem"
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct", "rules": [] }
+  "route": {
+    "default": "direct",
+    "rules": []
+  }
 }

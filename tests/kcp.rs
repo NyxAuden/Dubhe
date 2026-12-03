@@ -614,7 +614,8 @@ fn config(inbound: Value) -> Value {
 
 fn vless_inbound(extra: Value) -> Value {
     let mut inbound = json!({
-        "type":"vless-kcp","tag":"vless","listen":"127.0.0.1:0",
+        "type":"vless","tag":"vless","listen":"127.0.0.1:0",
+        "transport":{"type":"kcp"},
         "users":[{"name":"test","uuid":UUID}]
     });
     merge(&mut inbound, extra);
@@ -672,8 +673,11 @@ async fn tls_vless_over_kcp() {
     let cert = Certificate::new();
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(vless_inbound(json!({
-        "certificate": cert.dir.path().join("cert.pem"),
-        "private_key": cert.dir.path().join("key.pem")
+        "security": {
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem")
+        }
     }))))
     .await;
     let stream = Client::connect(server.address, CONV, Wire::legacy())
@@ -697,7 +701,7 @@ async fn srtp_header_and_seeded_aead_are_accepted_but_wrong_keys_are_not() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(vless_inbound(json!({
         "allow_insecure_transport": true,
-        "kcp": {"header": {"type": "srtp"}, "seed": "kcp-test-seed", "tti": 20}
+        "transport": {"type": "kcp", "header": {"type": "srtp"}, "seed": "kcp-test-seed", "tti": 20}
     }))))
     .await;
 
@@ -738,7 +742,7 @@ async fn raw_security_matches_new_xray_default() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(vless_inbound(json!({
         "allow_insecure_transport": true,
-        "kcp": {"security": "none"}
+        "transport": {"type": "kcp", "security": "none"}
     }))))
     .await;
     let mut stream = Client::connect(server.address, CONV, Wire::raw())
@@ -790,7 +794,7 @@ async fn lost_downlink_segment_is_retransmitted() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(vless_inbound(json!({
         "allow_insecure_transport": true,
-        "kcp": {"tti": 20}
+        "transport": {"type": "kcp", "tti": 20}
     }))))
     .await;
     let mut client = Client::connect(server.address, CONV, Wire::legacy()).await;
@@ -818,7 +822,8 @@ async fn lost_downlink_segment_is_retransmitted() {
 async fn vmess_over_kcp() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(json!({
-        "type":"vmess-kcp","tag":"vmess","listen":"127.0.0.1:0",
+        "type":"vmess","tag":"vmess","listen":"127.0.0.1:0",
+        "transport":{"type":"kcp"},
         "users":[{"name":"test","uuid":vmess_client::UUID}],
         "allow_insecure_body": true
     })))
@@ -846,7 +851,8 @@ async fn vmess_over_kcp() {
 async fn trojan_over_kcp() {
     let tcp = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(config(json!({
-        "type":"trojan-kcp","tag":"trojan","listen":"127.0.0.1:0",
+        "type":"trojan","tag":"trojan","listen":"127.0.0.1:0",
+        "transport":{"type":"kcp"},
         "users":[{"name":"test","password":PASSWORD}],
         "allow_insecure_transport": true
     })))
@@ -952,14 +958,14 @@ fn parse(value: Value) -> anyhow::Result<dubhe::Config> {
 fn kcp_settings_are_validated_and_defaulted() {
     let ok = vless_inbound(json!({"allow_insecure_transport": true}));
     let parsed = parse(config(ok)).unwrap();
-    match &parsed.inbounds[0] {
-        dubhe::config::Inbound::VlessKcp { kcp, .. } => {
+    match &parsed.inbounds[0].transport {
+        Some(dubhe::config::InboundTransport::Kcp(kcp)) => {
             assert_eq!(kcp.mtu, 1350);
             assert_eq!(kcp.tti, 50);
             assert_eq!(kcp.max_sending_window, 2 * 1024 * 1024);
             assert_eq!(kcp.security, dubhe::config::KcpSecurity::Legacy);
         }
-        other => panic!("应为 VlessKcp: {other:?}"),
+        other => panic!("应为 Kcp 传输: {other:?}"),
     }
 
     for (kcp, message) in [
@@ -978,9 +984,11 @@ fn kcp_settings_are_validated_and_defaulted() {
         ),
         (json!({"uplink_capacity": 100000}), "uplink_capacity"),
     ] {
+        let mut transport = kcp;
+        transport["type"] = json!("kcp");
         let inbound = vless_inbound(json!({
             "allow_insecure_transport": true,
-            "kcp": kcp
+            "transport": transport
         }));
         let error = parse(config(inbound)).unwrap_err().to_string();
         assert!(error.contains(message), "{error}");
@@ -988,13 +996,13 @@ fn kcp_settings_are_validated_and_defaulted() {
 
     let inbound = vless_inbound(json!({
         "allow_insecure_transport": true,
-        "kcp": {"header": {"type": "dns", "domain": ""}}
+        "transport": {"type": "kcp", "header": {"type": "dns", "domain": ""}}
     }));
     assert!(parse(config(inbound)).is_err());
 
     let inbound = vless_inbound(json!({
         "allow_insecure_transport": true,
-        "kcp": {"header": {"type": "bogus"}}
+        "transport": {"type": "kcp", "header": {"type": "bogus"}}
     }));
     assert!(parse(config(inbound)).is_err());
 }

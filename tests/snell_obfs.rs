@@ -13,19 +13,19 @@ const PSK: &str = "snell-obfs-loopback-psk";
 const KEY: &str = "snell-obfs-loopback-user";
 const WAIT: Duration = Duration::from_secs(3);
 fn configuration(version: u8, obfs: &str) -> Value {
-    json!({"version":1,"inbounds":[{"type":"snell","tag":"snell","listen":"127.0.0.1:0","psk":PSK,"version":version,"users":[{"name":"u","userkey":KEY}],"obfs_mode":obfs}],
+    json!({"version":2,"inbounds":[{"type":"snell","tag":"snell","listen":"127.0.0.1:0","psk":PSK,"version":version,"users":[{"name":"u","userkey":KEY}],"obfs_mode":obfs}],
         "outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},
         "limits":{"shutdown_timeout_ms":500,"handshake_timeout_ms":800,"dial_timeout_ms":800}})
 }
 fn proxy(address: SocketAddr, version: u8, obfs: &str) -> Value {
-    let mut options = json!({"psk":PSK,"version":version,"userkey":KEY,"obfs_mode":obfs,"obfs_host":"front.example"});
+    let mut value = json!({"type":"snell","tag":"up","endpoint":address.to_string(),"psk":PSK,"version":version,"userkey":KEY,"obfs_mode":obfs,"obfs_host":"front.example"});
     if obfs == "http" {
-        options["obfs_uri"] = json!("/proxy/resource");
+        value["obfs_uri"] = json!("/proxy/resource");
     }
-    json!({"type":"snell","tag":"up","endpoint":address.to_string(),"snell":options})
+    value
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
         "limits":{"shutdown_timeout_ms":500,"handshake_timeout_ms":800,"dial_timeout_ms":800}})
 }
 async fn associate(address: SocketAddr) -> (TcpStream, UdpSocket) {
@@ -70,23 +70,20 @@ fn configurations_reject_v6_obfs_and_header_injection() {
     }
     for (field, limit) in [("obfs_host", 253), ("obfs_uri", 1024)] {
         let mut value = downstream(proxy(address, 5, "http"));
-        value["outbounds"][0]["snell"][field] = json!(if field == "obfs_uri" {
+        value["outbounds"][0][field] = json!(if field == "obfs_uri" {
             format!("/{}", "x".repeat(limit - 1))
         } else {
             "x".repeat(limit)
         });
         Config::from_json(&value.to_string()).unwrap();
-        let text = value["outbounds"][0]["snell"][field]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        value["outbounds"][0]["snell"][field] = json!(text + "x");
+        let text = value["outbounds"][0][field].as_str().unwrap().to_owned();
+        value["outbounds"][0][field] = json!(text + "x");
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     for mode in ["http", "tls"] {
         assert!(Config::from_json(&configuration(6, mode).to_string()).is_err());
         let mut value = downstream(proxy(address, 6, mode));
-        value["outbounds"][0]["snell"]["psk"] = json!(PSK);
+        value["outbounds"][0]["psk"] = json!(PSK);
         assert!(Config::from_json(&value.to_string()).is_err());
     }
     for (mode, field, text) in [
@@ -99,7 +96,7 @@ fn configurations_reject_v6_obfs_and_header_injection() {
         ("http", "obfs_uri", "relative"),
     ] {
         let mut value = downstream(proxy(address, 4, mode));
-        value["outbounds"][0]["snell"][field] = json!(text);
+        value["outbounds"][0][field] = json!(text);
         assert!(
             Config::from_json(&value.to_string()).is_err(),
             "{mode}/{field}"
@@ -184,7 +181,7 @@ async fn obfs_never_skips_identity_or_route_reject() {
     for mode in ["http", "tls"] {
         let up = Running::start(configuration(5, mode)).await;
         let mut wrong = proxy(up.address, 5, mode);
-        wrong["snell"]["userkey"] = json!("incorrect-user-key");
+        wrong["userkey"] = json!("incorrect-user-key");
         let running = Running::start(downstream(wrong)).await;
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut stream, _) = common::socks(
@@ -243,7 +240,7 @@ async fn obfs_never_skips_identity_or_route_reject() {
 }
 #[tokio::test]
 async fn obfs_tcp_works_on_either_side_of_socks5_chain() {
-    let socks=Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":500}})).await;
+    let socks=Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":500}})).await;
     for mode in ["http", "tls"] {
         let up = Running::start(configuration(5, mode)).await;
         let echo = Echo::tcp("127.0.0.1", false).await;

@@ -383,7 +383,7 @@ pub(crate) async fn serve(
                         ctx,
                         stop,
                         force,
-                        crate::runtime::HandshakePermits::new(handshake, None),
+                        crate::admission::HandshakePermits::new(handshake, None),
                     )
                     .await
                     {
@@ -420,7 +420,7 @@ async fn handle_connection(
     ctx: Arc<Context>,
     stop: CancellationToken,
     force: CancellationToken,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
     let cancel = CancellationToken::new();
     let (auth_tx, auth_rx) = watch::channel(AuthState::Pending);
@@ -679,7 +679,7 @@ async fn auth_timeout_task(
     shared: Arc<SessionShared>,
     mut auth: watch::Receiver<AuthState>,
     fatal: mpsc::Sender<()>,
-    _permit: crate::runtime::HandshakePermits,
+    _permit: crate::admission::HandshakePermits,
 ) {
     // 与 0.5-RTT 改造前一致：认证超时从完整握手完成后开始，不把握手耗时
     // 重复计入认证窗口；握手本身由 handshake_task 计时。
@@ -921,8 +921,7 @@ async fn handle_bi_stream(
     // 用 `sniff_route_parts` 而不是包装流：失败分支还要调用
     // `recv.stop()`，包装成 `Prefixed` 后就拿不到底层句柄了。
     let (prefix, route, dial) =
-        crate::transport::sniff::sniff_route_parts(&shared.ctx, &shared.tag, &mut recv, &target)
-            .await;
+        crate::sniff::sniff_route_parts(&shared.ctx, &shared.tag, &mut recv, &target).await;
     let upstream = match shared.ctx.connect_routed(&shared.tag, &route, &dial).await {
         Ok(upstream) => upstream,
         Err(_) => {
@@ -931,7 +930,7 @@ async fn handle_bi_stream(
             return;
         }
     };
-    let recv = crate::transport::sniff::Prefixed::new(prefix, recv);
+    let recv = crate::sniff::Prefixed::new(prefix, recv);
     let stream =
         shared
             .ctx

@@ -61,8 +61,8 @@ fn closed() -> io::Error {
 }
 fn options(proxy: &ProxyOutbound) -> io::Result<&NaiveClientOptions> {
     proxy
-        .naive
-        .as_deref()
+        .driver::<crate::outbound::drivers::NaiveDriver>()
+        .map(|driver| driver.options.as_ref())
         .ok_or_else(|| invalid("Naive出站未初始化"))
 }
 fn authority(target: &Target) -> io::Result<String> {
@@ -90,10 +90,10 @@ fn request(proxy: &ProxyOutbound, target: &Target) -> io::Result<Request<()>> {
     options
         .validate()
         .map_err(|_| invalid("Naive出站参数无效"))?;
-    let (username, password) = proxy
-        .credentials
-        .as_ref()
-        .ok_or_else(|| invalid("Naive缺少Basic身份"))?;
+    let (username, password) = &proxy
+        .driver::<crate::outbound::drivers::NaiveDriver>()
+        .ok_or_else(|| invalid("Naive缺少Basic身份"))?
+        .credentials;
     let mut authorization = HeaderValue::from_str(&format!(
         "Basic {}",
         STANDARD.encode(format!("{username}:{password}"))

@@ -11,7 +11,7 @@ use tokio::{
 
 fn config(default: &str) -> serde_json::Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
         "outbounds": [
             {"type": "direct", "tag": "direct"},

@@ -391,9 +391,8 @@ enum AuthOutcome {
     Rejected,
 }
 
-type H3Connection = h3::server::Connection<h3_quinn::Connection, prost::bytes::Bytes>;
-type H3RequestStream =
-    h3::server::RequestStream<h3_quinn::BidiStream<prost::bytes::Bytes>, prost::bytes::Bytes>;
+type H3Connection = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
+type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
 
 async fn handle_connection(
     incoming: quinn::Incoming,
@@ -587,7 +586,7 @@ async fn respond_masquerade(
         .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
     if *request.method() != http::Method::HEAD && !body.is_empty() {
         stream
-            .send_data(prost::bytes::Bytes::from(body))
+            .send_data(bytes::Bytes::from(body))
             .await
             .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
     }
@@ -798,8 +797,7 @@ async fn handle_stream(
         let _ = send.finish();
         return Ok(());
     }
-    let (recv, route, dial) =
-        crate::transport::sniff::sniff_route_read(ctx, tag, recv, &target).await;
+    let (recv, route, dial) = crate::sniff::sniff_route_read(ctx, tag, recv, &target).await;
     match ctx.connect_routed(tag, &route, &dial).await {
         Ok(upstream) => {
             let response = wire::encode_tcp_response(true, "", &[])?;

@@ -320,8 +320,7 @@ async fn rejected_candidates_keep_previous_revision() {
         "tag": "socks",
         "listen": format!("127.0.0.1:{proxy}"),
         "users": [{"name": "u", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
-        "certificate": "/nonexistent/cert.pem",
-        "private_key": "/nonexistent/key.pem"
+        "security": {"type": "tls", "certificate": "/nonexistent/cert.pem", "private_key": "/nonexistent/key.pem"}
     });
     cli.write_config(&invalid);
     cli.hangup();
@@ -619,7 +618,7 @@ async fn second_hangup_after_rebind_does_not_lose_the_applied_revision() {
     let first = cli.wait_apply(api, 0).await;
 
     // 再发一次，候选无效：它只能被拒，不能动第一次的结果。
-    cli.write_config(&json!({"version": 1, "inbounds": []}));
+    cli.write_config(&json!({"version": 2, "inbounds": []}));
     cli.hangup();
     let second = cli.wait_apply(api, 1).await;
 

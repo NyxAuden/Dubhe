@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "vless-httpupgrade",
+      "type": "vless",
       "tag": "vless-httpupgrade-in",
       "listen": "127.0.0.1:10083",
       "users": [
@@ -13,7 +13,8 @@
       ],
       "xudp": false,
       "allow_insecure_transport": true,
-      "httpupgrade": {
+      "transport": {
+        "type": "httpupgrade",
         "path": "/proxy"
       }
     }

@@ -485,14 +485,13 @@ fn fragmented_message_uses_one_header_and_shared_packet_id() {
 
 fn config(cert: &common::Certificate) -> serde_json::Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "tuic",
             "tag": "tuic-in",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID, "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -921,7 +920,7 @@ async fn wrong_password_is_rejected() {
 async fn datagram_relays_through_a_socks5_outbound() {
     // 落地机：SOCKS5 入口，出站直连。
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "up", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

@@ -4,8 +4,8 @@
 
 ## REALITY 组合矩阵
 
-独立的 RAW（TCP）REALITY 入口为 `vless-reality`、`vmess-reality`、`trojan-reality`；
-REALITY 也可作为以下入口的安全层：
+RAW（TCP）REALITY 入口以 `type: "vless" | "vmess" | "trojan"` 搭配 `security: {"type": "reality", ...}` 配置；
+REALITY 也可作为以下传输组合的安全层：
 
 - `vless-grpc` / `vmess-grpc` / `trojan-grpc`
 - `vless-xhttp` / `vmess-xhttp` / `trojan-xhttp`
@@ -27,7 +27,7 @@ HTTPUpgrade **不组合 REALITY**，配置阶段直接拒绝；mKCP/QUIC/XHTTP h
 
 ## 两层认证与承载
 
-新增独立 `type:"vless-reality"`、`type:"vmess-reality"` 与 `type:"trojan-reality"`，保留旧 `vless`/`trojan` 的证书/私钥语义。REALITY 的静态 X25519、SNI、shortID、版本和时间策略先验证承载；完成 TLS1.3 ClientFinished 后，VLESS UUID/flow、VMess AEAD 用户表或 Trojan 密码才决定代理身份。shortID 不是 UUID，也不是用户计量标识。VMess REALITY 复用 VMess AEAD、Mux、原生 UDP/XUDP/packetaddr 与安全策略；Trojan REALITY 复用 Trojan 的 TCP 与逐包 UDP，二者均不额外接受 `certificate`/`private_key` 或 fallback 配置。
+在 Schema v2 中，`vless` / `vmess` / `trojan` 入口通过 `security: {"type": "reality", ...}` 启用 REALITY，与普通 `security: {"type": "tls", ...}` 证书/私钥配置正交分离。REALITY 的静态 X25519、SNI、shortID、版本和时间策略先验证承载；完成 TLS1.3 ClientFinished 后，VLESS UUID/flow、VMess AEAD 用户表或 Trojan 密码才决定代理身份。shortID 不是 UUID，也不是用户计量标识。VMess REALITY 复用 VMess AEAD、Mux、原生 UDP/XUDP/packetaddr 与安全策略；Trojan REALITY 复用 Trojan 的 TCP 与逐包 UDP，二者均不额外接受 `certificate`/`private_key` 或 fallback 配置。
 
 - 无 flow：TCP、原生固定目标 UDP；命令 3/`v1.mux.cool` 进入完整 Mux，TCP 会话始终允许，UDP New/GlobalID 默认准入，`xudp:false` 时关闭，见 [Mux 说明](mux.md)。
 - 用户 `flow:"xtls-rprx-vision"`：TCP 或命令 3 Mux（TCP；`xudp` 门控 UDP），复用现有 Vision 双向 Continue/End/Direct；原生 cmd2、未知 flow 拒绝，不能降级为空 flow。Vision + 命令 3 仍要求外层 TLS1.3。

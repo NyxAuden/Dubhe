@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [{
     "type": "vmess",
     "tag": "vmess-in",

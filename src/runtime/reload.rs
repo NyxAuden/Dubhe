@@ -30,12 +30,11 @@ impl HotReloadHandle {
         };
         // 反向 portal 的隧道属于旧 Context；热替换会丢失已注册隧道。
         if previous.has_reverse()
-            || previous.has_reverse_bridges()
-            || !config.reverse_bridges.is_empty()
+            || config.reverse_bridge_services().next().is_some()
             || config
                 .outbounds
                 .iter()
-                .any(|outbound| outbound.kind == crate::config::OutboundKind::Reverse)
+                .any(|outbound| outbound.kind() == crate::config::OutboundKind::Reverse)
         {
             return Ok(false);
         }

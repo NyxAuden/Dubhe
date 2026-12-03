@@ -117,8 +117,11 @@ async fn vision_example_checks_starts_and_transfers_after_placeholder_replacemen
     assert!(dubhe::Config::from_json(&value.to_string()).is_err());
     value["inbounds"][0]["listen"] = json!("127.0.0.1:0");
     value["inbounds"][0]["users"][0]["uuid"] = json!("11111111-1111-1111-1111-111111111111");
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let cfg = dubhe::Config::from_json(&value.to_string()).unwrap();
     dubhe::Server::check(&cfg).unwrap();
     let path = cert.dir.path().join("vision-config.json");
@@ -152,7 +155,7 @@ fn config(cert: &Certificate) -> Value {
     value["inbounds"] = json!([{"type":"vless","tag":"vision","listen":"127.0.0.1:0","xudp":true,
         "users":[{"name":"vision","uuid":"11111111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision"},
             {"name":"plain","uuid":"22222222-2222-2222-2222-222222222222"}],
-        "certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}]);
+        "security":{"type":"tls","certificate":cert.dir.path().join("cert.pem"),"private_key":cert.dir.path().join("key.pem")}}]);
     value
 }
 async fn connect(cert: &Certificate, addr: SocketAddr, tls13: bool) -> TlsStream<TcpStream> {

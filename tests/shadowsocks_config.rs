@@ -37,7 +37,7 @@ fn config(method: &str, multiple: bool) -> Value {
         ]);
     }
     json!({
-        "version": 1, "inbounds": [inbound],
+        "version": 2, "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
     })

@@ -16,8 +16,8 @@ async fn wss_only_negotiates_http11_or_no_alpn_and_rejects_h2_only() {
         let cert = Certificate::new();
         let mut value = socks_config();
         let mut inbound = cert.inbound();
-        inbound["type"] = json!(kind);
-        inbound["websocket"] = json!({"path":"/proxy"});
+        inbound["type"] = json!(kind.strip_suffix("-ws").unwrap());
+        inbound["transport"] = json!({"type":"ws","path":"/proxy"});
         if kind != "trojan-ws" {
             inbound["users"] = json!([{"name":"test", "uuid":client::UUID}]);
         }

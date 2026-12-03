@@ -34,7 +34,7 @@ const NETWORK_UDP: u8 = 0x02;
 fn context() -> Arc<Context> {
     let config = Config::from_json(
         r#"{
-            "version": 1,
+            "version": 2,
             "inbounds": [{"type":"socks5","tag":"test","listen":"127.0.0.1:0"}],
             "outbounds": [{"type":"direct","tag":"direct"}],
             "route": {"default":"direct"},
@@ -244,7 +244,7 @@ async fn start_with(allow_udp: bool) -> (DuplexStream, tokio::task::JoinHandle<i
 fn sniff_context(extra: &str) -> Arc<Context> {
     let config = Config::from_json(&format!(
         r#"{{
-            "version": 1,
+            "version": 2,
             "inbounds": [{{"type":"socks5","tag":"test","listen":"127.0.0.1:0"}}],
             "outbounds": [
                 {{"type":"direct","tag":"direct"}},

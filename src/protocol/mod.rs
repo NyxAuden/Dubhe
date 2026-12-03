@@ -1,13 +1,20 @@
-pub mod address;
+pub use dubhe_core::address;
 pub mod http;
+#[cfg(feature = "shadowsocks")]
 pub(crate) mod shadowsocks;
+#[cfg(feature = "snell")]
 pub(crate) mod snell;
+#[cfg(feature = "snell")]
 pub(crate) mod snell_v6;
 pub mod socks5;
+#[cfg(feature = "trojan")]
 pub mod trojan;
-pub mod vision;
+pub use dubhe_tls::vision_codec as vision;
+#[cfg(feature = "vless")]
 pub mod vless;
+#[cfg(feature = "vmess")]
 pub(crate) mod vmess;
+#[cfg(any(feature = "vless", feature = "vmess"))]
 pub mod xudp;
 
 #[cfg(test)]

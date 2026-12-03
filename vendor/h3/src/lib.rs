@@ -1,6 +1,12 @@
 //! HTTP/3 client and server
 #![deny(missing_docs, clippy::self_named_module_files)]
-#![allow(clippy::derive_partial_eq_without_eq)]
+#![allow(
+    clippy::derive_partial_eq_without_eq,
+    unused_imports,
+    unused_variables,
+    dead_code,
+    mismatched_lifetime_syntaxes
+)]
 
 pub mod client;
 

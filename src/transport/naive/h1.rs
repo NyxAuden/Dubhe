@@ -10,7 +10,7 @@ pub(super) fn serve<'a, S>(
     users: &'a [crate::config::User],
     ctx: Arc<Context>,
     deadline: Instant,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
 ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

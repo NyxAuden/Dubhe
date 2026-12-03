@@ -37,7 +37,7 @@ if "$BIN" --version >/dev/null 2>&1; then ok "version"; else bad "version"; fi
 # 2) 配置 check：一条允许 127.0.0.2 的规则
 cat > allow.json <<JSON
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:${SOCKS_PORT}"}],
   "outbounds": [{"type":"direct","tag":"direct"}],
   "route": {"default":"direct","rules":[
@@ -113,7 +113,7 @@ PY
     # 5) 拒绝路径：显式 reject 规则必须让拨号在建立前失败，且目标不应收到连接。
     cat > reject.json <<JSON
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [{"type":"socks5","tag":"in","listen":"127.0.0.1:$((SOCKS_PORT+1))"}],
   "outbounds": [{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
   "route": {"default":"direct","rules":[

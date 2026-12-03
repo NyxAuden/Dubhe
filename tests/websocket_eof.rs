@@ -23,8 +23,8 @@ const VLESS_UUID: &str = "11111111-1111-1111-1111-111111111111";
 fn config(protocol: &str, cert: Option<&Certificate>) -> Value {
     let mut value = socks_config();
     let mut inbound = json!({
-        "type":protocol, "tag":"ws-eof", "listen":"127.0.0.1:0",
-        "websocket":{"path":"/proxy"}
+        "type":protocol.strip_suffix("-ws").unwrap_or(protocol), "tag":"ws-eof", "listen":"127.0.0.1:0",
+        "transport":{"type":"ws","path":"/proxy"}
     });
     inbound["users"] = match protocol {
         "vmess-ws" => json!([{"name":"test","uuid":client::UUID}]),
@@ -33,8 +33,11 @@ fn config(protocol: &str, cert: Option<&Certificate>) -> Value {
         _ => unreachable!(),
     };
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else if protocol != "vmess-ws" {
         inbound["allow_insecure_transport"] = json!(true);
     }

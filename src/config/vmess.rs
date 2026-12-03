@@ -1,7 +1,7 @@
-use std::{collections::HashSet, fmt, path::PathBuf};
+use std::{collections::HashSet, fmt};
 
 use anyhow::{Result, anyhow, ensure};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use super::parse_uuid;
 
@@ -20,13 +20,6 @@ impl fmt::Debug for VmessUser {
             .field("uuid", &"[REDACTED]")
             .finish()
     }
-}
-
-// 缺省表示直承载；显式 null 不是路径，不能静默关闭 TLS。
-pub(super) fn present_tls_path<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<PathBuf>, D::Error> {
-    PathBuf::deserialize(deserializer).map(Some)
 }
 
 pub(super) fn validate_users(users: &[VmessUser], inbound_index: usize) -> Result<()> {
@@ -63,7 +56,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::{Config, Inbound, VlessFlow};
+    use crate::config::{Config, VlessFlow};
 
     const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
     const OTHER_UUID: &str = "f0e1d2c3-b4a5-9687-7869-5a4b3c2d1e0f";
@@ -71,7 +64,7 @@ mod tests {
 
     fn valid_value() -> Value {
         json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [{
                 "type": "vmess", "tag": "vmess", "listen": "127.0.0.1:0",
                 "users": [{"name": "alice", "uuid": UUID}]
@@ -117,18 +110,15 @@ mod tests {
         assert_eq!(inbound.tag(), "vmess");
         assert_eq!(inbound.listen(), "127.0.0.1:0".parse().unwrap());
         assert_eq!(inbound.tls_paths(), None);
+        assert!(inbound.security.is_none());
         assert!(matches!(
-            inbound,
-            Inbound::Vmess {
-                users,
-                xudp: true,
-                packetaddr: false,
-                allow_insecure_body: false,
-                allow_authenticated_length: false,
-                certificate: None,
-                private_key: None,
-                ..
-            } if users.len() == 2
+            &inbound.spec,
+            crate::config::InboundSpec::Vmess(v)
+                if v.users.len() == 2
+                    && v.xudp
+                    && !v.packetaddr
+                    && !v.allow_insecure_body
+                    && !v.allow_authenticated_length
         ));
         assert_eq!(config.limits.max_vmess_replay_entries, 65_536);
         assert_eq!(config.limits.max_replay_entries, 65_536);
@@ -146,9 +136,7 @@ mod tests {
         ] {
             assert_eq!(inbound[field], false, "{field}");
         }
-        for field in ["certificate", "private_key"] {
-            assert!(inbound.get(field).is_none(), "{field}");
-        }
+        assert!(inbound.get("security").is_none());
         assert_eq!(
             serde_json::to_value(parse(&serialized).unwrap()).unwrap(),
             serialized
@@ -159,8 +147,11 @@ mod tests {
     fn vmess_tls_pair_roundtrips_without_enabling_other_options() {
         let mut value = valid_value();
         value["inbounds"][0]["listen"] = json!("[::1]:8443");
-        value["inbounds"][0]["certificate"] = json!("vmess-cert.pem");
-        value["inbounds"][0]["private_key"] = json!("vmess-key.pem");
+        value["inbounds"][0]["security"] = json!({
+            "type": "tls",
+            "certificate": "vmess-cert.pem",
+            "private_key": "vmess-key.pem"
+        });
         let config = parse(&value).unwrap();
         assert_eq!(config.inbounds[0].listen(), "[::1]:8443".parse().unwrap());
         assert_eq!(
@@ -168,8 +159,15 @@ mod tests {
             Some((Path::new("vmess-cert.pem"), Path::new("vmess-key.pem")))
         );
         let serialized = serde_json::to_value(&config).unwrap();
-        assert_eq!(serialized["inbounds"][0]["certificate"], "vmess-cert.pem");
-        assert_eq!(serialized["inbounds"][0]["private_key"], "vmess-key.pem");
+        assert_eq!(serialized["inbounds"][0]["security"]["type"], "tls");
+        assert_eq!(
+            serialized["inbounds"][0]["security"]["certificate"],
+            "vmess-cert.pem"
+        );
+        assert_eq!(
+            serialized["inbounds"][0]["security"]["private_key"],
+            "vmess-key.pem"
+        );
         assert_eq!(serialized["inbounds"][0]["allow_insecure_body"], false);
         assert_eq!(
             serialized["inbounds"][0]["allow_authenticated_length"],
@@ -197,22 +195,15 @@ mod tests {
                 value["inbounds"][0][*field] = json!(bits & (1 << bit) != 0);
             }
             let config = parse(&value).unwrap();
-            let Inbound::Vmess {
-                xudp,
-                packetaddr,
-                allow_insecure_body,
-                allow_authenticated_length,
-                ..
-            } = &config.inbounds[0]
-            else {
+            let crate::config::InboundSpec::Vmess(vmess) = &config.inbounds[0].spec else {
                 panic!()
             };
             assert_eq!(
                 [
-                    *xudp,
-                    *packetaddr,
-                    *allow_insecure_body,
-                    *allow_authenticated_length
+                    vmess.xudp,
+                    vmess.packetaddr,
+                    vmess.allow_insecure_body,
+                    vmess.allow_authenticated_length
                 ],
                 [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0]
             );
@@ -254,18 +245,21 @@ mod tests {
     fn vmess_tls_rejects_half_pairs_and_empty_paths() {
         for field in ["certificate", "private_key"] {
             let mut value = valid_value();
-            value["inbounds"][0][field] = json!(SECRET);
+            value["inbounds"][0]["security"] = json!({"type": "tls", field: SECRET});
             let error = parse(&value).unwrap_err();
-            assert!(error.to_string().contains("必须成对配置"));
+            assert!(error.to_string().contains("缺少必填字段"));
             assert_sanitized(&error);
-            value["inbounds"][0]["certificate"] = json!("cert.pem");
-            value["inbounds"][0]["private_key"] = json!("key.pem");
-            value["inbounds"][0][field] = json!("");
+            value["inbounds"][0]["security"] = json!({
+                "type": "tls",
+                "certificate": "cert.pem",
+                "private_key": "key.pem"
+            });
+            value["inbounds"][0]["security"][field] = json!("");
             let error = parse(&value).unwrap_err();
             assert!(
                 error
                     .to_string()
-                    .contains(&format!("inbounds[0].{field} 不得为空"))
+                    .contains(&format!("inbounds[0].security.{field} 不得为空"))
             );
             assert_sanitized(&error);
         }
@@ -286,17 +280,21 @@ mod tests {
                 ] {
                     let mut value = valid_value();
                     if paired {
-                        value["inbounds"][0]["certificate"] = json!("cert.pem");
-                        value["inbounds"][0]["private_key"] = json!("key.pem");
+                        value["inbounds"][0]["security"] = json!({
+                            "type": "tls",
+                            "certificate": "cert.pem",
+                            "private_key": "key.pem"
+                        });
+                        value["inbounds"][0]["security"][field] = invalid;
+                    } else {
+                        value["inbounds"][0]["security"] = json!({"type": "tls", field: invalid});
                     }
-                    value["inbounds"][0][field] = invalid;
                     assert_sanitized(&parse(&value).unwrap_err());
                 }
             }
         }
         let mut value = valid_value();
-        value["inbounds"][0]["certificate"] = Value::Null;
-        value["inbounds"][0]["private_key"] = Value::Null;
+        value["inbounds"][0]["security"] = Value::Null;
         assert_sanitized(&parse(&value).unwrap_err());
     }
 
@@ -310,10 +308,10 @@ mod tests {
             match parse(&value) {
                 Ok(config) => {
                     assert!(valid, "用户数 {count}");
-                    let Inbound::Vmess { users, .. } = &config.inbounds[0] else {
+                    let crate::config::InboundSpec::Vmess(vmess) = &config.inbounds[0].spec else {
                         panic!()
                     };
-                    assert_eq!(users.len(), count);
+                    assert_eq!(vmess.users.len(), count);
                 }
                 Err(error) => {
                     assert!(!valid, "用户数 {count}");
@@ -467,7 +465,9 @@ mod tests {
                 let mut value = valid_value();
                 value.pointer_mut(pointer).unwrap()[field] = json!(SECRET);
                 let error = parse(&value).unwrap_err();
-                assert!(error.to_string().contains("未知字段"), "{pointer}/{field}");
+                if !(pointer == "/inbounds/0" && matches!(field, "security" | "transport")) {
+                    assert!(error.to_string().contains("未知字段"), "{pointer}/{field}");
+                }
                 assert_sanitized(&error);
             }
             for field in ["alter_id", "alterId"] {
@@ -497,8 +497,11 @@ mod tests {
     #[test]
     fn vmess_duplicate_fields_are_rejected_without_echoing_values() {
         let mut value = valid_value();
-        value["inbounds"][0]["certificate"] = json!("cert.pem");
-        value["inbounds"][0]["private_key"] = json!("key.pem");
+        value["inbounds"][0]["security"] = json!({
+            "type": "tls",
+            "certificate": "cert.pem",
+            "private_key": "key.pem"
+        });
         for field in [
             "xudp",
             "packetaddr",
@@ -519,8 +522,7 @@ mod tests {
             ("packetaddr", json!(false)),
             ("allow_insecure_body", json!(false)),
             ("allow_authenticated_length", json!(false)),
-            ("certificate", json!("cert.pem")),
-            ("private_key", json!("key.pem")),
+            ("security", value["inbounds"][0]["security"].clone()),
             ("max_vmess_replay_entries", json!(1)),
         ] {
             let needle = format!("\"{field}\":{original}");
@@ -535,9 +537,10 @@ mod tests {
     #[test]
     fn vmess_debug_redacts_uuid_at_user_inbound_and_config_levels() {
         let config = parse(&valid_value()).unwrap();
-        let Inbound::Vmess { users, .. } = &config.inbounds[0] else {
+        let crate::config::InboundSpec::Vmess(vmess) = &config.inbounds[0].spec else {
             panic!()
         };
+        let users = &vmess.users;
         for rendered in [
             format!("{:?}", users[0]),
             format!("{:#?}", users[0]),
@@ -554,63 +557,47 @@ mod tests {
     #[test]
     fn vmess_direct_validation_preserves_all_configuration_guards() {
         let mut config = parse(&valid_value()).unwrap();
-        let Inbound::Vmess { users, .. } = &mut config.inbounds[0] else {
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        users[0].uuid = SECRET.into();
+        vmess.users[0].uuid = SECRET.into();
         assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess { users, .. } = &mut config.inbounds[0] else {
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        users[0].uuid = UUID.into();
-        users[0].name.clear();
+        vmess.users[0].uuid = UUID.into();
+        vmess.users[0].name.clear();
         assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess { users, .. } = &mut config.inbounds[0] else {
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        users[0].name = "alice".into();
-        users.push(VmessUser {
+        vmess.users[0].name = "alice".into();
+        vmess.users.push(VmessUser {
             name: "bob".into(),
             uuid: UUID.to_uppercase(),
         });
         assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess {
-            users, certificate, ..
-        } = &mut config.inbounds[0]
-        else {
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        users.pop();
-        *certificate = Some(SECRET.into());
+        vmess.users.pop();
+        config.inbounds[0].security = Some(crate::config::InboundSecurity::Tls(
+            crate::config::TlsServer {
+                certificate: std::path::PathBuf::new(),
+                private_key: "key.pem".into(),
+            },
+        ));
         assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess {
-            certificate,
-            private_key,
-            ..
-        } = &mut config.inbounds[0]
-        else {
+        config.inbounds[0].security = None;
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        *certificate = Some(PathBuf::new());
-        *private_key = Some("key.pem".into());
+        vmess.users.clear();
         assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess {
-            certificate,
-            private_key,
-            users,
-            ..
-        } = &mut config.inbounds[0]
-        else {
+        let crate::config::InboundSpec::Vmess(vmess) = &mut config.inbounds[0].spec else {
             panic!()
         };
-        *certificate = None;
-        *private_key = None;
-        users.clear();
-        assert_sanitized(&config.validate().unwrap_err());
-        let Inbound::Vmess { users, .. } = &mut config.inbounds[0] else {
-            panic!()
-        };
-        *users = (0..1025)
+        vmess.users = (0..1025)
             .map(|index| VmessUser {
                 name: format!("user-{index}"),
                 uuid: format!("00000000-0000-0000-0000-{index:012x}"),
@@ -677,20 +664,21 @@ mod tests {
         let mut value = valid_value();
         value["inbounds"].as_array_mut().unwrap().extend([
             json!({"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}),
-            json!({"type": "trojan", "tag": "trojan", "listen": "127.0.0.1:0", "users": [{"name": "alice", "password": SECRET}], "certificate": "cert.pem", "private_key": "key.pem"}),
-            json!({"type": "vless", "tag": "vless", "listen": "127.0.0.1:0", "users": [{"name": "alice", "uuid": UUID}, {"name": "vision", "uuid": OTHER_UUID, "flow": "xtls-rprx-vision"}], "certificate": "cert.pem", "private_key": "key.pem"}),
+            json!({"type": "trojan", "tag": "trojan", "listen": "127.0.0.1:0", "users": [{"name": "alice", "password": SECRET}], "security": {"type": "tls", "certificate": "cert.pem", "private_key": "key.pem"}}),
+            json!({"type": "vless", "tag": "vless", "listen": "127.0.0.1:0", "users": [{"name": "alice", "uuid": UUID}, {"name": "vision", "uuid": OTHER_UUID, "flow": "xtls-rprx-vision"}], "security": {"type": "tls", "certificate": "cert.pem", "private_key": "key.pem"}}),
             json!({"type": "shadowsocks", "tag": "ss", "listen": "127.0.0.1:0", "method": "aes-128-gcm", "password": SECRET}),
         ]);
         let config = parse(&value).unwrap();
-        assert!(
-            matches!(&config.inbounds[1], Inbound::Socks5 { users, allow_insecure: false, .. } if users.is_empty())
-        );
-        let Inbound::Vless { users, xudp, .. } = &config.inbounds[3] else {
+        assert!(matches!(
+            &config.inbounds[1].spec,
+            crate::config::InboundSpec::Socks5(s) if s.users.is_empty() && !s.allow_insecure
+        ));
+        let crate::config::InboundSpec::Vless(vless) = &config.inbounds[3].spec else {
             panic!()
         };
-        assert!(*xudp);
-        assert_eq!(users[0].flow, VlessFlow::None);
-        assert_eq!(users[1].flow, VlessFlow::Vision);
+        assert!(vless.xudp);
+        assert_eq!(vless.users[0].flow, VlessFlow::None);
+        assert_eq!(vless.users[1].flow, VlessFlow::Vision);
         assert_eq!(config.inbounds[0].tls_paths(), None);
         assert_eq!(config.inbounds[1].tls_paths(), None);
         assert_eq!(config.inbounds[4].tls_paths(), None);
@@ -701,13 +689,13 @@ mod tests {
             );
             for field in ["certificate", "private_key"] {
                 let mut missing = value.clone();
-                missing["inbounds"][index]
+                missing["inbounds"][index]["security"]
                     .as_object_mut()
                     .unwrap()
                     .remove(field);
                 assert_sanitized(&parse(&missing).unwrap_err());
                 let mut null = value.clone();
-                null["inbounds"][index][field] = Value::Null;
+                null["inbounds"][index]["security"][field] = Value::Null;
                 assert_sanitized(&parse(&null).unwrap_err());
             }
         }

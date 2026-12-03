@@ -7,9 +7,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderValue, Response, StatusCode};
-use prost::bytes::Bytes;
 use tokio::io::AsyncRead;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -30,7 +30,7 @@ pub(crate) async fn serve(
     config: Arc<Inbound>,
     tls: Option<crate::tls::ServerTls>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     global_streams: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -41,10 +41,10 @@ pub(crate) async fn serve(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive TLS握手超时"))??;
     let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-    let Inbound::Naive { h1_padding, .. } = &*config else {
+    let crate::config::InboundSpec::Naive(naive) = &config.spec else {
         return Err(io::Error::other("入口不是 Naive"));
     };
-    let h1_padding = *h1_padding;
+    let h1_padding = naive.h1_padding;
     match alpn.as_deref() {
         Some(b"h2") => {
             serve_h2(
@@ -61,8 +61,10 @@ pub(crate) async fn serve(
         }
         Some(b"http/1.1") | None => {
             // H1 每承载一条连接只跑一次 relay，不需要共享快照。
-            let (tag, users) = match &*config {
-                Inbound::Naive { tag, users, .. } => (tag.clone(), users.clone()),
+            let (tag, users) = match &config.spec {
+                crate::config::InboundSpec::Naive(naive) => {
+                    (config.tag.clone(), naive.users.clone())
+                }
                 _ => return Err(io::Error::other("入口不是 Naive")),
             };
             if h1_padding {
@@ -84,7 +86,7 @@ async fn serve_h2<S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>
     config: Arc<Inbound>,
     ctx: &Arc<Context>,
     deadline: Instant,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     global_streams: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -170,11 +172,11 @@ async fn handle_stream(
     ctx: &Arc<Context>,
     auth: &tokio::sync::watch::Sender<bool>,
 ) -> io::Result<()> {
-    let Inbound::Naive { tag, users, .. } = config else {
+    let crate::config::InboundSpec::Naive(naive) = &config.spec else {
         return Err(io::Error::other("入口不是 Naive"));
     };
-    let tag = tag.as_str();
-    let users = users.as_slice();
+    let tag = config.tag.as_str();
+    let users = naive.users.as_slice();
     if request.method() != ::http::Method::CONNECT {
         reject(&mut respond, StatusCode::METHOD_NOT_ALLOWED)?;
         return Ok(());

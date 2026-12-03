@@ -64,7 +64,7 @@ async fn urltest_switches_away_from_a_failing_member() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let dead = closed_port();
     let running = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
         "outbounds": [
             {"type": "socks5", "tag": "dead", "endpoint": dead.to_string()},

@@ -8,10 +8,429 @@ license = "GPL-3.0-only"
 description = "独立的模块化服务端代理内核"
 
 [features]
+# 默认构建即全功能单内核；各协议/传输/Geo/工具均以细粒度 feature 解耦，
+# 需要定制裁剪时可使用 `--no-default-features --features standard,...` 按需组合。
+default = [
+    "standard",
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "snell",
+    "naive",
+    "shadowtls",
+    "transport-http",
+    "transport-quic",
+    "transport-kcp",
+    "wireguard",
+    "nw3",
+    "geo",
+    "tools",
+]
+
+# 细粒度功能开关
+standard = []
+vless = ["dep:dubhe-mux", "dep:blake3", "dep:chacha20poly1305"]
+vmess = [
+    "dep:dubhe-mux",
+    "dep:chacha20poly1305",
+    "dep:crc32fast",
+    "dep:ctr",
+    "dep:md-5",
+    "dep:shake",
+]
+trojan = []
+shadowsocks = ["dep:shadowsocks"]
+quic = ["dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "dep:futures-util"]
+hysteria2 = ["quic", "dep:blake2"]
+tuic = ["quic"]
+anytls = ["dep:futures-util"]
+snell = ["dep:argon2", "dep:blake2"]
+naive = ["quic", "dep:futures-util"]
+shadowtls = []
+transport-http = ["dep:tokio-tungstenite", "dep:tungstenite", "dep:futures-util", "dep:prost"]
+transport-quic = ["quic"]
+transport-kcp = []
+wireguard = ["dep:boringtun", "dep:smoltcp"]
+nw3 = ["dep:nowhere"]
+geo = ["dep:dubhe-geo"]
+tools = []
+
 # 仅用于独立 fuzz 包暴露公开解析入口；生产构建不启用。
-fuzzing = []
+fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "transport-http"]
 
 [dependencies]
+dubhe-core = { path = "crates/dubhe-core" }
+dubhe-geo = { path = "crates/dubhe-geo", optional = true }
+dubhe-mux = { path = "crates/dubhe-mux", optional = true }
+dubhe-tls = { path = "crates/dubhe-tls" }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+argon2 = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
+blake2 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+bytes = { workspace = true }
+chacha20poly1305 = { workspace = true, optional = true }
+clap = { workspace = true }
+crc32fast = { workspace = true, optional = true }
+cryptoxide = { workspace = true }
+ctr = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
+quinn-proto = { workspace = true, optional = true }
+shake = { workspace = true, optional = true }
+hickory-resolver = { workspace = true }
+http = { workspace = true }
+ml-kem = { workspace = true }
+nowhere = { workspace = true, optional = true }
+httparse = { workspace = true }
+futures-util = { workspace = true, optional = true }
+h2 = { workspace = true }
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
+ipnet = { workspace = true }
+rcgen = { workspace = true }
+regex = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+boringtun = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true }
+shadowsocks = { workspace = true, optional = true }
+subtle = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tungstenite = { workspace = true, optional = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+aes = "0.9"
+prost = { workspace = true }
+rcgen = "0.13"
+tempfile = { workspace = true }
+yasna = "=0.5.2"
+
+# 按 feature 门控的集成测试：保证默认全量及 `--no-default-features --features ...`
+# 定制裁剪构建下 `cargo test --all-targets` 与 `cargo clippy --all-targets` 均能直接通过。
+[[test]]
+name = "anytls"
+required-features = ["anytls"]
+
+[[test]]
+name = "anytls_pool"
+required-features = ["anytls"]
+
+[[test]]
+name = "apply_status"
+required-features = ["vless"]
+
+[[test]]
+name = "cert_reload"
+required-features = ["trojan"]
+
+[[test]]
+name = "cli"
+required-features = ["vless", "vmess", "trojan", "shadowsocks", "transport-http", "tools"]
+
+[[test]]
+name = "examples"
+required-features = ["trojan"]
+
+[[test]]
+name = "fallback"
+required-features = ["trojan", "vless"]
+
+[[test]]
+name = "geo_routing"
+required-features = ["geo"]
+
+[[test]]
+name = "grpc_inbound"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "hot_reload"
+required-features = ["geo"]
+
+[[test]]
+name = "httpupgrade"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "hysteria2"
+required-features = ["hysteria2"]
+
+[[test]]
+name = "integration"
+required-features = ["trojan"]
+
+[[test]]
+name = "kcp"
+required-features = ["vless", "vmess", "trojan", "transport-kcp"]
+
+[[test]]
+name = "kcp_outbound_client"
+required-features = ["vless", "vmess", "trojan", "transport-kcp"]
+
+[[test]]
+name = "naive"
+required-features = ["naive"]
+
+[[test]]
+name = "naive_h1_outbound"
+required-features = ["naive"]
+
+[[test]]
+name = "naive_h1_padding"
+required-features = ["naive"]
+
+[[test]]
+name = "naive_h3"
+required-features = ["naive"]
+
+[[test]]
+name = "naive_outbound"
+required-features = ["naive", "transport-http"]
+
+[[test]]
+name = "nw3"
+required-features = ["nw3"]
+
+[[test]]
+name = "outbound_protocols"
+required-features = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "transport-http"]
+
+[[test]]
+name = "outbound_udp"
+required-features = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "transport-http"]
+
+[[test]]
+name = "quic_outbound_client"
+required-features = ["vless", "vmess", "trojan", "transport-http", "transport-quic"]
+
+[[test]]
+name = "reality_boundaries"
+required-features = ["vless"]
+
+[[test]]
+name = "reality_composition"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "reality_fallback"
+required-features = ["vless"]
+
+[[test]]
+name = "reality_inbound"
+required-features = ["vless"]
+
+[[test]]
+name = "reality_lifecycle"
+required-features = ["vless"]
+
+[[test]]
+name = "reality_official_outbound"
+required-features = ["vless"]
+
+[[test]]
+name = "reality_outbound"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "reality_udp"
+required-features = ["vless"]
+
+[[test]]
+name = "reference_clients"
+required-features = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "snell", "naive", "shadowtls", "transport-http", "transport-quic", "transport-kcp", "geo"]
+
+[[test]]
+name = "resources"
+required-features = ["trojan"]
+
+[[test]]
+name = "reverse_bridge"
+required-features = ["vless"]
+
+[[test]]
+name = "reverse_official_bridge"
+required-features = ["vless"]
+
+[[test]]
+name = "shadowsocks_config"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowsocks_dependency"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowsocks_listener"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowsocks_resources"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowsocks_udp"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowsocks_udp_wire"
+required-features = ["shadowsocks"]
+
+[[test]]
+name = "shadowtls"
+required-features = ["shadowtls"]
+
+[[test]]
+name = "shadowtls_outbound"
+required-features = ["shadowsocks", "shadowtls"]
+
+[[test]]
+name = "shutdown"
+required-features = ["vless"]
+
+[[test]]
+name = "snell"
+required-features = ["snell"]
+
+[[test]]
+name = "snell_obfs"
+required-features = ["snell"]
+
+[[test]]
+name = "snell_outbound"
+required-features = ["snell", "transport-http"]
+
+[[test]]
+name = "snell_reuse"
+required-features = ["snell"]
+
+[[test]]
+name = "sniffing"
+required-features = ["vless"]
+
+[[test]]
+name = "startup_order"
+required-features = ["vless", "nw3"]
+
+[[test]]
+name = "tuic"
+required-features = ["tuic"]
+
+[[test]]
+name = "tuic_outbound_modern"
+required-features = ["tuic"]
+
+[[test]]
+name = "tunnel_outbound_udp"
+required-features = ["wireguard"]
+
+[[test]]
+name = "uot"
+required-features = ["vless", "vmess"]
+
+[[test]]
+name = "v2ray_transports"
+required-features = ["vless", "vmess", "trojan", "transport-quic"]
+
+[[test]]
+name = "vision"
+required-features = ["vless"]
+
+[[test]]
+name = "vless"
+required-features = ["vless"]
+
+[[test]]
+name = "vmess"
+required-features = ["vmess"]
+
+[[test]]
+name = "websocket_alpn"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "websocket_early"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "websocket_eof"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "websocket_examples"
+required-features = ["vless", "vmess", "trojan", "transport-http"]
+
+[[test]]
+name = "websocket_library"
+required-features = ["transport-http"]
+
+[[test]]
+name = "websocket_trojan"
+required-features = ["trojan", "transport-http"]
+
+[[test]]
+name = "websocket_vless"
+required-features = ["vless", "transport-http"]
+
+[[test]]
+name = "websocket_vmess"
+required-features = ["vmess", "transport-http"]
+
+[[test]]
+name = "wireguard_server"
+required-features = ["wireguard"]
+
+[[test]]
+name = "xhttp"
+required-features = ["vless", "vmess", "trojan", "transport-http", "quic"]
+
+[[test]]
+name = "xhttp_outbound_client"
+required-features = ["vless", "transport-http", "quic"]
+
+[[test]]
+name = "xudp"
+required-features = ["vless"]
+
+[patch.crates-io]
+# 上游 blake3 的 derive-key 上下文只接受 &str；VLESS Encryption 需要任意字节上下文，
+# 因此本地补丁新增 `hash_derive_key_context_bytes`（见 vendor/blake3/PATCH.md）。
+blake3 = { path = "vendor/blake3" }
+rustls = { path = "vendor/rustls" }
+shadowsocks = { path = "vendor/shadowsocks" }
+h3 = { path = "vendor/h3" }
+h3-quinn = { path = "vendor/h3-quinn" }
+
+[workspace]
+members = ["crates/*", "vendor/shadowsocks"]
+default-members = [".", "crates/*"]
+# 固定版本的上游 HTTP/3 源码只作为依赖编译，不进入 workspace 成员与测试面。
+exclude = ["fuzz", "vendor/blake3", "vendor/h3", "vendor/h3-quinn", "vendor/h3-datagram", "vendor/nowhere"]
+
+[workspace.dependencies]
+dubhe-core = { path = "crates/dubhe-core" }
+dubhe-geo = { path = "crates/dubhe-geo" }
+dubhe-mux = { path = "crates/dubhe-mux" }
+dubhe-tls = { path = "crates/dubhe-tls" }
 aes = { version = "=0.9.4", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"
@@ -40,6 +459,7 @@ ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "g
 nowhere = { path = "vendor/nowhere" }
 httparse = { version = "=1.10.1", default-features = false, features = ["std"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = { version = "=0.4.3", default-features = false }
 h2 = { version = "=0.4.20", default-features = false }
 h3 = { version = "=0.0.8", default-features = false }
 h3-quinn = { version = "=0.0.10", default-features = false, features = ["datagram"] }
@@ -58,6 +478,7 @@ smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "m
 shadowsocks = { version = "=1.25.0", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "aead-2022-no-udp-cipher-cache"] }
 subtle = "2"
 socket2 = "0.6"
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -68,27 +489,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 url = "2"
 x509-parser = { version = "=0.18.1", default-features = false }
-
-[dev-dependencies]
-aes = "0.9"
-rcgen = "0.13"
-tempfile = "3"
 yasna = "=0.5.2"
-
-[patch.crates-io]
-# 上游 blake3 的 derive-key 上下文只接受 &str；VLESS Encryption 需要任意字节上下文，
-# 因此本地补丁新增 `hash_derive_key_context_bytes`（见 vendor/blake3/PATCH.md）。
-blake3 = { path = "vendor/blake3" }
-rustls = { path = "vendor/rustls" }
-shadowsocks = { path = "vendor/shadowsocks" }
-h3 = { path = "vendor/h3" }
-h3-quinn = { path = "vendor/h3-quinn" }
-
-[workspace]
-members = ["vendor/shadowsocks"]
-default-members = ["."]
-# 固定版本的上游 HTTP/3 源码只作为依赖编译，不进入 workspace 成员与测试面。
-exclude = ["fuzz", "vendor/blake3", "vendor/h3", "vendor/h3-quinn", "vendor/h3-datagram", "vendor/nowhere"]
 
 [profile.release]
 lto = "thin"

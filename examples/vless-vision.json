@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
       "type": "vless",
@@ -13,13 +13,24 @@
           "flow": "xtls-rprx-vision"
         }
       ],
-      "certificate": "/absolute/path/to/fullchain.pem",
-      "private_key": "/absolute/path/to/private-key.pem"
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
     }
   ],
   "outbounds": [
-    {"type": "direct", "tag": "direct"},
-    {"type": "reject", "tag": "reject"}
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": {"default": "direct"}
+  "route": {
+    "default": "direct"
+  }
 }

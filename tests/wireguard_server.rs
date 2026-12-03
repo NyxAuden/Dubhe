@@ -42,7 +42,7 @@ fn public_of(secret: &[u8; 32]) -> [u8; 32] {
 
 fn config() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "wireguard",
             "tag": "wg",
@@ -411,7 +411,7 @@ async fn tunnel_relays_tcp_and_udp_echo() {
 async fn udp_follows_socks5_upstream_and_counts_business_bytes() {
     let echo = Echo::udp("127.0.0.1").await;
     let upstream = Running::start(json!({
-        "version":1,
+        "version":2,
         "inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"direct","tag":"direct"}],
         "route":{"default":"direct"},

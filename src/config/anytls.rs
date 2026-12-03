@@ -14,8 +14,10 @@ pub struct AnyTlsClientOptions {
     #[serde(default)]
     pub min_idle_session: usize,
 }
+pub(super) const DEFAULT_INTERVAL_MS: u64 = 30_000;
+
 const fn default_interval() -> u64 {
-    30_000
+    DEFAULT_INTERVAL_MS
 }
 impl Default for AnyTlsClientOptions {
     fn default() -> Self {

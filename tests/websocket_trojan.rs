@@ -26,16 +26,19 @@ type Client = ws::Peer<Box<dyn Io>>;
 fn config(cert: Option<&Certificate>) -> Value {
     let mut value = socks_config();
     let mut inbound = json!({
-        "type":"trojan-ws", "tag":"trojan-ws", "listen":"127.0.0.1:0",
-        "websocket":{"path":"/proxy"},
+        "type":"trojan", "tag":"trojan-ws", "listen":"127.0.0.1:0",
+        "transport":{"type":"ws","path":"/proxy"},
         "users":[
             {"name":"first", "password":PASSWORD},
             {"name":"second", "password":SECOND_PASSWORD}
         ]
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else {
         inbound["allow_insecure_transport"] = json!(true);
     }

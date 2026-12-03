@@ -18,7 +18,7 @@ async fn reserve_pair() -> (TcpListener, UdpSocket) {
 
 fn config(address: std::net::SocketAddr) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "shadowsocks", "tag": "ss", "listen": address,
             "method": "2022-blake3-aes-128-gcm", "password": STANDARD.encode([1; 16])

@@ -141,10 +141,8 @@ async fn serve_connection(
 }
 
 fn quic_config(inbound: &Inbound) -> io::Result<&V2rayQuic> {
-    match inbound {
-        Inbound::VlessQuic { quic, .. }
-        | Inbound::VmessQuic { quic, .. }
-        | Inbound::TrojanQuic { quic, .. } => Ok(quic),
+    match &inbound.transport {
+        Some(crate::config::InboundTransport::Quic(quic)) => Ok(quic),
         _ => Err(io::Error::other("入口不是 V2Ray QUIC 传输")),
     }
 }

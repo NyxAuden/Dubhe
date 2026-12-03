@@ -24,29 +24,30 @@ fn portal_config(cert: Option<&common::Certificate>, vision: bool) -> Value {
         "users": users
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     }
     if vision {
         users = json!([{"name": "u", "uuid": UUID, "flow": "xtls-rprx-vision"}]);
         inbound["users"] = users;
     }
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             inbound,
             {"type": "socks5", "tag": "users", "listen": "127.0.0.1:0"}
         ],
         "outbounds": [
-            {"type": "reverse", "tag": "portal", "domain": "v1.rvs.cool"},
+            {"type": "reverse", "tag": "portal", "domain": "v1.rvs.cool", "route_fallback": true},
             {"type": "direct", "tag": "direct"}
         ],
         "route": {
             "default": "portal",
             "rules": [{"domains": ["v1.rvs.cool"], "outbound": "portal"}]
         },
-        // 路由回落是旧兼容行为，默认关闭；这是它的专用用例。
-        "reverse_route_fallback": true,
         "limits": {"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}
     })
 }
@@ -59,7 +60,8 @@ fn bridge_config(portal: SocketAddr, cert: Option<&common::Certificate>, vision:
         "uuid": UUID
     });
     if let Some(cert) = cert {
-        outbound["tls"] = json!({
+        outbound["security"] = json!({
+            "type": "tls",
             "ca_file": cert.dir.path().join("cert.pem").to_string_lossy(),
             "server_name": "localhost"
         });
@@ -68,10 +70,10 @@ fn bridge_config(portal: SocketAddr, cert: Option<&common::Certificate>, vision:
         outbound["flow"] = json!("xtls-rprx-vision");
     }
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
-        "reverse_bridges": [{"tag": "bridge", "outbound": "portal-link", "reconnect_ms": 200}],
+        "services": [{"type": "reverse_bridge", "tag": "bridge", "outbound": "portal-link", "reconnect_ms": 200}],
         "route": {"default": "direct"},
         "limits": {"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}
     })
@@ -242,9 +244,9 @@ async fn bridge_relays_through_vision_command_four() {
 fn bridge_configuration_requires_an_existing_vless_outbound() {
     let base = bridge_config("127.0.0.1:443".parse().unwrap(), None, false);
     for (pointer, value) in [
-        ("/reverse_bridges/0/outbound", json!("missing")),
-        ("/reverse_bridges/0/tag", json!("")),
-        ("/reverse_bridges/0/reconnect_ms", json!(99)),
+        ("/services/0/outbound", json!("missing")),
+        ("/services/0/tag", json!("")),
+        ("/services/0/reconnect_ms", json!(99)),
     ] {
         let mut bad = base.clone();
         *bad.pointer_mut(pointer).unwrap() = value;
@@ -256,7 +258,7 @@ fn bridge_configuration_requires_an_existing_vless_outbound() {
         );
     }
     let mut group = base;
-    group["reverse_bridges"][0]["outbound"] = json!("direct");
+    group["services"][0]["outbound"] = json!("direct");
     assert!(
         dubhe::Config::from_json(&group.to_string())
             .and_then(|config| config.validate().map(|()| config))
@@ -272,7 +274,7 @@ fn bridge_configuration_requires_an_existing_vless_outbound() {
 async fn undeclared_user_cannot_register_portal_without_fallback() {
     let mut value = portal_config(None, false);
     // 关掉兼容开关：未声明账户连命令 4 都不能用。
-    value["reverse_route_fallback"] = json!(false);
+    value["outbounds"][0]["route_fallback"] = json!(false);
     let portal = Running::start(value).await;
     let bridge = Running::start(bridge_config(portal.address, None, false)).await;
     // 给足重连时间：Bridge 会反复尝试并失败。

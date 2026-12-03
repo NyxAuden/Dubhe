@@ -22,7 +22,7 @@ fn uuid_bytes() -> Vec<u8> {
 async fn sniffed_http_host_selects_route_without_changing_dial_target() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let config = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "proxy", "listen": "127.0.0.1:0"}],
         "outbounds": [
             {"type": "direct", "tag": "direct"},
@@ -60,7 +60,7 @@ async fn sniffed_http_host_selects_route_without_changing_dial_target() {
 async fn dest_override_dials_sniffed_domain() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let config = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "vless",
             "tag": "proxy",

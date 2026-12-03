@@ -31,21 +31,21 @@ fn server_options(version: u8, mode: Option<&str>, obfs: Option<&str>) -> Value 
     if let Some(obfs) = obfs {
         inbound["obfs_mode"] = json!(obfs);
     }
-    json!({"version":1,"inbounds":[inbound],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
+    json!({"version":2,"inbounds":[inbound],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
         "limits":{"shutdown_timeout_ms":300,"handshake_timeout_ms":800}})
 }
 fn outbound(address: SocketAddr, version: u8, mode: Option<&str>, obfs: Option<&str>) -> Value {
-    let mut options = json!({"psk":PSK,"version":version,"userkey":KEY,"reuse":true});
+    let mut value = json!({"type":"snell","tag":"up","endpoint":address.to_string(),"psk":PSK,"version":version,"userkey":KEY,"reuse":true});
     if let Some(mode) = mode {
-        options["mode"] = json!(mode);
+        value["mode"] = json!(mode);
     }
     if let Some(obfs) = obfs {
-        options["obfs_mode"] = json!(obfs);
+        value["obfs_mode"] = json!(obfs);
     }
-    json!({"type":"snell","tag":"up","endpoint":address.to_string(),"snell":options})
+    value
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],"route":{"default":"up"},
         "limits":{"shutdown_timeout_ms":300,"handshake_timeout_ms":1000,"dial_timeout_ms":1000}})
 }
 fn context(value: Value) -> Context {
@@ -163,7 +163,7 @@ async fn concurrent_streams_use_separate_leases_and_default_false_never_pools() 
         let front = Front::start(up.address).await;
         let mut proxy = outbound(front.address, 5, None, Some("tls"));
         if !reuse {
-            proxy["snell"].as_object_mut().unwrap().remove("reuse");
+            proxy.as_object_mut().unwrap().remove("reuse");
         }
         let down = Running::start(downstream(proxy)).await;
         let echo = Echo::tcp("127.0.0.1", false).await;
@@ -203,7 +203,7 @@ async fn concurrent_streams_use_separate_leases_and_default_false_never_pools() 
 
 #[tokio::test]
 async fn runtime_root_and_intermediate_chain_take_pool_before_redialing() {
-    let socks = Running::start(json!({"version":1,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}})).await;
+    let socks = Running::start(json!({"version":2,"inbounds":[{"type":"socks5","tag":"hop","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":300}})).await;
     for last in [true, false] {
         let up = Running::start(server_options(5, None, Some("http"))).await;
         let front = Front::start(up.address).await;
@@ -275,7 +275,7 @@ async fn reuse_does_not_share_udp_and_wrong_identity_or_reject_never_reaches_tar
     down.shutdown().await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut proxy = outbound(front.address, 5, None, None);
-    proxy["snell"]["userkey"] = json!("wrong-identity");
+    proxy["userkey"] = json!("wrong-identity");
     let down = Running::start(downstream(proxy)).await;
     let (mut stream, _) = common::socks(
         1,
@@ -381,7 +381,7 @@ async fn low_level_connect_rejects_reuse_without_runtime_instead_of_ignoring_it(
     // 已提供普通流也不能把reuse静默当false；通过Context的路径由上面完整用例覆盖。
     // 不需要构造私有Upstream；公开Context先直连取得回环流。
     let direct = context(
-        json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}),
+        json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap().into();

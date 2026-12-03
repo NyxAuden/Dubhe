@@ -16,13 +16,14 @@ use tokio::{
 fn config(target: SocketAddr, vision: bool, mldsa: bool) -> Value {
     let mut value = socks_config();
     value["limits"]["handshake_timeout_ms"] = json!(3000);
-    value["inbounds"] = json!([{"type":"vless-reality","tag":"reality","listen":"127.0.0.1:0",
+    value["inbounds"] = json!([{"type":"vless","tag":"reality","listen":"127.0.0.1:0",
         "xudp":true,"users":[{"name":"test","uuid":peer::UUID,"flow":if vision {"xtls-rprx-vision"} else {""}}],
-        "reality":{"target":{"host":target.ip().to_string(),"port":target.port()},
+        "security":{"type":"reality","target":{"host":target.ip().to_string(),"port":target.port()},
             "private_key":URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY),
             "server_names":["localhost"],"short_ids":["8172635445362718"]}}]);
     if mldsa {
-        value["inbounds"][0]["reality"]["mldsa65_seed"] = json!(URL_SAFE_NO_PAD.encode([0x42; 32]));
+        value["inbounds"][0]["security"]["mldsa65_seed"] =
+            json!(URL_SAFE_NO_PAD.encode([0x42; 32]));
     }
     value
 }
@@ -153,10 +154,10 @@ async fn example_placeholder_replacement_real_check_start_and_vision_data() {
     assert!(dubhe::Config::from_json(&value.to_string()).is_err());
     value["inbounds"][0]["listen"] = json!("127.0.0.1:0");
     value["inbounds"][0]["users"][0]["uuid"] = json!(peer::UUID);
-    value["inbounds"][0]["reality"]["private_key"] =
+    value["inbounds"][0]["security"]["private_key"] =
         json!(URL_SAFE_NO_PAD.encode(peer::SERVER_PRIVATE_KEY));
-    value["inbounds"][0]["reality"]["short_ids"] = json!(["8172635445362718"]);
-    value["inbounds"][0]["reality"]["target"]["port"] = json!(target.address.port());
+    value["inbounds"][0]["security"]["short_ids"] = json!(["8172635445362718"]);
+    value["inbounds"][0]["security"]["target"]["port"] = json!(target.address.port());
     let cfg = dubhe::Config::from_json(&value.to_string()).unwrap();
     dubhe::Server::check(&cfg).unwrap();
     let dir = tempfile::tempdir().unwrap();

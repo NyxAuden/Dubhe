@@ -206,11 +206,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, target: String) ->
 }
 fn proxy(cert: &Certificate, address: SocketAddr, udp: bool) -> Value {
     json!({"type":"naive","tag":"up","endpoint":address.to_string(),"username":"test-user","password":"test-password",
-        "tls":{"ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
-        "naive":{"http_version":"1.1","h1_padding":true,"udp_over_tcp":udp}})
+        "security":{"type":"tls","ca_file":cert.dir.path().join("cert.pem"),"server_name":"localhost"},
+        "http_version":"1.1","h1_padding":true,"udp_over_tcp":udp})
 }
 fn downstream(proxy: Value) -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],"outbounds":[proxy,{"type":"reject","tag":"reject"}],
         "route":{"default":"up"},"limits":{"shutdown_timeout_ms":300,"handshake_timeout_ms":1000,"dial_timeout_ms":1200}})
 }
 fn packet(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
@@ -427,7 +427,7 @@ async fn padded_h1_wrong_identity_ca_and_route_reject_do_not_reach_targets() {
             out["password"] = json!("wrong-password");
         }
         if scenario == 1 {
-            out["tls"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
+            out["security"]["ca_file"] = json!(other.dir.path().join("cert.pem"));
         }
         let mut value = downstream(out);
         if scenario == 2 {

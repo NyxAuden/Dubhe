@@ -23,6 +23,7 @@ enum Command {
         config: PathBuf,
     },
     /// 从 dubhe 服务端配置生成客户端配置（xray / sing-box / mihomo / anywhere）。
+    #[cfg(feature = "tools")]
     Export {
         /// 目标格式；可用 `xray`、`sing-box`、`mihomo`、`anywhere`，或用 `all` 一次输出四份。
         #[arg(long, default_value = "all")]
@@ -38,6 +39,7 @@ enum Command {
         output: PathBuf,
     },
     /// 把上游内核的配置一次性转换成 dubhe 配置。
+    #[cfg(feature = "tools")]
     Convert {
         /// 来源格式；当前只支持 xray。
         #[arg(long, default_value = "xray")]
@@ -107,6 +109,7 @@ async fn execute(cli: Cli) -> Result<()> {
             Server::check(&config)?;
             println!("配置检查通过");
         }
+        #[cfg(feature = "tools")]
         Command::Export {
             to,
             config,
@@ -163,6 +166,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 eprintln!("{}", report.notes.join("\n"));
             }
         }
+        #[cfg(feature = "tools")]
         Command::Convert {
             from,
             input,
@@ -220,6 +224,7 @@ async fn execute(cli: Cli) -> Result<()> {
 /// - 中途失败时旧文件保持完整，不会留下半份配置。
 ///
 /// 目标是符号链接时替换链接本身，不跟随写入（避免改写链接指向的文件）。
+#[cfg(feature = "tools")]
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {

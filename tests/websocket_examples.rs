@@ -131,8 +131,8 @@ fn prepared(index: usize, certificate: &Certificate, listen: SocketAddr) -> Valu
         inbound["users"][0]["uuid"] = json!(identity(index).0);
     }
     if name.ends_with("wss") {
-        inbound["certificate"] = json!(certificate.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(certificate.dir.path().join("key.pem"));
+        inbound["security"]["certificate"] = json!(certificate.dir.path().join("cert.pem"));
+        inbound["security"]["private_key"] = json!(certificate.dir.path().join("key.pem"));
     }
     value["limits"] = json!({"handshake_timeout_ms":3000, "shutdown_timeout_ms":100});
     value
@@ -157,10 +157,12 @@ fn templates_have_independent_placeholders_loopback_and_explicit_transport_polic
         assert_eq!(inbound["users"].as_array().unwrap().len(), 1);
         assert!(users.insert(inbound["users"][0]["name"].as_str().unwrap().to_owned()));
         let protocol = name.split('-').next().unwrap();
-        assert_eq!(inbound["type"], format!("{protocol}-ws"));
+        assert_eq!(inbound["type"], protocol);
+        assert_eq!(inbound["transport"]["type"], "ws");
         let tls = name.ends_with("wss");
-        assert_eq!(inbound.get("certificate").is_some(), tls);
-        assert_eq!(inbound.get("private_key").is_some(), tls);
+        assert_eq!(inbound["security"]["type"] == "tls", tls);
+        assert_eq!(inbound["security"].get("certificate").is_some(), tls);
+        assert_eq!(inbound["security"].get("private_key").is_some(), tls);
         if !tls && matches!(protocol, "vless" | "trojan") {
             assert_eq!(inbound["allow_insecure_transport"], true);
         } else {
@@ -186,7 +188,7 @@ fn templates_have_independent_placeholders_loopback_and_explicit_transport_polic
         }
         assert!(dubhe::Config::from_json(source).is_err(), "{name}");
         early_modes.insert(
-            inbound["websocket"]["early_data"]["mode"]
+            inbound["transport"]["early_data"]["mode"]
                 .as_str()
                 .unwrap_or("disabled")
                 .to_owned(),
@@ -336,7 +338,7 @@ async fn transfer(index: usize) {
     let (name, _) = EXAMPLES[index];
     let certificate = Certificate::new();
     let value = prepared(index, &certificate, "127.0.0.1:0".parse().unwrap());
-    let websocket = value["inbounds"][0]["websocket"].clone();
+    let websocket = value["inbounds"][0]["transport"].clone();
     let echo = Echo::tcp("127.0.0.1", false).await;
     let server = Running::start(value).await;
     let cert = name.ends_with("wss").then_some(&certificate);

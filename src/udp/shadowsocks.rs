@@ -1,4 +1,6 @@
 //! 原生Shadowsocks UDP入口：固定接收/顺序认证任务，认证后的有界关联。
+use std::collections::HashSet;
+
 use super::*;
 use crate::protocol::shadowsocks::{
     Prepared,
@@ -25,38 +27,7 @@ const MAX_CIPHERTEXT: usize = 65507;
 #[path = "shadowsocks_tests.rs"]
 mod tests;
 
-pub(crate) fn dual_stack_socket() -> io::Result<UdpSocket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    socket.set_only_v6(false)?;
-    if socket.only_v6()? {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "需要双栈UDP套接字",
-        ));
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
-    let socket = UdpSocket::from_std(socket.into())?;
-    prepare_buffers(&socket)?;
-    Ok(socket)
-}
-
-// macOS默认UDP发送缓冲不足一个合法最大报文；只调整本内核持有的socket。
-// 不缩小平台已有缓冲，也不把socket内核缓冲计入排队载荷预算。
-pub(crate) fn prepare_buffers(socket: &UdpSocket) -> io::Result<()> {
-    let socket = socket2::SockRef::from(socket);
-    if socket.send_buffer_size()? < MAX_CIPHERTEXT {
-        socket.set_send_buffer_size(MAX_CIPHERTEXT)?;
-    }
-    if socket.recv_buffer_size()? < MAX_CIPHERTEXT {
-        socket.set_recv_buffer_size(MAX_CIPHERTEXT)?;
-    }
-    Ok(())
-}
+pub(crate) use super::dual_stack_socket;
 
 fn normalize(address: SocketAddr) -> SocketAddr {
     match address {

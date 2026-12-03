@@ -300,7 +300,7 @@ fn udp_packet(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
 
 fn snell_config(version: u8, psk: &str, users: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "snell",
             "tag": "snell",
@@ -744,7 +744,7 @@ async fn v6_unsafe_raw_tcp_roundtrip() {
 async fn v5_udp_over_stream_relays_through_a_socks5_outbound() {
     // 落地机：SOCKS5 入口，出站直连。
     let upstream = common::Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "up", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

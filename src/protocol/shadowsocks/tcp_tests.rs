@@ -137,7 +137,7 @@ impl Fixture {
     fn new(method: CipherKind, handshake_timeout_ms: u64, slots: usize) -> Self {
         // 这里只借 Config 建立 direct 路由，不启动 Server，也不调用协议密钥准备器。
         let mut config = Config::from_json(
-            r#"{"version":1,"inbounds":[{"type":"socks5","tag":"ss","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}"#,
+            r#"{"version":2,"inbounds":[{"type":"socks5","tag":"ss","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"}}"#,
         )
         .unwrap();
         config.limits.handshake_timeout_ms = handshake_timeout_ms;
@@ -153,16 +153,13 @@ impl Fixture {
             stats: Arc::new(Stats::default()),
             udp_slots: Arc::new(Semaphore::new(1)),
             udp_bytes: Arc::new(Semaphore::new(1)),
-            xhttp_bytes: Arc::new(Semaphore::new(1)),
-            vless_encryption: std::collections::HashMap::new(),
+            budgets: crate::extensions::BudgetPool::new(),
+            extensions: crate::extensions::Extensions::new(),
             children: tokio_util::task::TaskTracker::new(),
             outbound_stop: tokio_util::sync::CancellationToken::new(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             sniff: None,
             connections: Arc::new(crate::connections::Registry::default()),
-            reverse: Arc::new(crate::reverse::Registry::default()),
-            reverse_bridges: Vec::new(),
-            reverse_route_fallback: false,
         };
         Self {
             prepared: Arc::new(Prepared {
@@ -192,7 +189,7 @@ impl Fixture {
                 prepared,
                 ctx,
                 "ss",
-                crate::runtime::HandshakePermits::new(permit, None),
+                crate::admission::HandshakePermits::new(permit, None),
             )
             .await
         })
@@ -1148,7 +1145,7 @@ async fn handshake_timeout_closes_socket_and_releases_permit_without_dialing() {
                 fixture.prepared.clone(),
                 fixture.ctx.clone(),
                 "ss",
-                crate::runtime::HandshakePermits::new(permit, None),
+                crate::admission::HandshakePermits::new(permit, None),
             ))
             .await
             .unwrap_err();
@@ -1181,7 +1178,7 @@ async fn cancelling_a_polled_handshake_closes_socket_and_releases_permit() {
                 fixture.prepared.clone(),
                 fixture.ctx.clone(),
                 "ss",
-                crate::runtime::HandshakePermits::new(permit, None),
+                crate::admission::HandshakePermits::new(permit, None),
             ));
             // 确定已经进入握手并读到 Pending，而不是只取消一个未运行的任务。
             poll_fn(|cx| {

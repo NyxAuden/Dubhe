@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
       "type": "tuic",
@@ -12,14 +12,27 @@
           "password": "REPLACE_WITH_A_RANDOM_TUIC_PASSWORD"
         }
       ],
-      "certificate": "/absolute/path/to/fullchain.pem",
-      "private_key": "/absolute/path/to/private-key.pem",
-      "alpn": ["h3"]
+      "alpn": [
+        "h3"
+      ],
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct" }
+  "route": {
+    "default": "direct"
+  }
 }

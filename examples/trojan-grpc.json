@@ -1,20 +1,35 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "trojan-grpc",
+      "type": "trojan",
       "tag": "trojan-grpc-plain-in",
       "listen": "127.0.0.1:10092",
       "users": [
-        { "name": "trojan-grpc-user", "password": "REPLACE_WITH_A_RANDOM_TROJAN_GRPC_PASSWORD" }
+        {
+          "name": "trojan-grpc-user",
+          "password": "REPLACE_WITH_A_RANDOM_TROJAN_GRPC_PASSWORD"
+        }
       ],
       "allow_insecure_transport": true,
-      "grpc": { "path": "/GunService/Tun" }
+      "transport": {
+        "type": "grpc",
+        "path": "/GunService/Tun"
+      }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct", "rules": [] }
+  "route": {
+    "default": "direct",
+    "rules": []
+  }
 }

@@ -12,7 +12,7 @@ fn dispatcher() -> (
     mpsc::Receiver<ModernReply>,
 ) {
     let config = Config::from_json(&serde_json::json!({
-        "version":1, "inbounds":[{"type":"shadowsocks", "tag":"ss", "listen":"127.0.0.1:0", "method":"2022-blake3-aes-128-gcm", "password":STANDARD.encode([0x11;16])}],
+        "version":2, "inbounds":[{"type":"shadowsocks", "tag":"ss", "listen":"127.0.0.1:0", "method":"2022-blake3-aes-128-gcm", "password":STANDARD.encode([0x11;16])}],
         "outbounds":[{"type":"direct","tag":"direct"}],"route":{"default":"direct"},
         "limits":{"max_udp_associations":1,"udp_idle_timeout_ms":1,"udp_queue_bytes":4096,"udp_queue_packets":1}
     }).to_string()).unwrap();
@@ -451,7 +451,7 @@ async fn target_cap_and_reject_before_dns_keep_existing_destination_usable() {
     timeout(Duration::from_secs(3), async {
         let (mut dispatcher, legacy_rx, modern_rx) = dispatcher();
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let route = Config::from_json(r#"{"version":1,"inbounds":[{"type":"socks5","tag":"ss","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct","rules":[{"domains":["never-query.invalid"],"outbound":"reject"}]}}"#).unwrap();
+        let route = Config::from_json(r#"{"version":2,"inbounds":[{"type":"socks5","tag":"ss","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct","rules":[{"domains":["never-query.invalid"],"outbound":"reject"}]}}"#).unwrap();
         let ctx = Arc::get_mut(&mut dispatcher.ctx).unwrap();
         ctx.limits.max_udp_targets = 1;
         ctx.router = Router::new(&route).unwrap();
@@ -643,10 +643,10 @@ async fn receiver_enforces_ciphertext_limit_on_ipv6_before_queueing() {
         ctx.limits.udp_queue_bytes = 131072;
         ctx.udp_bytes = Arc::new(tokio::sync::Semaphore::new(131072));
         let socket = UdpSocket::bind("[::1]:0").await.unwrap();
-        prepare_buffers(&socket).unwrap();
+        crate::util::prepare_udp_buffers(&socket).unwrap();
         let address = socket.local_addr().unwrap();
         let client = UdpSocket::bind("[::1]:0").await.unwrap();
-        prepare_buffers(&client).unwrap();
+        crate::util::prepare_udp_buffers(&client).unwrap();
         // 本测试特意发送超过内核保守上限的一包，测试端缓冲需覆盖它。
         socket2::SockRef::from(&client)
             .set_send_buffer_size(131072)

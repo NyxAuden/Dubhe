@@ -15,15 +15,15 @@ const PATH: &str = "/GunService/Tun";
 
 fn config() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vless-httpupgrade",
+            "type": "vless",
             "tag": "hu",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": UUID}],
             "xudp": false,
             "allow_insecure_transport": true,
-            "httpupgrade": {"path": PATH}
+            "transport": {"type": "httpupgrade", "path": PATH}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -103,8 +103,11 @@ async fn tls_alpn_http11_upgrade_relays() {
     let cert = common::Certificate::new();
     let mut value = config();
     value["inbounds"][0]["allow_insecure_transport"] = json!(false);
-    value["inbounds"][0]["certificate"] = json!(cert.dir.path().join("cert.pem"));
-    value["inbounds"][0]["private_key"] = json!(cert.dir.path().join("key.pem"));
+    value["inbounds"][0]["security"] = json!({
+        "type": "tls",
+        "certificate": cert.dir.path().join("cert.pem"),
+        "private_key": cert.dir.path().join("key.pem"),
+    });
     let running = Running::start(value).await;
     let mut stream = cert.connect_alpn(running.address, &[b"http/1.1"]).await;
     stream
@@ -234,14 +237,14 @@ async fn wrong_path_and_missing_upgrade_are_rejected() {
 
 fn trojan_config() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "trojan-httpupgrade",
+            "type": "trojan",
             "tag": "hu",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": "secret"}],
             "allow_insecure_transport": true,
-            "httpupgrade": {"path": PATH}
+            "transport": {"type": "httpupgrade", "path": PATH}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}
@@ -271,17 +274,20 @@ async fn vmess_over_tls_httpupgrade_relays_tcp() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let cert = common::Certificate::new();
     let value = json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
-            "type": "vmess-httpupgrade",
+            "type": "vmess",
             "tag": "hu",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "uuid": vmess_client::UUID}],
             "allow_insecure_body": true,
             "allow_authenticated_length": true,
-            "httpupgrade": {"path": PATH},
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "transport": {"type": "httpupgrade", "path": PATH},
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"}

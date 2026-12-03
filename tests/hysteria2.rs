@@ -349,14 +349,13 @@ const PASSWORD: &str = "hysteria2-loopback-password";
 
 fn config(cert: &common::Certificate) -> serde_json::Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{
             "type": "hysteria2",
             "tag": "hy2",
             "listen": "127.0.0.1:0",
             "users": [{"name": "u", "password": PASSWORD}],
-            "certificate": cert.dir.path().join("cert.pem"),
-            "private_key": cert.dir.path().join("key.pem")
+            "security": {"type": "tls", "certificate": cert.dir.path().join("cert.pem"), "private_key": cert.dir.path().join("key.pem")}
         }],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},
@@ -1189,7 +1188,7 @@ fn tls_client_hello(server_name: &str) -> Vec<u8> {
 async fn datagram_relays_through_a_socks5_outbound() {
     // 落地机：SOCKS5 入口，出站直连。
     let upstream = Running::start(json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "up", "listen": "127.0.0.1:0"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default": "direct"},

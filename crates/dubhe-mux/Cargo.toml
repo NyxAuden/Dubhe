@@ -1,0 +1,12 @@
+[package]
+name = "dubhe-mux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "Xray Mux.Cool wire framing codec for dubhe"
+
+[dependencies]
+dubhe-core = { workspace = true }
+tokio = { workspace = true }

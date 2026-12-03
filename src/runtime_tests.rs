@@ -9,7 +9,7 @@ pub(super) mod vmess_client;
 
 fn configuration() -> Value {
     json!({
-        "version":1,
+        "version":2,
         "inbounds":[
             {"type":"shadowsocks","tag":"legacy","listen":"127.0.0.1:0","method":"aes-128-gcm","password":"local-test-only"},
             {"type":"shadowsocks","tag":"modern","listen":"127.0.0.1:0","method":"2022-blake3-aes-128-gcm","password":STANDARD.encode([0x11;16])},
@@ -121,7 +121,7 @@ async fn vision_reject_precedes_local_dns_and_target_io() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let value=json!({"version":1,"inbounds":[{"type":"vless","tag":"vision","listen":"127.0.0.1:0","users":[{"name":"test","uuid":"11111111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision"}],"certificate":certificate,"private_key":key}],"outbounds":[{"type":"reject","tag":"reject"}],"route":{"default":"reject"}});
+        let value=json!({"version":2,"inbounds":[{"type":"vless","tag":"vision","listen":"127.0.0.1:0","users":[{"name":"test","uuid":"11111111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision"}],"security":{"type":"tls","certificate":certificate,"private_key":key}}],"outbounds":[{"type":"reject","tag":"reject"}],"route":{"default":"reject"}});
         let mut server=Server::bind(parse(&value)).await.unwrap();let address=server.local_addr("vision").unwrap();
         let dns=UdpSocket::bind("127.0.0.1:0").await.unwrap();
         Arc::get_mut(&mut server.context).unwrap().dns=crate::dns::Dns::new(crate::dns::udp_resolver(dns.local_addr().unwrap(),ResolverOpts::default()).unwrap(),1,Duration::from_secs(1));
@@ -170,8 +170,7 @@ async fn vmess_check_avoids_bind_and_prepared_modes_drop_all_listeners() {
         for tls in [false, true] {
             let mut inbound = vmess_inbound(occupied.local_addr().unwrap(), "vmess");
             if tls {
-                inbound["certificate"] = json!(certificate.path().join("cert.pem"));
-                inbound["private_key"] = json!(certificate.path().join("key.pem"));
+                inbound["security"] = json!({"type":"tls","certificate":certificate.path().join("cert.pem"),"private_key":certificate.path().join("key.pem")});
             }
             let mut value = configuration();
             value["inbounds"] = json!([inbound]);
@@ -187,9 +186,9 @@ async fn vmess_check_avoids_bind_and_prepared_modes_drop_all_listeners() {
             value["inbounds"][0]["listen"] = json!("127.0.0.1:0");
             let server = Server::bind(parse(&value)).await.unwrap();
             let address = server.local_addr("vmess").unwrap();
-            assert_eq!(server.listeners.len(), 1);
-            assert_eq!(server.listeners[0].tls.is_some(), tls);
-            assert!(server.listeners[0].vmess.is_some());
+            assert_eq!(server.inbounds.len(), 1);
+            assert_eq!(server.inbounds[0].tag(), "vmess");
+            assert_eq!(server.inbounds[0].as_detour().is_none(), tls);
             let stats = server.stats();
             assert_eq!(stats.snapshot().connections, 0);
             drop(server);
@@ -211,8 +210,7 @@ async fn vmess_later_listener_conflict_returns_all_prepared_ports() {
             let addresses = [first.local_addr().unwrap(), second.local_addr().unwrap()];
             let mut vmess = vmess_inbound(addresses[0], "vmess");
             if tls {
-                vmess["certificate"] = json!(certificate.path().join("cert.pem"));
-                vmess["private_key"] = json!(certificate.path().join("key.pem"));
+                vmess["security"] = json!({"type":"tls","certificate":certificate.path().join("cert.pem"),"private_key":certificate.path().join("key.pem")});
             }
             let mut value = configuration();
             value["inbounds"] = json!([
@@ -275,8 +273,8 @@ async fn vmess_later_tls_preparation_failure_leaves_prior_listeners_unbound() {
                 last.local_addr().unwrap(),
             ];
             let mut bad = vmess_inbound(addresses[2], "bad-tls");
-            bad["certificate"] = json!(certificate_path);
-            bad["private_key"] = json!(key_path);
+            bad["security"] =
+                json!({"type":"tls","certificate":certificate_path,"private_key":key_path});
             let mut value = configuration();
             value["inbounds"] = json!([
                 {"type":"socks5", "tag":"socks", "listen":addresses[0]},
@@ -557,7 +555,7 @@ async fn vmess_blocked_native_udp_dns_bounds_queue_and_force_joins_active_packet
         value["limits"]["shutdown_timeout_ms"] = json!(30);
         let mut server = Server::bind(parse(&value)).await.unwrap();
         let address = server.local_addr("vmess").unwrap();
-        let handshakes = server.listeners[0].handshakes.clone();
+        let handshakes = server.handshakes(0);
         let dns = vmess_local_dns_with_deadline(&mut server, Duration::from_secs(10)).await;
         let ctx = server.context.clone();
         let stats = server.stats();
@@ -687,7 +685,7 @@ async fn vmess_slow_tcp_reader_backpressure_force_joins_and_returns_shared_slots
         value["limits"]["shutdown_timeout_ms"] = json!(30);
         let server = Server::bind(parse(&value)).await.unwrap();
         let address = server.local_addr("vmess").unwrap();
-        let handshakes = server.listeners[0].handshakes.clone();
+        let handshakes = server.handshakes(0);
         let ctx = server.context.clone();
         let stats = server.stats();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

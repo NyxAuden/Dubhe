@@ -57,7 +57,7 @@ async fn certificate_rotation_keeps_existing_connections() {
     let echo = Echo::tcp("127.0.0.1", false).await;
     let config = Config::from_json(
         &json!({
-            "version": 1,
+            "version": 2,
             "inbounds": [cert.inbound()],
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"default": "direct"},

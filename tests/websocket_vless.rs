@@ -24,13 +24,16 @@ type Peer = ws::Peer<Box<dyn Wire>>;
 fn config(cert: Option<&Certificate>, xudp: Option<bool>) -> Value {
     let mut value = socks_config();
     let mut inbound = json!({
-        "type":"vless-ws", "tag":"vless-ws", "listen":"127.0.0.1:0",
-        "websocket":{"path":"/proxy"},
+        "type":"vless", "tag":"vless-ws", "listen":"127.0.0.1:0",
+        "transport":{"type":"ws","path":"/proxy"},
         "users":[{"name":"one","uuid":UUID_ONE},{"name":"two","uuid":UUID_TWO}]
     });
     if let Some(cert) = cert {
-        inbound["certificate"] = json!(cert.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(cert.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": cert.dir.path().join("cert.pem"),
+            "private_key": cert.dir.path().join("key.pem"),
+        });
     } else {
         inbound["allow_insecure_transport"] = json!(true);
     }

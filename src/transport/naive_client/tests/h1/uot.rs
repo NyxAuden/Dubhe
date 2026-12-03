@@ -62,11 +62,11 @@ async fn padded_h1_routed_uot_keeps_packet_budget_and_recovers_slots_after_drop(
         // Drop关联必须关闭真实TLS，不用全实例stop代替。
         assert!(read_padded(&mut wire).await.is_none());
     });
-    let config = crate::Config::from_json(&serde_json::json!({"version":1,
+    let config = crate::Config::from_json(&serde_json::json!({"version":2,
         "inbounds":[{"type":"socks5","tag":"local","listen":"127.0.0.1:0"}],
         "outbounds":[{"type":"naive","tag":"up","endpoint":address.to_string(),"username":"u","password":"p",
-            "tls":{"ca_file":fixture._dir.path().join("cert.pem"),"server_name":"localhost"},
-            "naive":{"http_version":"1.1","h1_padding":true,"udp_over_tcp":true,"extra_headers":{"x-extra":"independent-peer"}}}],
+            "security":{"type":"tls","ca_file":fixture._dir.path().join("cert.pem"),"server_name":"localhost"},
+            "http_version":"1.1","h1_padding":true,"udp_over_tcp":true,"extra_headers":{"x-extra":"independent-peer"}}],
         "route":{"default":"up"},"limits":{"udp_queue_bytes":4,"udp_queue_packets":1,"dial_timeout_ms":1000}}).to_string()).unwrap();
     let ctx = Arc::new(Context::new(&config).unwrap());
     let mut flow = crate::udp::RoutedUdp::new(ctx.clone(), "local".into(), destination.into())

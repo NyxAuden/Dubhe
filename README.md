@@ -46,11 +46,11 @@
 
 ### 入站
 
-| 协议 | 变体 |
+| 协议 | 能力与正交组合 |
 |---|---|
-| **VLESS** | `vless`(RAW/TLS/REALITY) · Vision · Encryption · `-ws` · `-grpc` · `-xhttp` · `-httpupgrade` · `-kcp` · `-quic` · `-http` |
-| **VMess** | `vmess`(AEAD) · `-reality` · `-ws` · `-grpc` · `-xhttp` · `-httpupgrade` · `-kcp` · `-quic` · `-http` |
-| **Trojan** | `trojan` · `-reality` · `-ws` · `-grpc` · `-xhttp` · `-httpupgrade` · `-kcp` · `-quic` · `-http` |
+| **VLESS** | `type: "vless"` · Vision · Encryption · 正交搭配 `transport`（`ws`/`grpc`/`xhttp`/`httpupgrade`/`kcp`/`quic`/`http`）与 `security`（`tls`/`reality`） |
+| **VMess** | `type: "vmess"`（AEAD）· 正交搭配上述 `transport` 与 `security` |
+| **Trojan** | `type: "trojan"` · 正交搭配上述 `transport` 与 `security` |
 | **Shadowsocks** | AEAD 2017 · AEAD 2022（含单层 EIH 多用户） |
 | **Hysteria2** | QUIC / HTTP3，含 salamander 与 gecko obfs |
 | **TUIC v5** | QUIC，含 cubic / new_reno / bbr 拥塞控制与显式 0-RTT |
@@ -62,10 +62,7 @@
 | **NW3** | Portal 入站（含 `direct` / `egress` / SOCKS5 出口）。**注意：自行出站，不经本内核 `route` / `reject` / 统计与限额**，见 [NW3](docs/nw3.md) |
 | **通用** | SOCKS5（CONNECT / UDP ASSOCIATE / BIND）· HTTP · Mixed · dokodemo-door |
 
-**13 个协议族，不是 40 个协议。** 上表的 `-ws` / `-grpc` 等是同一协议的承载变体，
-配置里写作独立类型名（`type: "vless-ws"`）；VLESS/VMess/Trojan × 9 种承载共 27 个
-类型值。这与出站（`type: "vless"` + `transport`）以及上游 Xray/sing-box 都不一致，
-属已知结构债，代价见[架构概览](docs/architecture.md#入站结构协议与承载被扁平化)。
+**Schema v2 正交设计**：入站与出站均采用 `type`（纯协议）+ `transport`（承载）+ `security`（`tls`/`reality`）三层正交组合，服务项统一收口至顶层 `services` 数组，运行时通过 `InboundInstance` / `OutboundDriver` / `ServiceInstance` 插件 trait 装配；详见[架构概览](docs/architecture.md)。
 
 ### 出站
 

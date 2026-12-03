@@ -133,11 +133,14 @@ async fn export_refuses_a_target_with_no_usable_node() {
     let config_path = directory.path().join("server.json");
     let mut configuration = socks_config();
     configuration["inbounds"] = json!([{
-        "type": "vless-grpc", "tag": "g", "listen": "127.0.0.1:8443",
+        "type": "vless", "tag": "g", "listen": "127.0.0.1:8443",
         "users": [{"name": "a", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
-        "grpc": {"path": "/svc/custom"},
-        "certificate": certificate.dir.path().join("cert.pem"),
-        "private_key": certificate.dir.path().join("key.pem")
+        "transport": {"type": "grpc", "path": "/svc/custom"},
+        "security": {
+            "type": "tls",
+            "certificate": certificate.dir.path().join("cert.pem"),
+            "private_key": certificate.dir.path().join("key.pem")
+        }
     }]);
     fs::write(&config_path, configuration.to_string()).unwrap();
 
@@ -360,7 +363,7 @@ async fn export_and_convert_outputs_are_owner_only() {
     // 覆盖写入了完整 JSON，而不是旧内容或半份配置。
     let converted: Value =
         serde_json::from_str(&fs::read_to_string(&convert_output).unwrap()).unwrap();
-    assert_eq!(converted["version"], 1);
+    assert_eq!(converted["version"], 2);
     let leftovers: Vec<_> = fs::read_dir(directory.path())
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -681,7 +684,7 @@ async fn invalid_checks_exit_nonzero_emit_errors_and_redact_configuration() {
     let other = Certificate::new();
     let mut mismatched = socks_config();
     let mut inbound = certificate.inbound();
-    inbound["private_key"] = json!(other.dir.path().join("key.pem"));
+    inbound["security"]["private_key"] = json!(other.dir.path().join("key.pem"));
     mismatched["inbounds"] = json!([inbound]);
     for configuration in [invalid.to_string(), malformed, mismatched.to_string()] {
         let mut process = CliProcess::spawn("check", Some(&configuration));
@@ -719,8 +722,11 @@ async fn vless_check_validates_tls_and_redacts_uuid_without_binding() {
     configuration["inbounds"] = json!([{
         "type":"vless","tag":"vless","listen":occupied.local_addr().unwrap(),
         "users":[{"name":"test","uuid":uuid}],
-        "certificate":cert.dir.path().join("cert.pem"),
-        "private_key":cert.dir.path().join("key.pem")
+        "security":{
+            "type":"tls",
+            "certificate":cert.dir.path().join("cert.pem"),
+            "private_key":cert.dir.path().join("key.pem")
+        }
     }]);
     let mut valid = CliProcess::spawn("check", Some(&configuration.to_string()));
     assert!(valid.wait_exit().await.success());
@@ -729,7 +735,8 @@ async fn vless_check_validates_tls_and_redacts_uuid_without_binding() {
         occupied.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    configuration["inbounds"][0]["private_key"] = json!(other.dir.path().join("key.pem"));
+    configuration["inbounds"][0]["security"]["private_key"] =
+        json!(other.dir.path().join("key.pem"));
     let mut mismatched = CliProcess::spawn("check", Some(&configuration.to_string()));
     assert_eq!(mismatched.wait_exit().await.code(), Some(1));
     assert!(!mismatched.output().contains(uuid));
@@ -763,8 +770,11 @@ async fn vless_vision_check_accepts_mixed_flows_and_rejects_invalid_flows_withou
             {"name":"vision", "uuid":uuids[1], "flow":"xtls-rprx-vision"},
             {"name":"empty", "uuid":uuids[2], "flow":""}
         ],
-        "certificate":cert.dir.path().join("cert.pem"),
-        "private_key":cert.dir.path().join("key.pem")
+        "security":{
+            "type":"tls",
+            "certificate":cert.dir.path().join("cert.pem"),
+            "private_key":cert.dir.path().join("key.pem")
+        }
     }]);
     for xudp in [false, true] {
         configuration["inbounds"][0]["xudp"] = json!(xudp);
@@ -857,8 +867,11 @@ async fn vmess_check_accepts_direct_and_tls_without_binding_or_connecting() {
     let direct = vmess_inbound(address);
     let mut tls = direct.clone();
     tls["tag"] = json!("vmess-tls");
-    tls["certificate"] = json!(certificate.dir.path().join("cert.pem"));
-    tls["private_key"] = json!(certificate.dir.path().join("key.pem"));
+    tls["security"] = json!({
+        "type": "tls",
+        "certificate": certificate.dir.path().join("cert.pem"),
+        "private_key": certificate.dir.path().join("key.pem"),
+    });
     let mut tls_other_port = tls.clone();
     tls_other_port["listen"] = json!(std::net::SocketAddr::from((
         [127, 0, 0, 1],
@@ -892,8 +905,11 @@ async fn vmess_check_rejects_partial_null_empty_invalid_tls_and_redacts_uuid() {
     occupied.set_nonblocking(true).unwrap();
     let address = occupied.local_addr().unwrap();
     let mut tls = vmess_inbound(address);
-    tls["certificate"] = json!(certificate.dir.path().join("cert.pem"));
-    tls["private_key"] = json!(certificate.dir.path().join("key.pem"));
+    tls["security"] = json!({
+        "type": "tls",
+        "certificate": certificate.dir.path().join("cert.pem"),
+        "private_key": certificate.dir.path().join("key.pem"),
+    });
     let invalid_certificate = certificate.dir.path().join("bad-cert.pem");
     let invalid_key = certificate.dir.path().join("bad-key.pem");
     fs::write(&invalid_certificate, "vmess-pem-secret-918").unwrap();
@@ -906,17 +922,16 @@ async fn vmess_check_rejects_partial_null_empty_invalid_tls_and_redacts_uuid() {
     let mut cases = Vec::new();
     for field in ["certificate", "private_key"] {
         let mut missing = tls.clone();
-        missing.as_object_mut().unwrap().remove(field);
+        missing["security"].as_object_mut().unwrap().remove(field);
         cases.push(missing);
         for invalid in [json!(null), json!(""), json!(true)] {
             let mut value = tls.clone();
-            value[field] = invalid;
+            value["security"][field] = invalid;
             cases.push(value);
         }
     }
     let mut null_pair = tls.clone();
-    null_pair["certificate"] = Value::Null;
-    null_pair["private_key"] = Value::Null;
+    null_pair["security"] = Value::Null;
     cases.push(null_pair);
     for (field, path) in [
         ("certificate", invalid_certificate),
@@ -932,7 +947,7 @@ async fn vmess_check_rejects_partial_null_empty_invalid_tls_and_redacts_uuid() {
         ("private_key", other.dir.path().join("key.pem")),
     ] {
         let mut value = tls.clone();
-        value[field] = json!(path);
+        value["security"][field] = json!(path);
         cases.push(value);
     }
     let mut malformed_uuid = tls;
@@ -967,8 +982,11 @@ async fn vmess_failed_joint_run_releases_earlier_listener_and_never_reports_read
         let address = reserve_port();
         let mut first = vmess_inbound(address);
         if tls {
-            first["certificate"] = json!(certificate.dir.path().join("cert.pem"));
-            first["private_key"] = json!(certificate.dir.path().join("key.pem"));
+            first["security"] = json!({
+                "type": "tls",
+                "certificate": certificate.dir.path().join("cert.pem"),
+                "private_key": certificate.dir.path().join("key.pem"),
+            });
         }
         let mut configuration = socks_config();
         configuration["inbounds"] = json!([
@@ -994,8 +1012,11 @@ async fn vmess_later_invalid_tls_run_leaves_all_prior_ports_available() {
     fs::write(&invalid_certificate, "vmess-pem-secret-918").unwrap();
     let mut bad_tls = vmess_inbound(addresses[2]);
     bad_tls["tag"] = json!("bad-tls");
-    bad_tls["certificate"] = json!(invalid_certificate);
-    bad_tls["private_key"] = json!(certificate.dir.path().join("key.pem"));
+    bad_tls["security"] = json!({
+        "type": "tls",
+        "certificate": invalid_certificate,
+        "private_key": certificate.dir.path().join("key.pem"),
+    });
     let mut configuration = socks_config();
     configuration["inbounds"] = json!([
         {"type":"socks5", "tag":"first", "listen":addresses[0]},

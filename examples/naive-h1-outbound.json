@@ -1,7 +1,11 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
-    { "type": "socks5", "tag": "local", "listen": "127.0.0.1:1080" }
+    {
+      "type": "socks5",
+      "tag": "local",
+      "listen": "127.0.0.1:1080"
+    }
   ],
   "outbounds": [
     {
@@ -10,18 +14,22 @@
       "endpoint": "203.0.113.10:443",
       "username": "REPLACE_WITH_USER",
       "password": "REPLACE_WITH_RANDOM_PASSWORD",
-      "tls": {
+      "security": {
+        "type": "tls",
         "ca_file": "/etc/ssl/private/naive-ca.pem",
         "server_name": "proxy.example"
       },
-      "naive": {
-        "http_version": "1.1",
-        "h1_padding": false,
-        "udp_over_tcp": false,
-        "extra_headers": {}
-      }
+      "http_version": "1.1",
+      "h1_padding": false,
+      "udp_over_tcp": false,
+      "extra_headers": {}
     },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "naive-upstream" }
+  "route": {
+    "default": "naive-upstream"
+  }
 }

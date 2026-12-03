@@ -484,6 +484,7 @@ pub trait ActiveKeyExchange: Send + Sync {
         None
     }
 
+    /// Completes the key exchange using rules for `tls_version`.
     fn complete_for_tls_version(
         self: Box<Self>,
         peer_pub_key: &[u8],

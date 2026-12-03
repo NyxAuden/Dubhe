@@ -55,18 +55,22 @@ impl Certificate {
             .as_object_mut()
             .unwrap()
             .remove("allow_insecure_transport");
-        inbound["certificate"] = json!(self.dir.path().join("cert.pem"));
-        inbound["private_key"] = json!(self.dir.path().join("key.pem"));
+        inbound["security"] = json!({
+            "type": "tls",
+            "certificate": self.dir.path().join("cert.pem"),
+            "private_key": self.dir.path().join("key.pem"),
+        });
     }
 }
 
 fn inbound(kind: &str, tag: &str) -> Value {
+    let base = kind.strip_suffix("-ws").unwrap_or(kind);
     let user = if kind == "trojan-ws" {
         json!({"name":"test", "password":PASSWORD})
     } else {
         json!({"name":"test", "uuid":vmess_peer::UUID})
     };
-    let mut value = json!({"type":kind, "tag":tag, "listen":"127.0.0.1:0", "users":[user], "websocket":{"path":"/proxy"}});
+    let mut value = json!({"type":base, "tag":tag, "listen":"127.0.0.1:0", "users":[user], "transport":{"type":"ws","path":"/proxy"}});
     if kind != "vmess-ws" {
         value["allow_insecure_transport"] = json!(true);
     }
@@ -77,7 +81,7 @@ fn configuration(kind: &str, certificate: Option<&Certificate>) -> Value {
     if let Some(certificate) = certificate {
         certificate.apply(&mut entry);
     }
-    json!({"version":1, "inbounds":[entry],
+    json!({"version":2, "inbounds":[entry],
         "outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],
         "route":{"default":"direct"},
         "limits":{"max_connections":4,"max_handshakes":3,"max_udp_associations":1,
@@ -242,7 +246,7 @@ async fn websocket_http_auth_and_reject_failures_do_not_query_injected_dns() {
                 inject_dns(&mut server, dns.local_addr().unwrap());
                 let address = server.local_addr("ws").unwrap();
                 let ctx = server.context.clone();
-                let handshakes = server.listeners[0].handshakes.clone();
+                let handshakes = server.handshakes(0);
                 let stop = CancellationToken::new();
                 let stimulus = async {
                     // 无效HTTP后拼入一个合法代理帧也不得进入协议认证或DNS。
@@ -314,12 +318,12 @@ async fn websocket_tls_http_early_prefix_and_auth_use_one_absolute_deadline() {
             let mut value = configuration(kind, Some(&certificate));
             value["limits"]["handshake_timeout_ms"] = json!(1800);
             value["limits"]["max_handshakes"] = json!(1);
-            value["inbounds"][0]["websocket"]["early_data"] =
+            value["inbounds"][0]["transport"]["early_data"] =
                 json!({"mode":"header","max_bytes":8192});
             let server = Server::bind(parse(&value)).await.unwrap();
             let address = server.local_addr("ws").unwrap();
             let ctx = server.context.clone();
-            let handshakes = server.listeners[0].handshakes.clone();
+            let handshakes = server.handshakes(0);
             let stop = CancellationToken::new();
             let stimulus = async {
                 let stream = TcpStream::connect(address).await.unwrap();
@@ -380,8 +384,8 @@ async fn websocket_and_legacy_connections_share_global_slots_but_keep_per_inboun
             let address = server.local_addr("ws").unwrap();
             let legacy_address = server.local_addr("legacy").unwrap();
             let ctx = server.context.clone();
-            let handshakes = server.listeners[0].handshakes.clone();
-            let legacy_handshakes = server.listeners[1].handshakes.clone();
+            let handshakes = server.handshakes(0);
+            let legacy_handshakes = server.handshakes(1);
             let stop = CancellationToken::new();
             let stimulus = async {
                 let legacy = TcpStream::connect(legacy_address).await.unwrap();
@@ -441,7 +445,7 @@ async fn websocket_blocked_udp_dns_bounds_queue_and_force_returns_children_and_b
                 .unwrap();
             inject_dns(&mut server, dns.local_addr().unwrap());
             let address = server.local_addr("ws").unwrap();
-            let handshakes = server.listeners[0].handshakes.clone();
+            let handshakes = server.handshakes(0);
             let ctx = server.context.clone();
             let stop = CancellationToken::new();
             let stimulus = async {
@@ -548,8 +552,8 @@ async fn websocket_force_joins_active_udp_mapping_slow_http_and_half_frame_then_
         let address = server.local_addr("ws").unwrap();
         let legacy_address = server.local_addr("legacy").unwrap();
         let ctx = server.context.clone();
-        let handshakes = server.listeners[0].handshakes.clone();
-        let legacy_handshakes = server.listeners[1].handshakes.clone();
+        let handshakes = server.handshakes(0);
+        let legacy_handshakes = server.handshakes(1);
         let business = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stop = CancellationToken::new();
         let stimulus = async {
@@ -681,7 +685,7 @@ async fn websocket_vmess_udp_and_vless_vmess_xudp_blocked_dns_bound_queues_and_f
                 let mut server = Server::bind(parse(&value)).await.unwrap();
                 inject_dns(&mut server, dns.local_addr().unwrap());
                 let address = server.local_addr("ws").unwrap();
-                let handshakes = server.listeners[0].handshakes.clone();
+                let handshakes = server.handshakes(0);
                 let ctx = server.context.clone();
                 let stop = CancellationToken::new();
                 let stimulus = async {
@@ -834,7 +838,7 @@ async fn websocket_packetaddr_active_mapping_and_native_dns_share_slots_then_for
             let mut server = Server::bind(parse(&value)).await.unwrap();
             inject_dns(&mut server, dns.local_addr().unwrap());
             let address = server.local_addr("ws").unwrap();
-            let handshakes = server.listeners[0].handshakes.clone();
+            let handshakes = server.handshakes(0);
             let ctx = server.context.clone();
             let stop = CancellationToken::new();
             let stimulus = async {
@@ -1007,8 +1011,7 @@ async fn websocket_later_invalid_tls_never_leaves_any_planned_listener_bound() {
                     .unwrap()
                     .remove("allow_insecure_transport");
                 bad["listen"] = json!(addresses[1]);
-                bad["certificate"] = json!(cert);
-                bad["private_key"] = json!(key);
+                bad["security"] = json!({"type": "tls", "certificate": cert, "private_key": key});
                 value["inbounds"].as_array_mut().unwrap().push(bad);
                 let config = parse(&value);
                 let error = Server::check(&config).unwrap_err();

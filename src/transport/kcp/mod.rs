@@ -28,8 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{Inbound, Kcp},
     forward::{self, Context},
-    protocol::{trojan, vless, vmess},
-    session::Command,
+    protocol::vmess,
     telemetry::Gauge,
     transport::kcp::{
         conn::{Driver, KcpStream, start},
@@ -170,7 +169,7 @@ pub(crate) async fn serve(
                     let result = tokio::select! {
                         biased;
                         _ = force.cancelled() => Ok(()),
-                        result = dispatch(stream, config.clone(), tls, vmess, ctx.clone(), crate::runtime::HandshakePermits::new(handshake, None), deadline) => result,
+                        result = dispatch(stream, config.clone(), tls, vmess, ctx.clone(), crate::admission::HandshakePermits::new(handshake, None), deadline) => result,
                     };
                     if let Err(error) = result {
                         if !forward::is_route_rejection(&error) {
@@ -199,11 +198,11 @@ async fn dispatch(
     tls: Option<TlsAcceptor>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
-    handshake: crate::runtime::HandshakePermits,
+    handshake: crate::admission::HandshakePermits,
     deadline: Duration,
 ) -> io::Result<()> {
     let tls_enabled = tls.is_some();
-    let mut stream: Box<dyn crate::tls::Io> = match tls {
+    let stream: Box<dyn crate::tls::Io> = match tls {
         Some(acceptor) => Box::new(
             timeout(deadline, acceptor.accept(stream))
                 .await
@@ -211,56 +210,21 @@ async fn dispatch(
         ),
         None => Box::new(stream),
     };
-    match &*config {
-        Inbound::VlessKcp {
-            tag, users, xudp, ..
-        } => {
-            let mut stream: Box<dyn crate::tls::Io> = match ctx.vless_encryption(tag) {
-                Some(prepared) => Box::new(
-                    timeout(deadline, prepared.accept(stream))
-                        .await
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::TimedOut, "mKCP/VLESS Encryption 超时")
-                        })??,
-                ),
-                None => stream,
-            };
-            let accepted = timeout(
-                deadline,
-                vless::handshake_with_xudp(&mut stream, users, *xudp),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mKCP/VLESS 认证超时"))??;
-            drop(handshake);
-            crate::runtime::serve_plain_vless(stream, accepted, tag, ctx, deadline, *xudp).await
-        }
-        Inbound::VmessKcp { tag, .. } => {
-            let prepared = vmess.ok_or_else(|| io::Error::other("VMess 未准备"))?;
-            let accepted = timeout(deadline, prepared.handshake(&mut stream, tls_enabled))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mKCP/VMess 认证超时"))??;
-            let allow_udp = prepared.allow_udp();
-            drop(handshake);
-            crate::runtime::serve_vmess(stream, accepted, tag, ctx, deadline, allow_udp).await
-        }
-        Inbound::TrojanKcp { tag, users, .. } => {
-            let request = timeout(deadline, trojan::read_request(&mut stream, users))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mKCP/Trojan 认证超时"))??;
-            drop(handshake);
-            match request.command {
-                Command::Connect => {
-                    crate::runtime::serve_trojan_connect(stream, tag, ctx, &request).await
-                }
-                Command::UdpAssociate => {
-                    crate::udp::trojan(stream, ctx, tag.clone(), request.user.as_deref()).await
-                }
-                Command::Bind => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "该协议不支持 BIND",
-                )),
-            }
-        }
-        _ => Err(io::Error::other("mKCP 入口类型无效")),
-    }
+    let absolute = tokio::time::Instant::now() + deadline;
+    crate::transport::v2ray_tunnel::dispatch_stream(
+        stream,
+        &config,
+        vmess,
+        ctx,
+        absolute,
+        crate::transport::v2ray_tunnel::DispatchOptions {
+            label: "mKCP",
+            tls_enabled,
+            vless_mode: crate::transport::v2ray_tunnel::VlessAuthMode::Handshake,
+            count_reject: false,
+            lease: None,
+        },
+        move || drop(handshake),
+    )
+    .await
 }

@@ -203,7 +203,7 @@ impl Drop for CountingProxy {
 
 fn stls_config(handshake: SocketAddr) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [
             {
                 "type": "shadowtls",
@@ -231,7 +231,7 @@ fn stls_config(handshake: SocketAddr) -> Value {
 
 fn downstream_config(stls: SocketAddr, certificate: &Certificate) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [
             {
@@ -239,7 +239,8 @@ fn downstream_config(stls: SocketAddr, certificate: &Certificate) -> Value {
                 "tag": "stls-out",
                 "endpoint": stls.to_string(),
                 "password": PASSWORD,
-                "tls": {
+                "security": {
+                    "type": "tls",
                     "ca_file": certificate.dir.path().join("cert.pem"),
                     "server_name": "localhost"
                 }
@@ -410,15 +411,18 @@ fn rejects_invalid_shadowtls_outbound_shapes() {
             }),
         ),
         (
-            "missing tls",
+            "missing security",
             Box::new(|value: &mut Value| {
-                value["outbounds"][0].as_object_mut().unwrap().remove("tls");
+                value["outbounds"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("security");
             }),
         ),
         (
             "missing server_name",
             Box::new(|value: &mut Value| {
-                value["outbounds"][0]["tls"]
+                value["outbounds"][0]["security"]
                     .as_object_mut()
                     .unwrap()
                     .remove("server_name");
@@ -427,7 +431,7 @@ fn rejects_invalid_shadowtls_outbound_shapes() {
         (
             "IP server_name",
             Box::new(|value: &mut Value| {
-                value["outbounds"][0]["tls"]["server_name"] = json!("127.0.0.1");
+                value["outbounds"][0]["security"]["server_name"] = json!("127.0.0.1");
             }),
         ),
         (

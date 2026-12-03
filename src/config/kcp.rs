@@ -1,8 +1,10 @@
+use std::fmt;
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// mKCP 传输参数；字段名与 Xray `kcpSettings` 保持一致。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kcp {
     #[serde(default = "default_mtu")]
@@ -26,6 +28,23 @@ pub struct Kcp {
     /// 数据包认证层；`legacy` 对应 Xray 25 及更早版本的默认 6 字节认证。
     #[serde(default)]
     pub security: KcpSecurity,
+}
+
+impl fmt::Debug for Kcp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Kcp")
+            .field("mtu", &self.mtu)
+            .field("tti", &self.tti)
+            .field("uplink_capacity", &self.uplink_capacity)
+            .field("downlink_capacity", &self.downlink_capacity)
+            .field("cwnd_multiplier", &self.cwnd_multiplier)
+            .field("max_sending_window", &self.max_sending_window)
+            .field("header", &self.header)
+            .field("seed", &self.seed.as_ref().map(|_| "[REDACTED]"))
+            .field("security", &self.security)
+            .finish()
+    }
 }
 
 impl Default for Kcp {
@@ -116,7 +135,8 @@ impl Kcp {
     /// Xray 兼容的 KCP 单段正文预算：MTU 减去 18 字节 KCP 数据头。
     /// 混淆头与认证层是 KCP 之外的外层封装，不改变该配置语义。
     pub fn mss(&self) -> usize {
-        (self.mtu as usize).saturating_sub(crate::transport::kcp::segment::DATA_OVERHEAD)
+        const DATA_OVERHEAD: usize = 18;
+        (self.mtu as usize).saturating_sub(DATA_OVERHEAD)
     }
 }
 
@@ -199,20 +219,4 @@ fn default_max_sending_window() -> u32 {
 }
 fn default_domain() -> String {
     "www.baidu.com".to_owned()
-}
-
-/// mKCP 的 TLS 策略。
-///
-/// mKCP 自带 AES-128-GCM 数据包认证层，不属于明文承载，因此不像 WebSocket/gRPC
-/// 那样要求 `allow_insecure_transport`；只校验证书与私钥成对出现。
-pub(super) fn validate_tls(
-    certificate: Option<&std::path::Path>,
-    private_key: Option<&std::path::Path>,
-    inbound_index: usize,
-) -> Result<()> {
-    ensure!(
-        certificate.is_some() == private_key.is_some(),
-        "inbounds[{inbound_index}].certificate 和 private_key 必须成对配置"
-    );
-    Ok(())
 }

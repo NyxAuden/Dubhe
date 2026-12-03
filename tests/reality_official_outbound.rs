@@ -193,14 +193,15 @@ fn tls_site(certificate: &Path, key: &Path, port: u16) -> Value {
 /// 本内核的出站配置：SOCKS 入口 + VLESS/REALITY 出站。
 fn dubhe_client(upstream: SocketAddr) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "inbounds": [{"type": "socks5", "tag": "local", "listen": "127.0.0.1:0"}],
         "outbounds": [{
             "type": "vless",
             "tag": "up",
             "endpoint": upstream.to_string(),
             "uuid": UUID,
-            "reality": {
+            "security": {
+                "type": "reality",
                 "public_key": REALITY_PUBLIC,
                 "short_id": SHORT_ID,
                 "server_name": "localhost"

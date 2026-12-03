@@ -15,7 +15,7 @@ wireguard-tools、Mihomo 客户端、Linux/Windows、MTU/分片、漫游、长�
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
       "type": "wireguard",

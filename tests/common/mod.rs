@@ -96,7 +96,7 @@ pub async fn rebind_tcp(addr: SocketAddr) -> TcpListener {
 /// 时间内关闭」（例如 `tests/vless.rs` 的截断首部用例只等 2 秒）。放宽它会
 /// 让这些断言失败，且没有证据表明它是 CI 抖动的根因。
 pub fn socks_config() -> Value {
-    json!({"version":1,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":100,"handshake_timeout_ms":300,"udp_idle_timeout_ms":500}})
+    json!({"version":2,"inbounds":[{"type":"socks5","tag":"socks","listen":"127.0.0.1:0"}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"reject","tag":"reject"}],"route":{"default":"direct"},"limits":{"shutdown_timeout_ms":100,"handshake_timeout_ms":300,"udp_idle_timeout_ms":500}})
 }
 pub struct Certificate {
     pub dir: tempfile::TempDir,
@@ -153,7 +153,7 @@ impl Certificate {
         }
     }
     pub fn inbound(&self) -> Value {
-        json!({"type":"trojan","tag":"trojan","listen":"127.0.0.1:0","users":[{"name":"test","password":PASSWORD}],"certificate":self.dir.path().join("cert.pem"),"private_key":self.dir.path().join("key.pem")})
+        json!({"type":"trojan","tag":"trojan","listen":"127.0.0.1:0","users":[{"name":"test","password":PASSWORD}],"security":{"type":"tls","certificate":self.dir.path().join("cert.pem"),"private_key":self.dir.path().join("key.pem")}})
     }
     pub async fn connect_alpn(&self, addr: SocketAddr, alpn: &[&[u8]]) -> TlsStream<TcpStream> {
         self.try_connect_alpn(addr, alpn).await.unwrap()

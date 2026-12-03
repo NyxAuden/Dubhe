@@ -1,8 +1,8 @@
 {
-  "version": 1,
+  "version": 2,
   "inbounds": [
     {
-      "type": "vless-xhttp",
+      "type": "vless",
       "tag": "vless-xhttp-h3-in",
       "listen": "127.0.0.1:10447",
       "users": [
@@ -12,19 +12,31 @@
         }
       ],
       "xudp": false,
-      "xhttp": {
+      "transport": {
+        "type": "xhttp",
         "path": "/GunService/Tun",
         "host": "localhost",
         "mode": "stream-up",
         "h3": true
       },
-      "certificate": "/absolute/path/to/fullchain.pem",
-      "private_key": "/absolute/path/to/private-key.pem"
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
     }
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "reject", "tag": "reject" }
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
   ],
-  "route": { "default": "direct" }
+  "route": {
+    "default": "direct"
+  }
 }

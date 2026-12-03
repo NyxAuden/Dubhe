@@ -7,7 +7,7 @@ use std::{io, net::SocketAddr, path::Path};
 
 use url::Url;
 
-use crate::config::{Config, Inbound, Nw3Egress, Nw3Out};
+use crate::config::{Inbound, Nw3EgressService, Nw3Out};
 
 /// 构造 Portal URL：`portal://KEY@ENDPOINT?tls=..&morph=..&out=..`。
 ///
@@ -118,23 +118,13 @@ pub(crate) fn prepare_with_out(
     inbound: &Inbound,
     out_override: Option<&str>,
 ) -> io::Result<nowhere::Portal> {
-    let Inbound::Nw3 {
-        tag,
-        listen,
-        key,
-        morph,
-        out,
-        dial,
-        dial4,
-        dial6,
-        rate,
-        etar,
-        certificate,
-        private_key,
-        ..
-    } = inbound
-    else {
+    let crate::config::InboundSpec::Nw3(nw3) = &inbound.spec else {
         return Err(io::Error::other("非 NW3 入站不能构造 Portal"));
+    };
+    let tag = &inbound.tag;
+    let (certificate, private_key) = match inbound.tls_paths() {
+        Some((cert, key)) => (Some(cert), Some(key)),
+        None => (None, None),
     };
     // 覆盖时用一个局部的 `Nw3Out` 承接，避免再往配置结构里塞可变状态。
     let overridden;
@@ -143,23 +133,23 @@ pub(crate) fn prepare_with_out(
             overridden = crate::config::Nw3Out::Socks(value.to_owned());
             &overridden
         }
-        None if matches!(out, Nw3Out::Direct) => {
+        None if matches!(nw3.out, Nw3Out::Direct) => {
             return Err(io::Error::other("NW3 direct 缺少内部 relay，拒绝自行直连"));
         }
-        None => out,
+        None => &nw3.out,
     };
     let url = portal_url(
-        *listen,
-        key,
-        *morph,
+        inbound.listen,
+        &nw3.key,
+        nw3.morph,
         effective_out,
-        dial.as_deref(),
-        dial4.as_deref(),
-        dial6.as_deref(),
-        *rate,
-        *etar,
-        certificate.as_deref(),
-        private_key.as_deref(),
+        nw3.dial.as_deref(),
+        nw3.dial4.as_deref(),
+        nw3.dial6.as_deref(),
+        nw3.rate,
+        nw3.etar,
+        certificate,
+        private_key,
     )?;
     nowhere::Portal::new(url, nowhere::Logger)
         .map_err(|error| io::Error::other(format!("入口 {tag} NW3 配置无效: {error:#}")))
@@ -169,7 +159,7 @@ pub(crate) fn prepare_with_out(
 ///
 /// 端点沿用 Nowhere 语法：`host:port` 走 QUIC，`host/tcp:port` 走 TLS，
 /// `host/udp:port` 走 QUIC。所有选项都由 Nowhere 的客户端配置解析器校验。
-pub(crate) fn egress_url(egress: &Nw3Egress) -> io::Result<Url> {
+pub(crate) fn egress_url(egress: &Nw3EgressService) -> io::Result<Url> {
     let mut query = String::new();
     push_query(&mut query, "morph", if egress.morph { "1" } else { "0" });
     for (name, value) in [
@@ -193,16 +183,15 @@ pub(crate) fn egress_url(egress: &Nw3Egress) -> io::Result<Url> {
     .map_err(|error| io::Error::other(format!("NW3 Egress URL 无效: {error}")))
 }
 
-/// 由顶层 `nw3_egress` 配置构造 Egress；失败说明端点、密钥或 TLS 选项无效。
-pub(crate) fn prepare_egress(config: &Config) -> io::Result<(String, nowhere::Egress)> {
-    let Some(egress) = config.nw3_egress.as_ref() else {
-        return Err(io::Error::other("缺少 NW3 Egress 配置"));
-    };
+/// 由 `services` 中的 `nw3_egress` 构造 Egress；失败说明端点、密钥或 TLS 选项无效。
+pub(crate) fn prepare_egress(
+    tag: &str,
+    egress: &Nw3EgressService,
+) -> io::Result<(String, nowhere::Egress)> {
     let url = egress_url(egress)?;
-    let tag = egress.tag.clone();
     let prepared = nowhere::Egress::new(url, nowhere::Logger)
         .map_err(|error| io::Error::other(format!("{tag} NW3 Egress 配置无效: {error:#}")))?;
-    Ok((tag, prepared))
+    Ok((tag.to_owned(), prepared))
 }
 
 /// 运行 Egress 直到外部停止令牌取消；由服务自行维护与 Portal 的连接。
@@ -253,8 +242,7 @@ mod tests {
 
     #[test]
     fn egress_url_keeps_carrier_path_and_options() {
-        let egress = Nw3Egress {
-            tag: "exit".into(),
+        let egress = Nw3EgressService {
             endpoint: "example.com/tcp:443".into(),
             key: KEY.into(),
             sni: Some("example.com".into()),

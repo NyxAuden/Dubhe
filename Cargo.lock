@@ -857,6 +857,10 @@ dependencies = [
  "crc32fast",
  "cryptoxide",
  "ctr",
+ "dubhe-core",
+ "dubhe-geo",
+ "dubhe-mux",
+ "dubhe-tls",
  "futures-util",
  "h2",
  "h3",
@@ -865,7 +869,6 @@ dependencies = [
  "http",
  "httparse",
  "ipnet",
- "maxminddb",
  "md-5",
  "ml-kem",
  "nowhere",
@@ -893,6 +896,64 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "url",
+ "x509-parser",
+ "yasna 0.5.2",
+]
+
+[[package]]
+name = "dubhe-core"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "dubhe-geo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dubhe-core",
+ "ipnet",
+ "maxminddb",
+ "prost",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "dubhe-mux"
+version = "0.1.0"
+dependencies = [
+ "dubhe-core",
+ "tokio",
+]
+
+[[package]]
+name = "dubhe-tls"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "dubhe-core",
+ "ml-kem",
+ "rcgen 0.13.2",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
  "x509-parser",
  "yasna 0.5.2",
 ]
@@ -1965,11 +2026,13 @@ dependencies = [
 
 [[package]]
 name = "nowhere"
-version = "3.3.0"
+version = "3.5.0"
 dependencies = [
+ "aes",
  "anyhow",
  "bytes",
  "chacha20 0.10.2",
+ "ctr",
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "humantime",
