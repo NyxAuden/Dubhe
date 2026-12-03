@@ -69,6 +69,18 @@ const MAX_REQUEST_HEAD: usize = 8_192;
 /// H1 分离模式需要新的端点流；工厂必须保留调用方的 TLS、via 与路由语义。
 pub(crate) use crate::forward::OpenStream;
 
+/// XHTTP `download_settings` 独立下行拉取器：给定共享 `session_id`、下行字节通道
+/// 与是否对 404 重试，在独立端点/安全层/HTTP 版本上建立 `GET {path}/{session}` 下行流。
+pub(crate) type DownlinkStarter = Arc<
+    dyn Fn(
+            String,
+            mpsc::Sender<Vec<u8>>,
+            bool,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ClientOptions {
     pub path: String,
@@ -233,7 +245,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     validate_options(options)?;
-    if effective_mode(options.mode) != Mode::StreamOne {
+    if effective_mode(options.mode, false) != Mode::StreamOne {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "XHTTP/1.1分离模式需要独立连接工厂",
@@ -268,13 +280,15 @@ where
     ))
 }
 
-pub(crate) async fn connect_h1_with_opener_tracked(
+pub(crate) async fn connect_h1_with_downlink_tracked(
     initial: Upstream,
     options: &ClientOptions,
     opener: OpenStream,
+    downlink: Option<DownlinkStarter>,
     tracker: &TaskTracker,
 ) -> io::Result<XhttpStream<Upstream>> {
-    if effective_mode(options.mode) == Mode::StreamOne {
+    let mode = effective_mode(options.mode, downlink.is_some());
+    if mode == Mode::StreamOne {
         return connect_h1_tracked(initial, options, tracker).await;
     }
     validate_options(options)?;
@@ -287,11 +301,16 @@ pub(crate) async fn connect_h1_with_opener_tracked(
     let get_options = options.clone();
     let get_session = session.clone();
     let get_opener = opener.clone();
+    let retry_get = mode == Mode::StreamUp || downlink.is_some();
     spawn_io(tracker, &shared, async move {
         wait_started.await.map_err(|_| closed())?;
-        h1_downlink_get(get_opener, &get_options, &get_session, out).await
+        if let Some(starter) = downlink {
+            starter(get_session, out, retry_get).await
+        } else {
+            h1_downlink_get(get_opener, &get_options, &get_session, out, retry_get).await
+        }
     });
-    match effective_mode(options.mode) {
+    match mode {
         Mode::StreamUp => {
             spawn_io(
                 tracker,
@@ -343,7 +362,20 @@ pub(crate) async fn connect_h2_tracked<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_h2_with_downlink_tracked(stream, options, None, tracker).await
+}
+
+pub(crate) async fn connect_h2_with_downlink_tracked<S>(
+    stream: S,
+    options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
+    tracker: &TaskTracker,
+) -> io::Result<XhttpStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     validate_options(options)?;
+    let mode = effective_mode(options.mode, downlink.is_some());
     let shared = Shared::new();
     let lifetime = Lifetime::new(&shared);
     let progress = Arc::new(H2Progress::default());
@@ -377,27 +409,46 @@ where
             "XHTTP/2连接已结束",
         ))
     });
-    match effective_mode(options.mode) {
+    match mode {
         Mode::StreamOne => {
             h2_stream_one(send_request, options, shared, lifetime, progress, tracker).await
         }
         Mode::StreamUp => {
-            h2_stream_up(send_request, options, shared, lifetime, progress, tracker).await
+            h2_stream_up(
+                send_request,
+                options,
+                downlink,
+                shared,
+                lifetime,
+                progress,
+                tracker,
+            )
+            .await
         }
-        Mode::PacketUp => h2_packet_up(send_request, options, shared, lifetime, progress, tracker),
+        Mode::PacketUp => h2_packet_up(
+            send_request,
+            options,
+            downlink,
+            shared,
+            lifetime,
+            progress,
+            tracker,
+        ),
         Mode::Auto => unreachable!("auto已归一化"),
     }
 }
 
-pub(crate) async fn connect_h3_tracked(
+pub(crate) async fn connect_h3_with_downlink_tracked(
     connection: quinn::Connection,
     options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
     tracker: &TaskTracker,
 ) -> io::Result<XhttpStream<quinn::Connection>> {
     let shared = Shared::new();
     let mut lifetime = Lifetime::new(&shared);
     lifetime.quic = Some(connection.clone());
     validate_options(options)?;
+    let mode = effective_mode(options.mode, downlink.is_some());
     let handshake = connection
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
@@ -421,12 +472,119 @@ pub(crate) async fn connect_h3_tracked(
         // 此vendor的poll_close/wait_idle返回ConnectionError，而非Result。
         Err(h3_error(driver.wait_idle().await))
     });
-    match effective_mode(options.mode) {
+    match mode {
         Mode::StreamOne => h3_stream_one(send_request, options, shared, lifetime, tracker).await,
-        Mode::StreamUp => h3_stream_up(send_request, options, shared, lifetime, tracker).await,
-        Mode::PacketUp => h3_packet_up(send_request, options, shared, lifetime, tracker),
+        Mode::StreamUp => {
+            h3_stream_up(send_request, options, downlink, shared, lifetime, tracker).await
+        }
+        Mode::PacketUp => h3_packet_up(send_request, options, downlink, shared, lifetime, tracker),
         Mode::Auto => unreachable!("auto已归一化"),
     }
+}
+
+/// 在独立连接上执行 HTTP/1.1 `GET {path}/{session}` 下行（供 `download_settings` 使用）。
+pub(crate) async fn run_h1_downlink(
+    opener: OpenStream,
+    options: ClientOptions,
+    session: String,
+    out: mpsc::Sender<Vec<u8>>,
+    retry: bool,
+) -> io::Result<()> {
+    validate_options(&options)?;
+    h1_downlink_get(opener, &options, &session, out, retry).await
+}
+
+/// 在独立连接上执行 HTTP/2 `GET {path}/{session}` 下行（供 `download_settings` 使用）。
+pub(crate) async fn run_h2_downlink(
+    opener: OpenStream,
+    options: ClientOptions,
+    session: String,
+    out: mpsc::Sender<Vec<u8>>,
+    retry: bool,
+    tracker: TaskTracker,
+) -> io::Result<()> {
+    validate_options(&options)?;
+    let stream = bounded(opener()).await?;
+    let progress = Arc::new(H2Progress::default());
+    let stream = FlushIo {
+        inner: stream,
+        progress: progress.clone(),
+    };
+    let (send_request, connection) = bounded(async {
+        h2::client::Builder::new()
+            .initial_window_size(H2_INITIAL_WINDOW)
+            .initial_connection_window_size(H2_INITIAL_WINDOW)
+            .max_frame_size(H2_MAX_FRAME)
+            .max_header_list_size(MAX_HEAD as u32)
+            .max_concurrent_streams(H2_MAX_CONCURRENT)
+            .handshake::<_, H2Data>(stream)
+            .await
+            .map_err(h2_error)
+    })
+    .await?;
+    let driver_progress = progress.clone();
+    let driver_cancel = CancellationToken::new();
+    let cancel_driver = driver_cancel.clone();
+    tracker.spawn(async move {
+        tokio::pin!(connection);
+        tokio::select! {
+            biased;
+            _ = cancel_driver.cancelled() => {}
+            _ = poll_fn(|cx| {
+                driver_progress.driver_waker.register(cx.waker());
+                connection.as_mut().poll(cx)
+            }) => {}
+        }
+    });
+    let result = h2_downlink_get(send_request, &options, &session, out, retry).await;
+    driver_cancel.cancel();
+    result
+}
+
+/// 在独立 QUIC 连接上执行 HTTP/3 `GET {path}/{session}` 下行（供 `download_settings` 使用）。
+pub(crate) async fn run_h3_downlink(
+    connection: quinn::Connection,
+    options: ClientOptions,
+    session: String,
+    out: mpsc::Sender<Vec<u8>>,
+    retry: bool,
+    tracker: TaskTracker,
+) -> io::Result<()> {
+    validate_options(&options)?;
+    let handshake = connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "XHTTP/3下行缺少真实TLS握手信息")
+        })?;
+    if handshake.protocol.as_deref() != Some(b"h3".as_slice()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "XHTTP/3下行协商ALPN不是h3",
+        ));
+    }
+    let mut builder = h3::client::builder();
+    builder.max_field_section_size(MAX_HEAD as u64);
+    let (mut driver, send_request) = bounded(async {
+        builder
+            .build::<_, OpenStreams, Bytes>(h3_quinn::Connection::new(connection.clone()))
+            .await
+            .map_err(h3_error)
+    })
+    .await?;
+    let driver_cancel = CancellationToken::new();
+    let cancel_driver = driver_cancel.clone();
+    tracker.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cancel_driver.cancelled() => {}
+            _ = driver.wait_idle() => {}
+        }
+    });
+    let result = h3_downlink_get(send_request, &options, &session, out, retry).await;
+    driver_cancel.cancel();
+    connection.close(0u32.into(), b"XHTTP downlink done");
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -649,18 +807,27 @@ async fn h1_downlink_get(
     options: &ClientOptions,
     session: &str,
     out: mpsc::Sender<Vec<u8>>,
+    retry: bool,
 ) -> io::Result<()> {
-    let mut stream = bounded(opener()).await?;
-    let head = h1_request(Method::GET, options, Some(session), None, Some(0))?;
-    bounded(async {
-        stream.write_all(head.as_bytes()).await?;
-        stream.flush().await
-    })
-    .await?;
-    let response = bounded(read_h1_response_head(&mut stream)).await?;
-    ensure_ok("XHTTP/1.1下行", response.status)?;
-    require_chunked(&response)?;
-    h1_downlink_pump(H1BodyReader::new(stream), out).await
+    for attempt in 0..8 {
+        let mut stream = bounded(opener()).await?;
+        let head = h1_request(Method::GET, options, Some(session), None, Some(0))?;
+        bounded(async {
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await?;
+        let response = bounded(read_h1_response_head(&mut stream)).await?;
+        if retry && response.status == StatusCode::NOT_FOUND && attempt < 7 {
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(5 << attempt.min(5))).await;
+            continue;
+        }
+        ensure_ok("XHTTP/1.1下行", response.status)?;
+        require_chunked(&response)?;
+        return h1_downlink_pump(H1BodyReader::new(stream), out).await;
+    }
+    Err(invalid("XHTTP/1.1下行重试耗尽"))
 }
 
 /// 上传响应单独驱动；同一隧道最多一个POST响应任务，错误进入共享状态。
@@ -1071,6 +1238,7 @@ async fn h2_stream_one<S>(
 async fn h2_stream_up<S>(
     mut sender: H2Sender,
     options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
     shared: Arc<Shared>,
     lifetime: Lifetime,
     progress: Arc<H2Progress>,
@@ -1090,7 +1258,11 @@ async fn h2_stream_up<S>(
     let get_sender = sender.clone();
     spawn_io(tracker, &shared, async move {
         ready.cancelled().await;
-        h2_downlink_get(get_sender, &get_options, &session, out, true).await
+        if let Some(starter) = downlink {
+            starter(session, out, true).await
+        } else {
+            h2_downlink_get(get_sender, &get_options, &session, out, true).await
+        }
     });
     Ok(XhttpStream::new(
         out_rx,
@@ -1192,6 +1364,7 @@ async fn h2_stream_up_manager(
 fn h2_packet_up<S>(
     sender: H2Sender,
     options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
     shared: Arc<Shared>,
     lifetime: Lifetime,
     progress: Arc<H2Progress>,
@@ -1206,7 +1379,11 @@ fn h2_packet_up<S>(
     let get_session = session.clone();
     spawn_io(tracker, &shared, async move {
         wait_started.await.map_err(|_| closed())?;
-        h2_downlink_get(get_sender, &get_options, &get_session, out, false).await
+        if let Some(starter) = downlink {
+            starter(get_session, out, true).await
+        } else {
+            h2_downlink_get(get_sender, &get_options, &get_session, out, false).await
+        }
     });
     spawn_io(
         tracker,
@@ -1498,6 +1675,7 @@ async fn h3_stream_one<S>(
 async fn h3_stream_up<S>(
     mut sender: H3Sender,
     options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
     shared: Arc<Shared>,
     lifetime: Lifetime,
     tracker: &TaskTracker,
@@ -1516,7 +1694,11 @@ async fn h3_stream_up<S>(
     let get_sender = sender.clone();
     spawn_io(tracker, &shared, async move {
         ready.cancelled().await;
-        h3_downlink_get(get_sender, &get_options, &session, out, true).await
+        if let Some(starter) = downlink {
+            starter(session, out, true).await
+        } else {
+            h3_downlink_get(get_sender, &get_options, &session, out, true).await
+        }
     });
     Ok(XhttpStream::new(
         out_rx,
@@ -1608,6 +1790,7 @@ async fn h3_stream_up_manager(
 fn h3_packet_up<S>(
     sender: H3Sender,
     options: &ClientOptions,
+    downlink: Option<DownlinkStarter>,
     shared: Arc<Shared>,
     lifetime: Lifetime,
     tracker: &TaskTracker,
@@ -1621,7 +1804,11 @@ fn h3_packet_up<S>(
     let get_session = session.clone();
     spawn_io(tracker, &shared, async move {
         wait_started.await.map_err(|_| closed())?;
-        h3_downlink_get(get_sender, &get_options, &get_session, out, false).await
+        if let Some(starter) = downlink {
+            starter(get_session, out, true).await
+        } else {
+            h3_downlink_get(get_sender, &get_options, &get_session, out, false).await
+        }
     });
     spawn_io(
         tracker,
@@ -2026,8 +2213,9 @@ enum KeepAlive {
 // 请求构造与错误
 // ---------------------------------------------------------------------------
 
-fn effective_mode(mode: Mode) -> Mode {
+fn effective_mode(mode: Mode, has_downlink: bool) -> Mode {
     match mode {
+        Mode::Auto if has_downlink => Mode::PacketUp,
         Mode::Auto => Mode::StreamOne,
         other => other,
     }

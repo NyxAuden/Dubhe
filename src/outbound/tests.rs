@@ -24,6 +24,7 @@ fn proxy(kind: OutboundKind, credentials: Option<(&str, &str)>) -> ProxyOutbound
             .unwrap()
             .into(),
         transport: None,
+        xhttp_download: None,
         #[cfg(feature = "transport-kcp")]
         kcp: None,
         #[cfg(feature = "quic")]

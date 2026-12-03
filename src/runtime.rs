@@ -518,10 +518,9 @@ impl Server {
                         }
                     }
                 });
-                let masquerade = hy2
-                    .masquerade
-                    .as_ref()
-                    .map(|masquerade| match masquerade.kind {
+                let masquerade = match hy2.masquerade.as_ref() {
+                    None => None,
+                    Some(masquerade) => Some(match masquerade.kind {
                         crate::config::Hysteria2MasqueradeType::String => {
                             crate::transport::hysteria2::Masquerade::String {
                                 status: masquerade.status_code.unwrap_or(200),
@@ -539,12 +538,57 @@ impl Server {
                                 ),
                             }
                         }
-                    });
+                        crate::config::Hysteria2MasqueradeType::Proxy => {
+                            let parsed = crate::config::parse_masquerade_proxy_url(
+                                masquerade.url.as_deref().unwrap_or(""),
+                            )
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "入口 {} Hysteria2 masquerade.proxy 无效: {error}",
+                                    inbound.tag()
+                                )
+                            })?;
+                            let tls = if parsed.tls {
+                                let client_config = if masquerade.insecure {
+                                    crate::tls::client_config_insecure_with_alpn(&[b"http/1.1"])?
+                                } else {
+                                    let ca = masquerade.ca_file.as_deref().ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "入口 {} Hysteria2 https masquerade 缺少 ca_file",
+                                            inbound.tag()
+                                        )
+                                    })?;
+                                    crate::tls::client_config_with_alpn(
+                                        std::path::Path::new(ca),
+                                        &[b"http/1.1"],
+                                    )?
+                                };
+                                let server_name = crate::tls::parse_server_name(&parsed.host)?;
+                                Some((client_config, server_name))
+                            } else {
+                                None
+                            };
+                            crate::transport::hysteria2::Masquerade::Proxy(Arc::new(
+                                crate::transport::hysteria2::ProxyBackend {
+                                    url: parsed,
+                                    rewrite_host: masquerade.rewrite_host,
+                                    tls,
+                                },
+                            ))
+                        }
+                    }),
+                };
                 let bandwidth =
                     crate::transport::hysteria2::Bandwidth::from_mbps(hy2.up_mbps, hy2.down_mbps)
                         .map_err(|error| {
                         anyhow::anyhow!("入口 {} Hysteria2 带宽配置无效: {error}", inbound.tag())
                     })?;
+                let congestion_control = crate::transport::hysteria2::FallbackCongestion::parse(
+                    hy2.congestion_control.as_deref(),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("入口 {} Hysteria2 拥塞控制无效: {error}", inbound.tag())
+                })?;
                 let options = crate::transport::hysteria2::Options::with_bandwidth(
                     tag.clone(),
                     &hy2.users,
@@ -557,7 +601,8 @@ impl Server {
                 )
                 .map_err(|error| {
                     anyhow::anyhow!("入口 {} Hysteria2 配置无效: {error}", inbound.tag())
-                })?;
+                })?
+                .with_congestion(congestion_control, hy2.disable_loss_compensation);
                 let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
                 })?;

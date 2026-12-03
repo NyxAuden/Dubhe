@@ -45,8 +45,9 @@ AnyTLS 是**必须使用真实 TLS** 的独立入口，不与其他传输组合�
 }
 ```
 
-- `tag`、`listen`、`certificate`、`private_key` 必填；`users` 至少一项，`name` 与 `password` 均不得为空，且同一入口内 `name`、`password` 不得重复。
-- 配置使用 `deny_unknown_fields`：传入上游存在但本实现未支持的 `fallbacks` 等字段会直接报错，而不是静默忽略。
+- `tag`、`listen`、`security`（TLS）必填；`users` 至少一项，`name` 与 `password` 均不得为空，且同一入口内 `name`、`password` 不得重复。
+- 支持可选 `fallbacks`（复用与 VLESS/Trojan 一致的 `Fallback` 规则，支持 SNI / ALPN / path 匹配与 PROXY protocol）以及可选 `idle_session_timeout_ms`（100..=86400000 毫秒，无活跃子流超过该时长后服务端安全回收空闲会话）。未配置 `fallbacks` 时认证失败直接关闭连接。
+- 配置使用 `deny_unknown_fields`：传入未支持的未知字段会直接报错，而不是静默忽略。
 - TLS 证书/私钥由运行器加载并校验匹配；支持 TLS 1.2/1.3，不启用客户端证书，不强制 ALPN。
 - 运行时分派：连接 driver 在完成 TCP accept 与准入配额后交给 AnyTLS 模块；该模块自行完成 TLS 握手、认证、会话与流。`runtime` 不再走通用 `handle` 分支。
 - 路由拒绝：单条流的目标拨号被路由拒绝时按流失败处理（协议版本 >= 2 时回带错误文本的 SYNACK，随后 FIN），不会终止整个 AnyTLS 会话；入口级错误仍计入拒绝统计。
@@ -60,7 +61,7 @@ AnyTLS 是**必须使用真实 TLS** 的独立入口，不与其他传输组合�
 2. 服务端读取 32 字节密码摘要，与每个用户的 `sha256(password)` 做常量时间比较；任一项命中即通过（`service.go: NewConnection/NewMultiService`）。
 3. 认证通过后服务端读取 2 字节填充长度并**丢弃**对应字节（`service.go: serve`）。本实现同样只消费、不校验填充内容。
 4. 填充长度来自客户端的 `GenerateHandshakePaddingSize()`：取填充方案中包序号 `0` 的第一个区间。上游默认方案为 `0=30-30`，因此正常客户端发送 30 字节（`padding.go`）。本实现按连接实际声明长度读取，不假设固定 30。
-5. 认证失败时上游在未配置 fallback 的情况下直接关闭连接；本实现同样直接关闭，不发送任何业务帧。
+5. 认证失败时：未配置 `fallbacks` 时直接关闭连接不发业务帧；配置了 `fallbacks` 时在读取 32 字节密码摘要并判定失配后（不等待后续任意长度 padding），把已录制的原始字节经 `fallback::relay` 透明回落到匹配后端。
 
 **服务端 padding 方案更新（命令 6）**：客户端在 Settings 中发送 `padding-md5=`。服务端按上游默认方案（UTF-8、`\n` 分隔、无结尾换行，MD5 为 `75cff2ad89aadf5e257059ee571ebe11`）计算摘要；当客户端声明缺失或不一致时，在 `ServerSettings` 之前发送命令 6（流 ID 0），负载为方案原始字符串。帧头仍为 7 字节：命令 1 字节、流 ID 4 字节大端、长度 2 字节大端。
 

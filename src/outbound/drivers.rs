@@ -204,6 +204,7 @@ impl OutboundDriver for VlessDriver {
 pub(crate) struct VmessDriver {
     pub(crate) uuid: Option<[u8; 16]>,
     pub(crate) cipher: Option<u8>,
+    pub(crate) packet_encoding: Option<crate::config::VmessPacketEncoding>,
 }
 
 #[cfg(feature = "vmess")]
@@ -211,6 +212,7 @@ impl fmt::Debug for VmessDriver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmessDriver")
             .field("cipher", &self.cipher)
+            .field("packet_encoding", &self.packet_encoding)
             .finish()
     }
 }
@@ -1048,6 +1050,149 @@ pub(crate) fn build_proxy(
         port,
     };
 
+    let xhttp_download = match transport.as_ref() {
+        Some(OutboundTransport::Xhttp(xhttp)) => match &xhttp.download_settings {
+            Some(dl) => {
+                let (dl_endpoint, inherit_security) = match &dl.endpoint {
+                    Some(raw) => {
+                        let (dl_host, dl_port) =
+                            crate::session::parse_endpoint(raw).ok_or_else(|| {
+                                anyhow!("出站 {} 的 download_settings.endpoint 无效", outbound.tag)
+                            })?;
+                        (
+                            Target {
+                                host: dl_host,
+                                port: dl_port,
+                            },
+                            false,
+                        )
+                    }
+                    None => (target_endpoint.clone(), true),
+                };
+                let dl_version = dl.http_version.unwrap_or_else(|| xhttp.http_version());
+                let (dl_tls, dl_reality, dl_server_name) = match &dl.security {
+                    Some(crate::config::OutboundSecurity::Tls(tls_cfg)) => {
+                        let name = match &tls_cfg.server_name {
+                            Some(name) => name.clone(),
+                            None => match &dl_endpoint.host {
+                                Host::Ip(ip) => ip.to_string(),
+                                Host::Domain(domain) => domain.clone(),
+                            },
+                        };
+                        let client =
+                            crate::tls::client(std::path::Path::new(&tls_cfg.ca_file), &name)
+                                .map_err(|error| {
+                                    anyhow!(
+                                        "出站 {} 的 download_settings TLS 配置无效: {error}",
+                                        outbound.tag
+                                    )
+                                })?;
+                        (Some(Arc::new(client)), None, Some(name))
+                    }
+                    Some(crate::config::OutboundSecurity::Reality(reality_cfg)) => {
+                        let client =
+                            crate::tls::reality_client::RealityClient::from_config(reality_cfg)
+                                .map_err(|error| {
+                                    anyhow!(
+                                        "出站 {} 的 download_settings REALITY 配置无效: {error}",
+                                        outbound.tag
+                                    )
+                                })?;
+                        (None, Some(client), None)
+                    }
+                    None if inherit_security => {
+                        let name = outbound.tls().map(|t| {
+                            t.server_name
+                                .clone()
+                                .unwrap_or_else(|| match &dl_endpoint.host {
+                                    Host::Ip(ip) => ip.to_string(),
+                                    Host::Domain(domain) => domain.clone(),
+                                })
+                        });
+                        (tls.clone(), reality.clone(), name)
+                    }
+                    None => (None, None, None),
+                };
+                #[cfg(feature = "quic")]
+                let dl_quic = if dl_version == crate::config::OutboundHttpVersion::Http3 {
+                    #[cfg(feature = "transport-http")]
+                    {
+                        let client = dl_tls.as_ref().ok_or_else(|| {
+                            anyhow!("出站 {} 的 download_settings HTTP/3 缺少 TLS", outbound.tag)
+                        })?;
+                        let name = dl_server_name.unwrap_or_else(|| match &dl_endpoint.host {
+                            Host::Ip(ip) => ip.to_string(),
+                            Host::Domain(domain) => domain.clone(),
+                        });
+                        let quic_cfg = dl
+                            .quic
+                            .clone()
+                            .or_else(|| xhttp.quic.clone())
+                            .unwrap_or_default();
+                        Some(Arc::new(
+                            crate::transport::v2ray_quic_client::ClientPrepared::with_quic(
+                                client.config.clone(),
+                                name,
+                                &quic_cfg,
+                            ),
+                        ))
+                    }
+                    #[cfg(not(feature = "transport-http"))]
+                    {
+                        let _ = &dl_server_name;
+                        return Err(anyhow!(
+                            "出站 {} 的 download_settings HTTP/3 需要 transport-http 功能",
+                            outbound.tag
+                        ));
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "quic"))]
+                if dl_version == crate::config::OutboundHttpVersion::Http3 {
+                    let _ = &dl_server_name;
+                    return Err(anyhow!(
+                        "出站 {} 的 download_settings HTTP/3 需要 quic 与 transport-http 功能",
+                        outbound.tag
+                    ));
+                }
+                let dl_host = dl
+                    .host
+                    .clone()
+                    .or_else(|| xhttp.host.clone())
+                    .unwrap_or_else(|| match &dl_endpoint.host {
+                        Host::Ip(std::net::IpAddr::V6(ip)) => {
+                            format!("[{ip}]:{}", dl_endpoint.port)
+                        }
+                        Host::Ip(ip) => format!("{ip}:{}", dl_endpoint.port),
+                        Host::Domain(domain) => format!("{domain}:{}", dl_endpoint.port),
+                    });
+                Some(Arc::new(crate::route::XhttpDownloadPrepared {
+                    endpoint: dl_endpoint,
+                    http_version: dl_version,
+                    path: dl
+                        .path
+                        .clone()
+                        .or_else(|| xhttp.path.clone())
+                        .unwrap_or_else(|| "/".into()),
+                    host: dl_host,
+                    headers: if dl.headers.is_empty() {
+                        xhttp.headers.clone()
+                    } else {
+                        dl.headers.clone()
+                    },
+                    x_padding: dl.x_padding.or(xhttp.x_padding),
+                    tls: dl_tls,
+                    reality: dl_reality,
+                    #[cfg(feature = "quic")]
+                    quic: dl_quic,
+                }))
+            }
+            None => None,
+        },
+        _ => None,
+    };
+
     let driver: Arc<dyn OutboundDriver> = match &outbound.spec {
         OutboundSpec::Socks5(s) => Arc::new(Socks5Driver {
             credentials: match (&s.username, &s.password) {
@@ -1113,6 +1258,7 @@ pub(crate) fn build_proxy(
                 Arc::new(VmessDriver {
                     uuid: crate::config::parse_uuid(&s.uuid),
                     cipher: s.cipher,
+                    packet_encoding: s.packet_encoding,
                 })
             }
             #[cfg(not(feature = "vmess"))]
@@ -1271,6 +1417,15 @@ pub(crate) fn build_proxy(
                         .map_err(|error| {
                             anyhow!("出站 {} 的 hysteria2 bandwidth 无效: {error}", outbound.tag)
                         })?;
+                let congestion_control = crate::transport::hysteria2::FallbackCongestion::parse(
+                    s.congestion_control.as_deref(),
+                )
+                .map_err(|error| {
+                    anyhow!(
+                        "出站 {} 的 hysteria2 congestion_control 无效: {error}",
+                        outbound.tag
+                    )
+                })?;
                 Arc::new(Hysteria2Driver {
                     prepared: Arc::new(crate::transport::hysteria2::ClientPrepared::new(
                         target_endpoint.clone(),
@@ -1279,6 +1434,8 @@ pub(crate) fn build_proxy(
                         s.password.clone(),
                         obfs,
                         bandwidth,
+                        congestion_control,
+                        s.disable_loss_compensation,
                     )),
                 })
             }
@@ -1357,16 +1514,12 @@ pub(crate) fn build_proxy(
         OutboundSpec::Wireguard(s) => {
             #[cfg(feature = "wireguard")]
             {
-                let options = s.to_options();
-                let config = crate::transport::wireguard::WireguardConfig::parse(&options)
+                let config = crate::transport::wireguard::WireguardConfig::from_outbound(s)
                     .map_err(|error| {
                         anyhow!("出站 {} 的 wireguard 配置无效: {error}", outbound.tag)
                     })?;
                 Arc::new(WireguardDriver {
-                    outbound: Arc::new(crate::transport::wireguard::WireguardOutbound::new(
-                        config,
-                        target_endpoint.clone(),
-                    )),
+                    outbound: Arc::new(crate::transport::wireguard::WireguardOutbound::new(config)),
                 })
             }
             #[cfg(not(feature = "wireguard"))]
@@ -1385,6 +1538,7 @@ pub(crate) fn build_proxy(
         kind,
         endpoint: target_endpoint,
         transport,
+        xhttp_download,
         #[cfg(feature = "transport-kcp")]
         kcp,
         #[cfg(feature = "quic")]

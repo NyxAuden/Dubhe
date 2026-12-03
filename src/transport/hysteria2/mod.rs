@@ -17,13 +17,15 @@ mod brutal;
 mod client;
 mod client_udp;
 mod gecko;
+mod masquerade;
 mod obfs;
 mod socket;
 mod wire;
 
-pub(crate) use brutal::{Bandwidth, BrutalControl, BrutalFactory};
+pub(crate) use brutal::{Bandwidth, BrutalControl, BrutalFactory, FallbackCongestion};
 pub(crate) use client::{ClientPrepared, UdpKeepalive, UdpParts};
 pub(crate) use client_udp::{UdpSessionReceiver, UdpSessionSender};
+pub(crate) use masquerade::{Masquerade, ProxyBackend};
 
 /// 把出站配置映射为 obfs 层；非法参数失败关闭。
 pub(crate) fn client_obfs(
@@ -71,7 +73,6 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU16, Ordering},
@@ -82,13 +83,6 @@ use std::{
 use quinn::{Connection, IdleTimeout, TransportConfig, VarInt};
 
 pub(crate) use socket::ObfsMode;
-
-/// 预构造的 masquerade 响应；路径与内容在启动时固定。
-#[derive(Clone, Debug)]
-pub(crate) enum Masquerade {
-    String { status: u16, content: Vec<u8> },
-    File { directory: std::path::PathBuf },
-}
 use tokio::{
     net::UdpSocket,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -136,6 +130,10 @@ pub(crate) struct Options {
     /// 是否忽略客户端带宽声明。为真时使用常规拥塞控制，并在认证响应中
     /// 返回 `Hysteria-CC-RX: auto`（上游 `IgnoreClientBandwidth`）。
     pub ignore_client_bandwidth: bool,
+    /// 非 Brutal 模式的常规拥塞控制（cubic/new_reno/bbr）。
+    pub congestion_control: FallbackCongestion,
+    /// 禁用 Brutal 丢包补偿（默认 false）。
+    pub disable_loss_compensation: bool,
     pub idle_timeout: Duration,
     pub max_streams: usize,
 }
@@ -196,9 +194,21 @@ impl Options {
             udp,
             bandwidth,
             ignore_client_bandwidth,
+            congestion_control: FallbackCongestion::Cubic,
+            disable_loss_compensation: false,
             idle_timeout,
             max_streams: MAX_STREAMS,
         })
+    }
+
+    pub(crate) fn with_congestion(
+        mut self,
+        congestion_control: FallbackCongestion,
+        disable_loss_compensation: bool,
+    ) -> Self {
+        self.congestion_control = congestion_control;
+        self.disable_loss_compensation = disable_loss_compensation;
+        self
     }
 
     /// 认证成功响应头。
@@ -247,7 +257,10 @@ pub(crate) async fn serve(
             "Hysteria2 TLS 必须提供 ALPN h3",
         ));
     }
-    let transport = transport_config(&options)?;
+    let mut transport = transport_config(&options)?;
+    if options.ignore_client_bandwidth {
+        transport.congestion_controller_factory(options.congestion_control.build_factory());
+    }
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TLS 配置无法用于 QUIC"))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -375,7 +388,11 @@ fn brutal_server_config(
     control: &Arc<BrutalControl>,
 ) -> io::Result<Arc<quinn::ServerConfig>> {
     let mut transport = transport_config(options)?;
-    transport.congestion_controller_factory(BrutalFactory::new(control.clone()));
+    transport.congestion_controller_factory(BrutalFactory::new(
+        control.clone(),
+        options.congestion_control,
+        options.disable_loss_compensation,
+    ));
     let mut config = base.clone();
     config.transport_config(Arc::new(transport));
     Ok(Arc::new(config))
@@ -417,7 +434,12 @@ async fn handle_connection(
         .map_err(|_| invalid("QUIC 握手失败"))?;
 
     let masquerade = options.masquerade.clone();
-    match timeout_at(deadline, authenticate(&connection, &options, &control)).await {
+    match timeout_at(
+        deadline,
+        authenticate(&connection, &options, &control, &ctx),
+    )
+    .await
+    {
         Ok(Ok(AuthOutcome::Authenticated(h3, user_index))) => {
             let user = options.user_names.get(user_index).cloned();
             let result = run_connection(&connection, options, ctx, stop, force, user).await;
@@ -432,7 +454,8 @@ async fn handle_connection(
                 connection.close(VarInt::from_u32(0), b"");
                 return Ok(());
             };
-            let result = serve_masquerade_connection(h3, handler, stop, force).await;
+            let result =
+                masquerade::serve_masquerade_connection(h3, handler, ctx, stop, force).await;
             connection.close(VarInt::from_u32(0), b"");
             result
         }
@@ -455,6 +478,7 @@ async fn authenticate(
     connection: &Connection,
     options: &Options,
     control: &BrutalControl,
+    ctx: &Arc<Context>,
 ) -> io::Result<AuthOutcome> {
     let mut h3_connection: H3Connection =
         h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
@@ -473,16 +497,16 @@ async fn authenticate(
         .map_err(|_| invalid("HTTP/3 请求无效"))?;
 
     if !wire::is_auth_request(request.method(), request.uri()) {
-        return reject_request(&mut stream, &request, options, h3_connection).await;
+        return reject_request(&mut stream, &request, options, h3_connection, ctx).await;
     }
     let request_auth = match wire::parse_auth_request(request.headers()) {
         Ok(value) => value,
-        Err(_) => return reject_request(&mut stream, &request, options, h3_connection).await,
+        Err(_) => return reject_request(&mut stream, &request, options, h3_connection, ctx).await,
     };
     let Some(user_index) =
         wire::match_password_index(&request_auth.password, &options.password_digests)
     else {
-        return reject_request(&mut stream, &request, options, h3_connection).await;
+        return reject_request(&mut stream, &request, options, h3_connection, ctx).await;
     };
 
     // 上游：实际发送速率 = min(客户端声明的接收带宽, 服务端 MaxTx)；
@@ -511,6 +535,7 @@ async fn reject_request(
     request: &http::Request<()>,
     options: &Options,
     h3_connection: H3Connection,
+    ctx: &Arc<Context>,
 ) -> io::Result<AuthOutcome> {
     match &options.masquerade {
         None => {
@@ -520,158 +545,10 @@ async fn reject_request(
             Ok(AuthOutcome::Rejected)
         }
         Some(masquerade) => {
-            respond_masquerade(stream, request, masquerade).await?;
+            masquerade::respond_masquerade(stream, request, masquerade, ctx).await?;
             Ok(AuthOutcome::Masquerade(h3_connection))
         }
     }
-}
-
-async fn serve_masquerade_connection(
-    mut connection: H3Connection,
-    masquerade: Masquerade,
-    stop: CancellationToken,
-    force: CancellationToken,
-) -> io::Result<()> {
-    loop {
-        tokio::select! {
-            biased;
-            _ = force.cancelled() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
-            accepted = connection.accept() => {
-                let Some(resolver) = accepted.map_err(|_| invalid("HTTP/3 请求无效"))? else {
-                    return Ok(());
-                };
-                let (request, mut stream) = resolver
-                    .resolve_request()
-                    .await
-                    .map_err(|_| invalid("HTTP/3 请求无效"))?;
-                // 单个请求的读写不得无限占用连接。
-                let _ = timeout(
-                    Duration::from_secs(10),
-                    respond_masquerade(&mut stream, &request, &masquerade),
-                )
-                .await;
-            }
-        }
-    }
-}
-
-const MAX_MASQUERADE_FILE: u64 = 4 * 1024 * 1024;
-
-async fn respond_masquerade(
-    stream: &mut H3RequestStream,
-    request: &http::Request<()>,
-    masquerade: &Masquerade,
-) -> io::Result<()> {
-    let (status, content_type, body) = match masquerade {
-        Masquerade::String { status, content } => {
-            (*status, "text/plain; charset=utf-8", content.clone())
-        }
-        Masquerade::File { directory } => {
-            match read_masquerade_file(directory, request.uri().path()).await {
-                Ok((content_type, body)) => (200u16, content_type, body),
-                Err(_) => (404u16, "text/plain; charset=utf-8", b"not found".to_vec()),
-            }
-        }
-    };
-    let response = http::Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .header("content-length", body.len().to_string())
-        .body(())
-        .map_err(|_| invalid("HTTP/3 响应头无效"))?;
-    stream
-        .send_response(response)
-        .await
-        .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
-    if *request.method() != http::Method::HEAD && !body.is_empty() {
-        stream
-            .send_data(bytes::Bytes::from(body))
-            .await
-            .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
-    }
-    stream
-        .finish()
-        .await
-        .map_err(|_| invalid("HTTP/3 响应结束失败"))
-}
-
-async fn read_masquerade_file(directory: &Path, path: &str) -> io::Result<(&'static str, Vec<u8>)> {
-    let directory = directory.to_path_buf();
-    let path = path.to_owned();
-    let (file, body) =
-        tokio::task::spawn_blocking(move || -> io::Result<(std::path::PathBuf, Vec<u8>)> {
-            let decoded = percent_decode(&path);
-            let relative = decoded.trim_start_matches('/');
-            if relative.contains('\0') || relative.split('/').any(|segment| segment == "..") {
-                return Err(invalid("masquerade 路径无效"));
-            }
-            let mut file = directory.join(relative);
-            if relative.is_empty() || path.ends_with('/') {
-                file.push("index.html");
-            }
-            if std::fs::metadata(&file)?.is_dir() {
-                file.push("index.html");
-            }
-            // 只挡 `..` 不够：站点目录里的符号链接可以指向任意路径。
-            // 打开前按真实路径规范化，必须仍在站点根目录之下。
-            let root = std::fs::canonicalize(directory)?;
-            let resolved = std::fs::canonicalize(&file)?;
-            if !resolved.starts_with(&root) {
-                return Err(invalid("masquerade 文件在站点目录之外"));
-            }
-            let metadata = std::fs::metadata(&resolved)?;
-            if !metadata.is_file() || metadata.len() > MAX_MASQUERADE_FILE {
-                return Err(invalid("masquerade 文件无效"));
-            }
-            let body = std::fs::read(&resolved)?;
-            Ok((resolved, body))
-        })
-        .await
-        .map_err(|_| io::Error::other("masquerade 读取任务失败"))??;
-    Ok((masquerade_content_type(&file), body))
-}
-
-fn masquerade_content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "wasm" => "application/wasm",
-        _ => "application/octet-stream",
-    }
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
-        {
-            output.push(byte);
-            index += 3;
-            continue;
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
 }
 
 fn response(status: u16, headers: http::HeaderMap) -> io::Result<http::Response<()>> {

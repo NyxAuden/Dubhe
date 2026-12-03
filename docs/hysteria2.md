@@ -28,9 +28,9 @@ v1.19.33 客户端到本内核入站的 TCP/UDP、官方 sing-box v1.14.4 客户
 | UDP over QUIC DATAGRAM | 支持（含分片/重组） |
 | salamander obfs | 支持 |
 | gecko obfs（salamander 上叠加分片/填充） | 支持 |
-| Brutal 拥塞控制 / 带宽锁定 | **部分对齐**：逐包 ACK 计数、ACK 回调读取 RTT、速率 0 委托 quinn Cubic 已与上游一致；独立 pacer 与逐包丢包仍受 quinn API 限制，见[对齐核查](hysteria2-brutal-alignment.md) |
-| BBR profile 选择 | **不支持**（非 Brutal 时使用 quinn 默认拥塞控制） |
-| masquerade | 支持 `string` / `file`；未认证请求返回伪装内容，`proxy` 类型不支持 |
+| Brutal 拥塞控制 / 带宽锁定 | **已对齐**：经 vendored `quinn-proto 0.11.19` 最小补丁（`vendor/quinn-proto/PATCH.md`）实现独立 `bps / ackRate` 令牌桶 pacer、2 BDP 窗口、逐包丢包回调、`disable_loss_compensation`，见[对齐核查](hysteria2-brutal-alignment.md) |
+| BBR / 常规拥塞控制选择 | 支持 `congestion_control`（`cubic` / `new_reno` / `bbr`），用于认证前、速率 0 与 `ignore_client_bandwidth` 回退 |
+| masquerade | 支持 `string` / `file` / `proxy`（HTTP/3 → HTTP/HTTPS 反向代理，支持 `url`、`rewrite_host`、`ca_file`、`insecure`） |
 | realm / 端口跳跃服务端 | **不需要**（端口跳跃是客户端行为） |
 | 0-RTT | 不支持 |
 | 多用户 | 支持（任一密码匹配即通过） |

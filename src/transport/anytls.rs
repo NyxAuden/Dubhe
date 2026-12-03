@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -80,13 +80,22 @@ pub(crate) async fn serve(
     _force: CancellationToken,
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let peer = stream.peer_addr()?;
+    let local = stream.local_addr()?;
     let acceptor = tls.ok_or_else(|| io::Error::other("AnyTLS 入口需要 TLS"))?;
-    let mut accepted = timeout_at(deadline, acceptor.accept(stream))
+    let accepted = timeout_at(deadline, acceptor.accept(stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS TLS握手超时"))??;
+    let sni = accepted.get_ref().1.server_name().map(str::to_owned);
+    let alpn = accepted
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .map(<[u8]>::to_vec)
+        .and_then(|value| String::from_utf8(value).ok());
     // 不再在认证前 `users.clone()`：`config` 已是 `Arc<Inbound>`，直接借用
     // 用户表即可，避免每次握手按「账户数 × 2 个 String」做一次深复制。
-    let (tag, users, raw_scheme) = match &config.spec {
+    let (tag, users, raw_scheme, fallbacks, idle_session_timeout) = match &config.spec {
         crate::config::InboundSpec::AnyTls(anytls) => (
             config.tag.clone(),
             anytls.users.as_slice(),
@@ -94,28 +103,66 @@ pub(crate) async fn serve(
                 .padding_scheme
                 .as_deref()
                 .unwrap_or(DEFAULT_PADDING_SCHEME),
+            anytls.fallbacks.as_slice(),
+            anytls.idle_session_timeout_ms.map(Duration::from_millis),
         ),
         _ => return Err(io::Error::other("入口不是 AnyTLS")),
     };
-    let password = timeout_at(deadline, read_prologue(&mut accepted))
+    let mut recording = crate::fallback::Recording::new(accepted);
+    let auth_attempt = timeout_at(deadline, read_password(&mut recording)).await;
+    let user = match auth_attempt {
+        Ok(Ok(password)) => authenticate(&password, users).map(|u| u.name.clone()),
+        Ok(Err(error)) if fallbacks.is_empty() => return Err(error),
+        Err(_) if fallbacks.is_empty() => {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"));
+        }
+        _ => None,
+    };
+    let Some(user) = user else {
+        if fallbacks.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AnyTLS 认证失败",
+            ));
+        }
+        drop(handshake);
+        return match crate::fallback::relay(
+            recording,
+            fallbacks,
+            peer,
+            local,
+            &ctx,
+            sni.as_deref(),
+            alpn.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AnyTLS 认证失败",
+            )),
+        };
+    };
+    // 认证成功后立即剥离 Recording，避免会话期产生任何额外字节复制开销。
+    let mut accepted = recording.into_inner();
+    timeout_at(deadline, read_handshake_padding(&mut accepted))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"))??;
-    let Some(user) = authenticate(&password, users) else {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "AnyTLS 认证失败",
-        ));
-    };
-    let user = user.name.clone();
     let scheme = super::anytls_padding::Scheme::parse(raw_scheme)?;
     drop(handshake);
-    session(accepted, &tag, &ctx, &scheme, user).await
+    session(accepted, &tag, &ctx, &scheme, user, idle_session_timeout).await
 }
 
-/// 读取 `sha256(password)`、握手填充长度与填充；返回值是密码哈希。
-async fn read_prologue<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<[u8; PASSWORD_LEN]> {
+/// 读取 32 字节 `sha256(password)`。
+async fn read_password<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<[u8; PASSWORD_LEN]> {
     let mut password = [0u8; PASSWORD_LEN];
     io.read_exact(&mut password).await?;
+    Ok(password)
+}
+
+/// 密码校验通过后再读取握手填充长度与填充，避免非 AnyTLS 探测包触发任意长度跳过。
+async fn read_handshake_padding<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<()> {
     let padding = io.read_u16().await? as usize;
     let mut buffer = [0u8; 1024];
     let mut remaining = padding;
@@ -124,7 +171,7 @@ async fn read_prologue<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<[u8; PASS
         io.read_exact(&mut buffer[..take]).await?;
         remaining -= take;
     }
-    Ok(password)
+    Ok(())
 }
 
 /// 对所有用户执行常量时间比较，不因命中顺序提前返回。
@@ -157,11 +204,13 @@ async fn session<S>(
     ctx: &Arc<Context>,
     scheme: &super::anytls_padding::Scheme,
     user: String,
+    idle_session_timeout: Option<Duration>,
 ) -> io::Result<()>
 where
     S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut read, mut write) = tokio::io::split(io);
+    let (read, mut write) = tokio::io::split(io);
+    let mut read = BufReader::new(read);
     let (frames, mut outgoing) = mpsc::channel(64);
     let writer = ctx.children.spawn(async move {
         let _ = write_frames(&mut write, &mut outgoing).await;
@@ -173,7 +222,16 @@ where
         }
     }
     let _writer_guard = AbortOnDrop(writer.abort_handle());
-    let result = read_loop(&mut read, frames, tag, ctx, scheme, user).await;
+    let result = read_loop(
+        &mut read,
+        frames,
+        tag,
+        ctx,
+        scheme,
+        user,
+        idle_session_timeout,
+    )
+    .await;
     let _ = writer.await;
     result
 }
@@ -314,12 +372,13 @@ where
 }
 
 async fn read_loop<R>(
-    read: &mut R,
+    read: &mut BufReader<R>,
     frames: mpsc::Sender<Outgoing>,
     tag: &str,
     ctx: &Arc<Context>,
     scheme: &super::anytls_padding::Scheme,
     user: String,
+    idle_session_timeout: Option<Duration>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -329,12 +388,48 @@ where
     let mut settings_received = false;
     let mut peer_version = 0u32;
     loop {
-        // 只用非阻塞方式回收流任务：帧头读取绝不能被 select 取消，否则已读出的
-        // 前几个帧头字节会丢失，后续整条会话的帧边界都会错位。
-        // 每个帧循环都会回收一次；空闲连接不会堆积已完成的句柄。
-        while let Some(result) = tasks.try_join_next() {
-            if result.is_err() {
-                return Err(io::Error::other("AnyTLS 流任务异常"));
+        // 先用 cancel-safe 的 `BufReader::fill_buf()` 等到至少有帧头首字节到达，
+        // 同时回收已结束子流任务并在无活跃子流时执行 `idle_session_timeout`。
+        // 真正进入 `read_header` 后不再被 select 取消，确保帧边界绝不错位。
+        loop {
+            while let Some(result) = tasks.try_join_next() {
+                if result.is_err() {
+                    return Err(io::Error::other("AnyTLS 流任务异常"));
+                }
+            }
+            streams.retain(|_, handle| !handle.data.is_closed());
+            if !read.buffer().is_empty() {
+                break;
+            }
+            let Some(idle) = idle_session_timeout else {
+                break;
+            };
+            if streams.is_empty() && tasks.is_empty() {
+                tokio::select! {
+                    biased;
+                    ready = read.fill_buf() => {
+                        if ready?.is_empty() {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(idle) => return Ok(()),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    ready = read.fill_buf() => {
+                        if ready?.is_empty() {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    finished = tasks.join_next(), if !tasks.is_empty() => {
+                        if let Some(Err(_)) = finished {
+                            return Err(io::Error::other("AnyTLS 流任务异常"));
+                        }
+                    }
+                }
             }
         }
         let Some((command, id, length)) = read_header(read).await? else {

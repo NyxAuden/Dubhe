@@ -197,6 +197,12 @@ pub struct AnyTlsInbound {
     /// 按上游原始文本下发的正式方案；省略使用规范默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding_scheme: Option<String>,
+    /// 认证失败时的回落目标列表（支持 SNI / ALPN / path 匹配与 PROXY protocol）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+    /// 空闲会话超时（毫秒）：会话内无活跃子流超过该时长后服务端主动关闭。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_session_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -280,6 +286,12 @@ pub struct Hysteria2Inbound {
     pub down_mbps: Option<u64>,
     #[serde(default)]
     pub ignore_client_bandwidth: bool,
+    /// 非 Brutal 模式的回退拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion_control: Option<String>,
+    /// 禁用 Brutal 丢包补偿（默认 false，对应上游 `bandwidth.disableLossCompensation`）。
+    #[serde(default)]
+    pub disable_loss_compensation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

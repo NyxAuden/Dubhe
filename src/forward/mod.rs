@@ -767,6 +767,8 @@ impl Context {
                 factory,
                 hop.clone(),
                 udp && index == last,
+                self.dns.clone(),
+                attempt,
                 handshake,
                 self.children.clone(),
             );
@@ -814,9 +816,17 @@ fn base_transport_factory(
                 if is_xhttp3(&proxy) {
                     let lease = quic.open_dedicated_at(peer, handshake).await?;
                     let options = xhttp_client_options(&proxy)?;
-                    let stream = crate::transport::xhttp_client::connect_h3_tracked(
+                    let downlink = xhttp_downlink_starter(
+                        &proxy,
+                        dns.clone(),
+                        attempt,
+                        handshake,
+                        tracker.clone(),
+                    );
+                    let stream = crate::transport::xhttp_client::connect_h3_with_downlink_tracked(
                         lease.connection(),
                         &options,
+                        downlink,
                         &tracker,
                     )
                     .await?;
@@ -869,6 +879,8 @@ fn proxy_transport_factory(
     raw: OpenStream,
     proxy: Arc<ProxyOutbound>,
     udp: bool,
+    #[cfg_attr(not(feature = "transport-http"), allow(unused_variables))] dns: Dns,
+    #[cfg_attr(not(feature = "transport-http"), allow(unused_variables))] attempt: Duration,
     handshake: Duration,
     tracker: tokio_util::task::TaskTracker,
 ) -> OpenStream {
@@ -927,6 +939,8 @@ fn proxy_transport_factory(
     Arc::new(move || {
         let secured = secured.clone();
         let proxy = proxy.clone();
+        #[cfg(feature = "transport-http")]
+        let dns = dns.clone();
         let tracker = tracker.clone();
         Box::pin(async move {
             timeout(handshake, async {
@@ -934,20 +948,28 @@ fn proxy_transport_factory(
                 #[cfg(feature = "transport-http")]
                 if let Some(crate::config::OutboundTransport::Xhttp(xhttp)) = &proxy.transport {
                     let options = xhttp_client_options(&proxy)?;
+                    let downlink = xhttp_downlink_starter(
+                        &proxy,
+                        dns.clone(),
+                        attempt,
+                        handshake,
+                        tracker.clone(),
+                    );
                     let local = stream.local_addr().ok();
                     let wrapped = match xhttp.http_version() {
                         crate::config::OutboundHttpVersion::Http1 => {
-                            crate::transport::xhttp_client::connect_h1_with_opener_tracked(
+                            crate::transport::xhttp_client::connect_h1_with_downlink_tracked(
                                 stream,
                                 &options,
                                 secured.clone(),
+                                downlink,
                                 &tracker,
                             )
                             .await?
                         }
                         crate::config::OutboundHttpVersion::Http2 => {
-                            crate::transport::xhttp_client::connect_h2_tracked(
-                                stream, &options, &tracker,
+                            crate::transport::xhttp_client::connect_h2_with_downlink_tracked(
+                                stream, &options, downlink, &tracker,
                             )
                             .await?
                         }
@@ -973,6 +995,139 @@ fn is_xhttp3(proxy: &ProxyOutbound) -> bool {
         Some(crate::config::OutboundTransport::Xhttp(xhttp))
             if xhttp.http_version() == crate::config::OutboundHttpVersion::Http3
     )
+}
+
+#[cfg(feature = "transport-http")]
+fn xhttp_downlink_starter(
+    proxy: &ProxyOutbound,
+    dns: Dns,
+    attempt: Duration,
+    handshake: Duration,
+    tracker: tokio_util::task::TaskTracker,
+) -> Option<crate::transport::xhttp_client::DownlinkStarter> {
+    let dl = proxy.xhttp_download.clone()?;
+    let dl_options = crate::transport::xhttp_client::ClientOptions {
+        path: dl.path.clone(),
+        host: Some(dl.host.clone()),
+        mode: crate::config::Mode::StreamUp,
+        h3: dl.http_version == crate::config::OutboundHttpVersion::Http3,
+        headers: dl.headers.clone(),
+        x_padding: dl.x_padding,
+        max_post_bytes: 64 * 1024,
+    };
+    let alpn: Option<&'static [u8]> = match dl.http_version {
+        crate::config::OutboundHttpVersion::Http1 => Some(b"http/1.1"),
+        crate::config::OutboundHttpVersion::Http2 => Some(b"h2"),
+        crate::config::OutboundHttpVersion::Http3 => Some(b"h3"),
+    };
+    Some(Arc::new(move |session, out, retry| {
+        let dl = dl.clone();
+        let options = dl_options.clone();
+        let dns = dns.clone();
+        let tracker = tracker.clone();
+        Box::pin(async move {
+            match dl.http_version {
+                crate::config::OutboundHttpVersion::Http3 => {
+                    #[cfg(feature = "quic")]
+                    {
+                        let quic = dl.quic.as_ref().ok_or_else(|| {
+                            io::Error::other("XHTTP download_settings HTTP/3 缺少 QUIC 客户端")
+                        })?;
+                        let addresses = dns.resolve(&dl.endpoint).await?;
+                        let peer = addresses.first().copied().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "XHTTP download_settings QUIC 端点无可用地址",
+                            )
+                        })?;
+                        let lease = quic.open_dedicated_at(peer, handshake).await?;
+                        let result = crate::transport::xhttp_client::run_h3_downlink(
+                            lease.connection(),
+                            options,
+                            session,
+                            out,
+                            retry,
+                            tracker,
+                        )
+                        .await;
+                        drop(lease);
+                        result
+                    }
+                    #[cfg(not(feature = "quic"))]
+                    {
+                        Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "XHTTP download_settings HTTP/3 需要 quic 功能",
+                        ))
+                    }
+                }
+                crate::config::OutboundHttpVersion::Http1
+                | crate::config::OutboundHttpVersion::Http2 => {
+                    let dl_open = dl.clone();
+                    let dns_open = dns.clone();
+                    let opener: OpenStream = Arc::new(move || {
+                        let dl = dl_open.clone();
+                        let dns = dns_open.clone();
+                        Box::pin(async move {
+                            timeout(handshake, async {
+                                let addresses = dns.resolve(&dl.endpoint).await?;
+                                let tcp = dial_addresses(&addresses, attempt).await?;
+                                let local = tcp.local_addr().ok();
+                                if let Some(reality) = &dl.reality {
+                                    let wrapped = reality.connect_stream(tcp, alpn).await?;
+                                    return Ok(Upstream::new(Box::new(wrapped), local));
+                                }
+                                let Some(tls) = &dl.tls else {
+                                    return Ok(Upstream::new(Box::new(tcp), local));
+                                };
+                                let mut cfg = (*tls.config).clone();
+                                if let Some(proto) = alpn {
+                                    cfg.alpn_protocols = vec![proto.to_vec()];
+                                }
+                                let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+                                let wrapped =
+                                    connector.connect(tls.server_name.clone(), tcp).await?;
+                                if let Some(expected) = alpn {
+                                    let negotiated = wrapped.get_ref().1.alpn_protocol();
+                                    if negotiated.is_some_and(|p| p != expected)
+                                        || expected == b"h2" && negotiated != Some(expected)
+                                    {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "XHTTP download_settings ALPN 与配置的传输不一致",
+                                        ));
+                                    }
+                                }
+                                Ok(Upstream::new(Box::new(wrapped), local))
+                            })
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "XHTTP download_settings 握手超时",
+                                )
+                            })?
+                        })
+                    });
+                    match dl.http_version {
+                        crate::config::OutboundHttpVersion::Http1 => {
+                            crate::transport::xhttp_client::run_h1_downlink(
+                                opener, options, session, out, retry,
+                            )
+                            .await
+                        }
+                        crate::config::OutboundHttpVersion::Http2 => {
+                            crate::transport::xhttp_client::run_h2_downlink(
+                                opener, options, session, out, retry, tracker,
+                            )
+                            .await
+                        }
+                        crate::config::OutboundHttpVersion::Http3 => unreachable!(),
+                    }
+                }
+            }
+        })
+    }))
 }
 
 #[cfg(feature = "transport-http")]

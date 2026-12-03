@@ -1099,6 +1099,128 @@ async fn masquerade_file_rejects_symlink_outside_root() {
     running.shutdown().await;
 }
 
+#[tokio::test]
+async fn masquerade_proxy_forwards_http_and_preserves_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let first_line = raw.lines().next().unwrap_or("").to_owned();
+        let host_line = raw
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+            .unwrap_or("")
+            .to_owned();
+        let body = format!("{first_line}|{host_line}");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let echo = Echo::tcp("127.0.0.1", false).await;
+    let cert = common::Certificate::new();
+    let mut value = config(&cert);
+    value["inbounds"][0]["masquerade"] = json!({
+        "type": "proxy",
+        "url": format!("http://127.0.0.1:{}/base", backend_addr.port()),
+        "rewrite_host": true
+    });
+    let running = Running::start(value).await;
+
+    let (status, body) = masquerade_request(&running, &cert, "/hello?k=1").await;
+    assert_eq!(status, 200);
+    let body_text = String::from_utf8(body).unwrap();
+    assert!(
+        body_text.contains("GET /base/hello?k=1 HTTP/1.1"),
+        "应转发拼接路径与查询串: {body_text}"
+    );
+    assert!(
+        body_text.contains(&format!("Host: 127.0.0.1:{}", backend_addr.port())),
+        "rewrite_host 应重写 Host 头: {body_text}"
+    );
+    backend.await.unwrap();
+
+    // 同一服务端上的正常 Hysteria2 认证与 TCP 转发仍应工作。
+    let (endpoint, connection) = authenticated(&running, &cert).await;
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(&tcp_request(&echo.address.to_string(), b"ping-after-proxy"))
+        .await
+        .unwrap();
+    assert_eq!(recv.read_u8().await.unwrap(), 0);
+    assert_eq!(read_varint(&mut recv).await, 0);
+    let padding = read_varint(&mut recv).await;
+    let mut skipped = tokio::io::sink();
+    tokio::io::copy(&mut (&mut recv).take(padding), &mut skipped)
+        .await
+        .unwrap();
+    let mut echoed = [0u8; 16];
+    recv.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping-after-proxy");
+    drop(endpoint);
+
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn masquerade_proxy_forwards_https_with_ca_and_returns_502_on_dead_upstream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cert = common::Certificate::new();
+    let cert_path = cert.dir.path().join("cert.pem");
+    let key_path = cert.dir.path().join("key.pem");
+    let server_tls = dubhe::tls::load(&cert_path, &key_path).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tls.read(&mut buf).await.unwrap();
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhttps-ok!\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut value = config(&cert);
+    value["dns"] = json!({"hosts": {"localhost": ["127.0.0.1"]}});
+    value["inbounds"][0]["masquerade"] = json!({
+        "type": "proxy",
+        "url": format!("https://localhost:{}", backend_addr.port()),
+        "rewrite_host": true,
+        "ca_file": cert_path.to_string_lossy()
+    });
+    let running = Running::start(value).await;
+    let (status, body) = masquerade_request(&running, &cert, "/tls-check").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"https-ok!");
+    backend.await.unwrap();
+    running.shutdown().await;
+
+    // 上游不可达时应返回 502 Bad Gateway。
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let mut dead_cfg = config(&cert);
+    dead_cfg["inbounds"][0]["masquerade"] = json!({
+        "type": "proxy",
+        "url": format!("http://127.0.0.1:{dead_port}")
+    });
+    let dead_running = Running::start(dead_cfg).await;
+    let (status, body) = masquerade_request(&dead_running, &cert, "/down").await;
+    assert_eq!(status, 502);
+    assert_eq!(body, b"bad gateway");
+    dead_running.shutdown().await;
+}
+
 /// Hysteria2 的首包嗅探：客户端把 ClientHello 与 TCPRequest 一起发出时，
 /// 服务端应能读到 SNI 并据此选路。
 ///

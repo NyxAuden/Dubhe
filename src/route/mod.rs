@@ -300,6 +300,22 @@ impl UrltestMember {
     }
 }
 
+/// 已准备好的 XHTTP `download_settings` 独立下行目标与安全层。
+#[derive(Clone)]
+#[cfg_attr(not(feature = "transport-http"), allow(dead_code))]
+pub(crate) struct XhttpDownloadPrepared {
+    pub endpoint: Target,
+    pub http_version: crate::config::OutboundHttpVersion,
+    pub path: String,
+    pub host: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub x_padding: Option<crate::config::XhttpPadding>,
+    pub tls: Option<Arc<crate::tls::ClientTls>>,
+    pub reality: Option<Arc<crate::tls::reality_client::RealityClient>>,
+    #[cfg(feature = "quic")]
+    pub quic: Option<Arc<crate::transport::v2ray_quic_client::ClientPrepared>>,
+}
+
 /// 已解析的上游代理出站。认证信息与协议专属状态由 `driver` 自持并脱敏。
 #[derive(Clone)]
 pub struct ProxyOutbound {
@@ -307,6 +323,8 @@ pub struct ProxyOutbound {
     pub endpoint: Target,
     /// 已校验的传输参数；HTTP 包装与 UDP 底层承载分别接线。
     pub transport: Option<crate::config::OutboundTransport>,
+    /// XHTTP `download_settings` 独立下行配置（可选）。
+    pub(crate) xhttp_download: Option<Arc<XhttpDownloadPrepared>>,
     #[cfg(feature = "transport-kcp")]
     pub(crate) kcp: Option<Arc<crate::transport::kcp_client::Client>>,
     #[cfg(feature = "quic")]
@@ -332,6 +350,11 @@ impl PartialEq for ProxyOutbound {
         self.kind == other.kind
             && self.endpoint == other.endpoint
             && self.transport == other.transport
+            && match (&self.xhttp_download, &other.xhttp_download) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
             && {
                 #[cfg(feature = "transport-kcp")]
                 {
@@ -388,6 +411,7 @@ impl fmt::Debug for ProxyOutbound {
             .debug_struct("ProxyOutbound")
             .field("kind", &self.kind)
             .field("endpoint", &self.endpoint)
+            .field("xhttp_download", &self.xhttp_download.is_some())
             .field("tls", &self.tls.is_some())
             .field("reality", &self.reality.is_some())
             .field("kcp", &{

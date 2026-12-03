@@ -611,6 +611,18 @@ pub struct Hysteria2Masquerade {
     /// `file` 类型的站点根目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// `proxy` 类型的反代上游 URL（`http://` 或 `https://`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `proxy` 类型是否将上游请求的 `Host` 重写为目标站点主机名。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite_host: bool,
+    /// `proxy` 类型使用 `https://` 时显式跳过上游证书校验（默认 false，失败关闭）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure: bool,
+    /// `proxy` 类型使用 `https://` 时的 PEM 根证书路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -619,6 +631,111 @@ pub enum Hysteria2MasqueradeType {
     String,
     #[serde(rename = "file")]
     File,
+    #[serde(rename = "proxy")]
+    Proxy,
+}
+
+/// 解析后的 `masquerade.proxy` 上游地址。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MasqueradeProxyUrl {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub base_path: String,
+}
+
+/// 严格解析 Hysteria2 `masquerade.proxy.url`（仅允许 `http://` 或 `https://`）。
+pub(crate) fn parse_masquerade_proxy_url(raw: &str) -> anyhow::Result<MasqueradeProxyUrl> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'#' || b == b'?')
+    {
+        anyhow::bail!("masquerade.url 必须为不含空白/查询/片段的合法 http(s) URL");
+    }
+    let (tls, rest) = if let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+    {
+        (true, rest)
+    } else if let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))
+    {
+        (false, rest)
+    } else {
+        anyhow::bail!("masquerade.url 必须以 http:// 或 https:// 开头");
+    };
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        anyhow::bail!("masquerade.url 主机部分无效（不允许 userinfo）");
+    }
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            anyhow::bail!("masquerade.url IPv6 主机缺少右括号");
+        };
+        let ip_str = &after_open[..close];
+        ip_str
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| anyhow::anyhow!("masquerade.url IPv6 主机无效"))?;
+        let suffix = &after_open[close + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("masquerade.url 端口无效"))?;
+            anyhow::ensure!(port > 0, "masquerade.url 端口必须大于 0");
+            port
+        } else {
+            anyhow::bail!("masquerade.url IPv6 主机后缀无效");
+        };
+        (ip_str.to_owned(), port, true)
+    } else {
+        let (host_part, port) = match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("masquerade.url 端口无效"))?;
+                anyhow::ensure!(port > 0, "masquerade.url 端口必须大于 0");
+                (h, port)
+            }
+            None => (authority, default_port),
+        };
+        anyhow::ensure!(
+            !host_part.is_empty()
+                && host_part.is_ascii()
+                && !host_part.contains(':')
+                && !host_part.starts_with('.')
+                && !host_part.ends_with('.'),
+            "masquerade.url 主机名无效"
+        );
+        (host_part.to_owned(), port, false)
+    };
+    let host_header = if is_ipv6 {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(MasqueradeProxyUrl {
+        tls,
+        host,
+        port,
+        host_header,
+        base_path: base_path.to_owned(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]

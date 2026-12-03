@@ -74,4 +74,4 @@ cargo build --locked
 
 ## 当前不包含
 
-WS/gRPC/XHTTP、REALITY、历史废弃模式、各家配置/订阅格式导入。VMess 出站已实现 AEAD TCP（命令 1）与固定目标原生 UDP（命令 2）；出站 packetaddr/xudp 模式未实现。命令 3 的完整 Mux（TCP + `xudp` 门控的 UDP）已接入但属“已实现待集中验收”，相关测试本批未运行，不能由本文件的开发测试推导官方兼容。后续协议和传输按独立变更连续开发，不因本模块完成开发就宣称整体内核目标完成。完整官方/三平台/MSRV/release为本变更第6–8组待验收任务，不自动运行或沿用旧权限。
+历史废弃模式（MD5/alterId/非 AEAD）、完整官方三平台/MSRV/release 集中验收。VMess 出站已实现 AEAD TCP（命令 1）、固定目标原生 UDP（命令 2）、`packet_encoding: "packetaddr"`（单条命令 2 隧道发往 `sp.packet-addr.v2fly.arpa:0`）与 `packet_encoding: "xudp"`（单条命令 3 Mux.Cool 隧道），入站命令 3 完整 Mux（TCP + `xudp` 门控 UDP）与 `packetaddr` 均已通过本机回环测试。

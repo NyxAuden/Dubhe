@@ -1721,6 +1721,39 @@ fn wireguard_outbound_validates_keys_and_configuration() {
             .is_err()
     );
 
+    // 多 peer LPM 配置合法，且互斥/重复校验生效。
+    let key_a = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+    let key_b = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+    let mut multi = valid_value();
+    multi["outbounds"].as_array_mut().unwrap().push(json!({
+        "type": "wireguard",
+        "tag": "wg-multi",
+        "private_key": key,
+        "address": ["10.66.0.1/24"],
+        "peers": [
+            {"endpoint": "127.0.0.1:51820", "peer_public_key": key_a, "allowed_ips": ["10.66.1.0/24"]},
+            {"endpoint": "127.0.0.1:51821", "peer_public_key": key_b, "allowed_ips": ["0.0.0.0/0"]}
+        ]
+    }));
+    parse_value(&multi)
+        .and_then(|config| config.validate())
+        .unwrap();
+
+    // 混用顶层 endpoint 与 peers 必须拒绝。
+    let mut mixed = multi.clone();
+    mixed["outbounds"][2]["endpoint"] = json!("127.0.0.1:51820");
+    assert!(parse_value(&mixed).and_then(|c| c.validate()).is_err());
+
+    // 重复 peer_public_key 必须拒绝。
+    let mut dup_key = multi.clone();
+    dup_key["outbounds"][2]["peers"][1]["peer_public_key"] = json!(key_a);
+    assert!(parse_value(&dup_key).and_then(|c| c.validate()).is_err());
+
+    // 重复 allowed_ips 前缀必须拒绝。
+    let mut dup_cidr = multi.clone();
+    dup_cidr["outbounds"][2]["peers"][1]["allowed_ips"] = json!(["10.66.1.0/24"]);
+    assert!(parse_value(&dup_cidr).and_then(|c| c.validate()).is_err());
+
     let mut misplaced = value.clone();
     misplaced["outbounds"][2]["type"] = json!("direct");
     assert!(
@@ -1813,12 +1846,35 @@ fn hysteria2_masquerade_shapes_are_validated() {
     };
     value_with(json!({"type": "string", "content": "hello"})).unwrap();
     value_with(json!({"type": "file", "directory": "/srv/www"})).unwrap();
+    value_with(json!({"type": "proxy", "url": "http://127.0.0.1:8080", "rewrite_host": true}))
+        .unwrap();
+    value_with(json!({
+        "type": "proxy",
+        "url": "https://example.com/prefix",
+        "rewrite_host": true,
+        "ca_file": "/tmp/ca.pem"
+    }))
+    .unwrap();
+    value_with(json!({
+        "type": "proxy",
+        "url": "https://example.com:8443",
+        "insecure": true
+    }))
+    .unwrap();
     for bad in [
         json!({"type": "file"}),
         json!({"type": "string"}),
         json!({"type": "string", "content": "x", "directory": "/srv/www"}),
+        json!({"type": "string", "content": "x", "url": "http://127.0.0.1:8080"}),
         json!({"type": "file", "directory": "/srv/www", "status_code": 200}),
         json!({"type": "string", "content": "x", "status_code": 42}),
+        json!({"type": "proxy"}),
+        json!({"type": "proxy", "url": "ftp://example.com"}),
+        json!({"type": "proxy", "url": "http://user:pass@example.com"}),
+        json!({"type": "proxy", "url": "http://127.0.0.1:8080", "insecure": true}),
+        json!({"type": "proxy", "url": "http://127.0.0.1:8080", "ca_file": "/tmp/ca.pem"}),
+        json!({"type": "proxy", "url": "https://example.com"}),
+        json!({"type": "proxy", "url": "https://example.com", "ca_file": "/tmp/ca.pem", "insecure": true}),
     ] {
         assert!(value_with(bad).is_err(), "非法 masquerade 应被拒绝");
     }

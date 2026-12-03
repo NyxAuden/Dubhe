@@ -391,6 +391,15 @@ enum Uplink {
     Vmess(
         HashMap<Target, vmess_wire::body::Writer<tokio::io::WriteHalf<crate::forward::Upstream>>>,
     ),
+    /// VMess packetaddr：单条命令 2 隧道（发往 `sp.packet-addr.v2fly.arpa:0`），逐包前缀 IP/端口。
+    #[cfg(feature = "vmess")]
+    VmessPacketAddr(Box<vmess_wire::body::Writer<tokio::io::WriteHalf<crate::forward::Upstream>>>),
+    /// VMess XUDP：单条命令 3 Mux.Cool 隧道，使用 `dubhe-mux` 帧承载全锥形 UDP。
+    #[cfg(feature = "vmess")]
+    VmessXudp {
+        writer: Box<tokio::io::WriteHalf<vmess_wire::body::Stream<crate::forward::Upstream>>>,
+        started: bool,
+    },
     /// Shadowsocks UoT：单条 TCP 隧道承载逐包目标。
     #[cfg(feature = "shadowsocks")]
     ShadowsocksUot(tokio::io::WriteHalf<crate::forward::Upstream>),
@@ -424,16 +433,27 @@ struct TargetDatagram {
     last_used: Arc<std::sync::Mutex<Instant>>,
 }
 
-/// 两种 QUIC 出站的 UDP 接收端；共用同一回包投递路径。
-#[cfg(any(feature = "hysteria2", feature = "tuic"))]
+#[cfg(feature = "vmess")]
+struct VmessXudpReader {
+    read: tokio::io::ReadHalf<vmess_wire::body::Stream<crate::forward::Upstream>>,
+    budget: Arc<tokio::sync::Semaphore>,
+    last_target: Option<Target>,
+}
+
+/// 多目标聚合 UDP 接收端（QUIC / VMess packetaddr / VMess XUDP）；共用同一回包投递路径。
+#[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
 enum UdpReader {
     #[cfg(feature = "hysteria2")]
     Hysteria2(crate::transport::hysteria2::UdpSessionReceiver),
     #[cfg(feature = "tuic")]
     Tuic(crate::transport::tuic_client::UdpReceiver),
+    #[cfg(feature = "vmess")]
+    VmessPacketAddr(Box<vmess_wire::body::Reader<tokio::io::ReadHalf<crate::forward::Upstream>>>),
+    #[cfg(feature = "vmess")]
+    VmessXudp(Box<VmessXudpReader>),
 }
 
-#[cfg(any(feature = "hysteria2", feature = "tuic"))]
+#[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
 impl UdpReader {
     async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
         match self {
@@ -441,6 +461,45 @@ impl UdpReader {
             Self::Hysteria2(receiver) => receiver.recv().await,
             #[cfg(feature = "tuic")]
             Self::Tuic(receiver) => receiver.recv().await,
+            #[cfg(feature = "vmess")]
+            Self::VmessPacketAddr(reader) => {
+                let Some(bytes) = reader.packet().await? else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "VMess packetaddr 隧道已关闭",
+                    ));
+                };
+                vmess::decode_packetaddr(bytes)
+            }
+            #[cfg(feature = "vmess")]
+            Self::VmessXudp(reader) => loop {
+                let Some(frame) = dubhe_mux::read_frame(&mut reader.read, &reader.budget).await?
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "VMess XUDP 隧道已关闭",
+                    ));
+                };
+                match frame.status {
+                    dubhe_mux::Status::End => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "VMess XUDP 会话结束",
+                        ));
+                    }
+                    dubhe_mux::Status::KeepAlive => continue,
+                    dubhe_mux::Status::New | dubhe_mux::Status::Keep => {
+                        if let Some(target) = frame.target {
+                            reader.last_target = Some(target);
+                        }
+                        if let (Some(chunk), Some(target)) =
+                            (frame.payload, reader.last_target.clone())
+                        {
+                            return Ok((target, chunk.payload));
+                        }
+                    }
+                }
+            },
         }
     }
 }
@@ -896,6 +955,8 @@ impl Association {
         payload: &[u8],
     ) -> io::Result<()> {
         self.prepare_proxy(proxy, target).await?;
+        #[cfg(feature = "vmess")]
+        let dns = self.ctx.dns.clone();
         let relay = self
             .relay
             .as_mut()
@@ -952,6 +1013,38 @@ impl Association {
                     .ok_or_else(|| io::Error::other("VMess UDP 隧道缺失"))?;
                 write.packet(payload).await?;
                 write.flush().await?;
+            }
+            #[cfg(feature = "vmess")]
+            Uplink::VmessPacketAddr(writer) => {
+                let resolved_target = match &target.host {
+                    Host::Ip(_) => target.clone(),
+                    Host::Domain(_) => {
+                        let addresses = dns.resolve(target).await?;
+                        let first = addresses.first().copied().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "VMess packetaddr 目标域名无可用 IP",
+                            )
+                        })?;
+                        Target::from(first)
+                    }
+                };
+                let encoded = vmess::encode_packetaddr(&resolved_target, payload)?;
+                writer.packet(&encoded).await?;
+                writer.flush().await?;
+            }
+            #[cfg(feature = "vmess")]
+            Uplink::VmessXudp { writer, started } => {
+                let frame = if !*started {
+                    let frame =
+                        dubhe_mux::encode_new(1, crate::session::Network::Udp, target, payload)?;
+                    *started = true;
+                    frame
+                } else {
+                    dubhe_mux::encode_data(1, Some(target), payload)?
+                };
+                writer.write_all(&frame).await?;
+                writer.flush().await?;
             }
             #[cfg(feature = "shadowsocks")]
             Uplink::ShadowsocksUot(write) => {
@@ -1414,7 +1507,90 @@ impl Association {
                         "链式出站不支持 UDP",
                     ));
                 }
-                Uplink::Vmess(HashMap::new())
+                let vmess = proxy
+                    .driver::<crate::outbound::drivers::VmessDriver>()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "VMess 出站未初始化")
+                    })?;
+                match vmess.packet_encoding {
+                    None => Uplink::Vmess(HashMap::new()),
+                    Some(crate::config::VmessPacketEncoding::PacketAddr) => {
+                        let uuid = vmess.uuid.ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "VMess 出站缺少 uuid")
+                        })?;
+                        let mut stream = self.ctx.dial_proxy_transport(&proxy, true).await?;
+                        let sentinel = Target {
+                            host: Host::Domain("sp.packet-addr.v2fly.arpa".into()),
+                            port: 0,
+                        };
+                        let state = vmess_wire::client::handshake(
+                            &mut stream,
+                            &uuid,
+                            &sentinel,
+                            vmess.cipher.unwrap_or(3),
+                            2,
+                        )
+                        .await?;
+                        let (read, write) = vmess_wire::body::split_client(
+                            stream,
+                            state.security,
+                            state.options,
+                            state.key,
+                            state.iv,
+                        )?;
+                        self.relay = Some(Relay {
+                            proxy,
+                            uplink: Uplink::VmessPacketAddr(Box::new(write)),
+                            tasks: self
+                                .spawn_udp_reader(UdpReader::VmessPacketAddr(Box::new(read))),
+                            last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
+                        });
+                        return Ok(());
+                    }
+                    Some(crate::config::VmessPacketEncoding::Xudp) => {
+                        let uuid = vmess.uuid.ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "VMess 出站缺少 uuid")
+                        })?;
+                        let mut stream = self.ctx.dial_proxy_transport(&proxy, true).await?;
+                        let dummy = Target {
+                            host: Host::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                            port: 0,
+                        };
+                        let state = vmess_wire::client::handshake(
+                            &mut stream,
+                            &uuid,
+                            &dummy,
+                            vmess.cipher.unwrap_or(3),
+                            3,
+                        )
+                        .await?;
+                        let body = vmess_wire::body::Stream::new_client(
+                            stream,
+                            state.security,
+                            state.options,
+                            state.key,
+                            state.iv,
+                        )?;
+                        let (read, writer) = tokio::io::split(body);
+                        let budget = Arc::new(tokio::sync::Semaphore::new(256 * 1024));
+                        self.relay = Some(Relay {
+                            proxy,
+                            uplink: Uplink::VmessXudp {
+                                writer: Box::new(writer),
+                                started: false,
+                            },
+                            tasks: self.spawn_udp_reader(UdpReader::VmessXudp(Box::new(
+                                VmessXudpReader {
+                                    read,
+                                    budget,
+                                    last_target: None,
+                                },
+                            ))),
+                            last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
+                        });
+                        return Ok(());
+                    }
+                }
             }
             _ => {
                 return Err(io::Error::new(
@@ -1530,8 +1706,8 @@ impl Association {
         Ok(())
     }
 
-    /// 启动 QUIC UDP 回包循环；接收端与连接保活随任务存活。
-    #[cfg(any(feature = "hysteria2", feature = "tuic"))]
+    /// 启动多目标聚合 UDP 回包循环；接收端与连接保活随任务存活。
+    #[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
     fn spawn_udp_reader(&self, mut receiver: UdpReader) -> JoinSet<()> {
         let (tx, session, native, ctx) = self.reader_params();
         let mut tasks = JoinSet::new();

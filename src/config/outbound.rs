@@ -43,7 +43,7 @@ fn is_default_tuic_udp_mode(value: &TuicUdpRelayMode) -> bool {
 ///
 /// 本内核不内置公网根证书：`ca_file` 必须是 PEM 证书链，避免把系统信任库
 /// 的存在当成隐式安全默认。
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundTls {
     /// 信任锚 PEM 文件路径。
@@ -66,7 +66,7 @@ impl fmt::Debug for OutboundTls {
 pub use dubhe_tls::config::OutboundReality;
 
 /// 出站安全层：与入站 `InboundSecurity` 严格对称，`tls` 与 `reality` 类型级互斥。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OutboundSecurity {
     Tls(OutboundTls),
@@ -122,6 +122,54 @@ pub struct GrpcClientTransport {
     pub initial_windows_size: Option<u32>,
 }
 
+/// XHTTP 出站分离下行设置（对齐 Xray `downloadSettings`）：
+/// 允许在独立端点、安全层、HTTP 版本或路径上建立 `GET {path}/{session}` 下行流，
+/// 与主上行 `POST` 共享同一 `session_id`。
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct XhttpDownloadSettings {
+    /// 独立下行端点（`host:port`）；省略时复用主出站 `endpoint`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// 下行路径；省略时复用主 XHTTP 的 `path`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 下行 Host / `:authority`；省略时复用主 XHTTP 的 `host` 或下行端点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 下行 HTTP 版本（`1.1` / `2` / `3`）；省略时复用主 XHTTP 的 `http_version`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<OutboundHttpVersion>,
+    /// 下行自定义请求头；为空时复用主 XHTTP 的 `headers`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// 下行 x_padding 范围；省略时复用主 XHTTP 的 `x_padding`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_padding: Option<XhttpPadding>,
+    /// 下行 HTTP/3 QUIC 参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic: Option<V2rayQuic>,
+    /// 下行独立安全层（`tls` / `reality`）；省略且未覆盖端点时复用主安全层。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<OutboundSecurity>,
+}
+
+impl fmt::Debug for XhttpDownloadSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XhttpDownloadSettings")
+            .field("endpoint", &self.endpoint)
+            .field("path", &self.path)
+            .field("host", &self.host)
+            .field("http_version", &self.http_version)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("x_padding", &self.x_padding)
+            .field("quic", &self.quic)
+            .field("security", &self.security)
+            .finish()
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpClientTransport {
@@ -141,6 +189,9 @@ pub struct XhttpClientTransport {
     pub max_post_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic: Option<V2rayQuic>,
+    /// 独立下行承载设置（对齐 Xray `downloadSettings`）；仅支持分离模式（`auto` / `stream-up` / `packet-up`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_settings: Option<Box<XhttpDownloadSettings>>,
 }
 
 impl XhttpClientTransport {
@@ -161,6 +212,7 @@ impl fmt::Debug for XhttpClientTransport {
             .field("x_padding", &self.x_padding)
             .field("max_post_bytes", &self.max_post_bytes)
             .field("quic", &self.quic)
+            .field("download_settings", &self.download_settings)
             .finish()
     }
 }
@@ -182,7 +234,13 @@ impl OutboundTransport {
     pub(crate) fn uses_udp_socket(&self) -> bool {
         match self {
             Self::Kcp(_) | Self::Quic(_) => true,
-            Self::Xhttp(xhttp) => xhttp.http_version() == OutboundHttpVersion::Http3,
+            Self::Xhttp(xhttp) => {
+                xhttp.http_version() == OutboundHttpVersion::Http3
+                    || xhttp.download_settings.as_ref().is_some_and(|dl| {
+                        dl.http_version.unwrap_or_else(|| xhttp.http_version())
+                            == OutboundHttpVersion::Http3
+                    })
+            }
             Self::Ws(_) | Self::Grpc(_) | Self::HttpUpgrade(_) => false,
         }
     }
@@ -259,35 +317,76 @@ impl OutboundTransport {
                         "outbounds[{index}].transport.max_post_bytes 必须在64到65536之间"
                     );
                 }
-                ensure!(
-                    xhttp.headers.len() <= 16,
-                    "outbounds[{index}].transport.headers 最多16项"
-                );
-                for (name, value) in &xhttp.headers {
+                validate_xhttp_headers(&xhttp.headers, index, "transport.headers")?;
+                if let Some(dl) = &xhttp.download_settings {
                     ensure!(
-                        name.len() <= 64
-                            && http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
-                            && !matches!(
-                                name.to_ascii_lowercase().as_str(),
-                                "host"
-                                    | "connection"
-                                    | "content-length"
-                                    | "transfer-encoding"
-                                    | "upgrade"
-                                    | "te"
-                                    | "trailer"
-                                    | "cookie"
-                                    | "x-padding"
-                                    | "x-session"
-                                    | "x_session"
-                                    | "x-seq"
-                                    | "x_seq"
-                                    | "x_padding"
+                        xhttp.mode != Some(Mode::StreamOne),
+                        "outbounds[{index}].transport.download_settings 不支持 stream-one 模式"
+                    );
+                    if let Some(endpoint) = &dl.endpoint {
+                        ensure!(
+                            crate::session::parse_endpoint(endpoint).is_some(),
+                            "outbounds[{index}].transport.download_settings.endpoint 必须是合法 host:port"
+                        );
+                    }
+                    validate_path(dl.path.as_deref(), false, index)?;
+                    validate_host(dl.host.as_deref(), index)?;
+                    validate_xhttp_headers(
+                        &dl.headers,
+                        index,
+                        "transport.download_settings.headers",
+                    )?;
+                    if let Some(padding) = dl.x_padding {
+                        ensure!(
+                            padding.from <= padding.to && padding.to <= 16_384,
+                            "outbounds[{index}].transport.download_settings.x_padding 必须满足 from<=to<=16384"
+                        );
+                    }
+                    let dl_h3 = dl.http_version.unwrap_or_else(|| xhttp.http_version())
+                        == OutboundHttpVersion::Http3;
+                    ensure!(
+                        dl_h3 || dl.quic.is_none(),
+                        "outbounds[{index}].transport.download_settings.quic 仅适用于 HTTP/3"
+                    );
+                    if let Some(quic) = &dl.quic {
+                        quic.validate(index).map_err(|_| {
+                            anyhow::anyhow!(
+                                "outbounds[{index}].transport.download_settings.quic 参数无效"
                             )
-                            && value.len() <= 1024
-                            && value.is_ascii()
-                            && http::header::HeaderValue::from_str(value).is_ok(),
-                        "outbounds[{index}].transport.headers 含无效或受保护的头"
+                        })?;
+                    }
+                    let dl_has_tls = match &dl.security {
+                        Some(OutboundSecurity::Tls(tls)) => {
+                            ensure!(
+                                !tls.ca_file.trim().is_empty(),
+                                "outbounds[{index}].transport.download_settings.security.ca_file 不得为空"
+                            );
+                            if let Some(name) = &tls.server_name {
+                                ensure!(
+                                    !name.trim().is_empty() && name.is_ascii(),
+                                    "outbounds[{index}].transport.download_settings.security.server_name 无效"
+                                );
+                            }
+                            true
+                        }
+                        Some(OutboundSecurity::Reality(reality)) => {
+                            ensure!(
+                                !dl_h3,
+                                "outbounds[{index}].transport.download_settings 的 HTTP/3 不支持 REALITY"
+                            );
+                            crate::tls::reality_client::RealityClient::from_config(reality)
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
+                                        "outbounds[{index}].transport.download_settings.security REALITY 无效: {err}"
+                                    )
+                                })?;
+                            false
+                        }
+                        None => dl.endpoint.is_none() && has_tls,
+                    };
+                    ensure!(
+                        !dl_h3 || dl_has_tls,
+                        "outbounds[{index}].transport.download_settings 的 HTTP/3 必须配置 TLS（含 ca_file）"
                     );
                 }
             }
@@ -306,6 +405,42 @@ impl OutboundTransport {
         }
         Ok(())
     }
+}
+
+fn validate_xhttp_headers(
+    headers: &BTreeMap<String, String>,
+    index: usize,
+    label: &str,
+) -> Result<()> {
+    ensure!(headers.len() <= 16, "outbounds[{index}].{label} 最多16项");
+    for (name, value) in headers {
+        ensure!(
+            name.len() <= 64
+                && http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                && !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "host"
+                        | "connection"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "te"
+                        | "trailer"
+                        | "cookie"
+                        | "x-padding"
+                        | "x-session"
+                        | "x_session"
+                        | "x-seq"
+                        | "x_seq"
+                        | "x_padding"
+                )
+                && value.len() <= 1024
+                && value.is_ascii()
+                && http::header::HeaderValue::from_str(value).is_ok(),
+            "outbounds[{index}].{label} 含无效或受保护的头"
+        );
+    }
+    Ok(())
 }
 
 fn validate_path(path: Option<&str>, allow_query: bool, index: usize) -> Result<()> {
@@ -439,6 +574,19 @@ impl fmt::Debug for VlessOutbound {
     }
 }
 
+/// VMess 出站 UDP 编码模式。
+///
+/// - 省略：原生逐目标 cmd 2 隧道（每个目标独立连接）；
+/// - `packetaddr`：单条 cmd 2 隧道发往 `sp.packet-addr.v2fly.arpa:0`，逐包前缀 IP/端口；
+/// - `xudp`：单条 cmd 3 Mux.Cool 隧道，复用 `dubhe-mux` 帧承载全锥形多目标 UDP。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VmessPacketEncoding {
+    #[serde(rename = "packetaddr")]
+    PacketAddr,
+    #[serde(rename = "xudp")]
+    Xudp,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmessOutbound {
@@ -447,6 +595,9 @@ pub struct VmessOutbound {
     /// VMess 正文安全类型；缺省 3（AES-128-GCM），也支持 4。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cipher: Option<u8>,
+    /// 出站 UDP 编码模式（`packetaddr` / `xudp`）；省略沿用原生逐目标 cmd 2。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_encoding: Option<VmessPacketEncoding>,
 }
 
 impl fmt::Debug for VmessOutbound {
@@ -456,6 +607,7 @@ impl fmt::Debug for VmessOutbound {
             .field("endpoint", &self.endpoint)
             .field("uuid", &"[REDACTED]")
             .field("cipher", &self.cipher)
+            .field("packet_encoding", &self.packet_encoding)
             .finish()
     }
 }
@@ -670,6 +822,12 @@ pub struct Hysteria2Outbound {
     pub up_mbps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_mbps: Option<u64>,
+    /// 非 Brutal 模式的回退拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion_control: Option<String>,
+    /// 禁用 Brutal 丢包补偿（默认 false）。
+    #[serde(default)]
+    pub disable_loss_compensation: bool,
 }
 
 impl fmt::Debug for Hysteria2Outbound {
@@ -739,12 +897,44 @@ impl fmt::Debug for Nw3VectorOutbound {
     }
 }
 
+/// WireGuard 多 peer 出站中的单个对端条目。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireguardOutboundPeer {
+    pub endpoint: String,
+    pub peer_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    /// 该 peer 负责的 CIDR 前缀列表（出向按 LPM 选路，入向强制源 IP ACL）。
+    pub allowed_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u16>,
+}
+
+impl fmt::Debug for WireguardOutboundPeer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WireguardOutboundPeer")
+            .field("endpoint", &self.endpoint)
+            .field("peer_public_key", &"[REDACTED]")
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allowed_ips", &self.allowed_ips)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .finish()
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardOutbound {
-    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub private_key: String,
-    pub peer_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preshared_key: Option<String>,
     pub address: Vec<String>,
@@ -752,20 +942,9 @@ pub struct WireguardOutbound {
     pub mtu: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_secs: Option<u16>,
-}
-
-#[cfg(feature = "wireguard")]
-impl WireguardOutbound {
-    pub(crate) fn to_options(&self) -> super::WireguardOptions {
-        super::WireguardOptions {
-            private_key: self.private_key.clone(),
-            peer_public_key: self.peer_public_key.clone(),
-            preshared_key: self.preshared_key.clone(),
-            address: self.address.clone(),
-            mtu: self.mtu,
-            keepalive_secs: self.keepalive_secs,
-        }
-    }
+    /// 多 peer 列表（按 `allowed_ips` 最长前缀匹配选路）；与顶层 `endpoint`/`peer_public_key` 互斥。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<WireguardOutboundPeer>,
 }
 
 impl fmt::Debug for WireguardOutbound {
@@ -774,7 +953,10 @@ impl fmt::Debug for WireguardOutbound {
             .debug_struct("WireguardOutbound")
             .field("endpoint", &self.endpoint)
             .field("private_key", &"[REDACTED]")
-            .field("peer_public_key", &"[REDACTED]")
+            .field(
+                "peer_public_key",
+                &self.peer_public_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field(
                 "preshared_key",
                 &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
@@ -782,6 +964,7 @@ impl fmt::Debug for WireguardOutbound {
             .field("address", &self.address)
             .field("mtu", &self.mtu)
             .field("keepalive_secs", &self.keepalive_secs)
+            .field("peers", &self.peers)
             .finish()
     }
 }
@@ -1110,7 +1293,10 @@ impl Outbound {
             OutboundSpec::ShadowTls(s) => Some(&s.endpoint),
             OutboundSpec::Hysteria2(s) => Some(&s.endpoint),
             OutboundSpec::Tuic(s) => Some(&s.endpoint),
-            OutboundSpec::Wireguard(s) => Some(&s.endpoint),
+            OutboundSpec::Wireguard(s) => s
+                .endpoint
+                .as_deref()
+                .or_else(|| s.peers.first().map(|peer| peer.endpoint.as_str())),
             OutboundSpec::Direct
             | OutboundSpec::Reject
             | OutboundSpec::Nw3Vector(_)

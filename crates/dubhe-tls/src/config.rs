@@ -196,7 +196,7 @@ impl Reality {
 }
 
 /// REALITY 出站参数；公钥与 shortId 来自 Portal 服务端配置。
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundReality {
     /// 服务端静态 X25519 公钥（base64，URL-safe 或标准字母表）。

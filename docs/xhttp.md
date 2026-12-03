@@ -44,7 +44,7 @@
 加载规则：
 
 - **冲突拒绝**：同一语义同时出现在顶层与 `extra`（顶层显式出现即算，即使值等于默认值）时，配置加载失败并说明冲突字段，不做静默覆盖。Xray 在存在 `extra` 时会丢弃顶层除 `host`/`path`/`mode` 外的字段；本内核有意更严格，未在 `extra` 中出现的顶层字段继续生效。
-- **显式拒绝客户端专用/无法等价承接的字段**：`downloadSettings`（客户端独立下行目标/TLS/路径，本仓库出站 XHTTP 参数是另一套配置，未承接）、`host`/`path`/`mode`/`headers`（重复表达或客户端请求头语义）、`uplinkHTTPMethod`（客户端上行方法；服务端仍只接受 POST/GET 形状）、`sessionIDTable`/`sessionIDLength`（仅客户端生成会话 ID）、`uplinkChunkSize`（仅客户端切块，服务端解码不依赖）、`noGRPCHeader`（客户端 Content-Type 形状）、`scMinPostsIntervalMs`（客户端发送间隔）、`scStreamUpServerSecs`（需要 stream-up 服务端定时向 POST 响应体写保活填充，当前未实现）、`xmux`（客户端连接复用配额）、`h2Params`（无法与 tokio h2/h3 的 SETTINGS、流控和超时逐项等价映射）以及嵌套 `extra`。
+- **显式拒绝客户端专用/无法等价承接的入站字段**：入站 `extra.downloadSettings`（属于客户端独立下行配置；**出站侧已在 `transport.download_settings` 完整实现并由 `dubhe convert` 自动转换**，支持跨端点/TLS/REALITY/HTTP 版本分离上行 POST 与下行 GET）、`host`/`path`/`mode`/`headers`（重复表达或客户端请求头语义）、`uplinkHTTPMethod`（客户端上行方法；服务端仍只接受 POST/GET 形状）、`sessionIDTable`/`sessionIDLength`（仅客户端生成会话 ID）、`uplinkChunkSize`（仅客户端切块，服务端解码不依赖）、`noGRPCHeader`（客户端 Content-Type 形状）、`scMinPostsIntervalMs`（客户端发送间隔）、`scStreamUpServerSecs`（需要 stream-up 服务端定时向 POST 响应体写保活填充，当前未实现）、`xmux`（客户端连接复用配额）、`h2Params`（无法与 tokio h2/h3 的 SETTINGS、流控和超时逐项等价映射）以及嵌套 `extra`。
 - `xPaddingMethod: "tokenish"` 在加载时拒绝：其校验/生成依赖逐字节 HPACK Huffman 长度表，本仓库当前未引入；配置可解析不等于支持。
 - 未知键仍由 `deny_unknown_fields` 拒绝；映射后的数值继续受本页资源上限约束（padding `to<=16384`、单 POST `64..16MiB`、缓冲 `1..1024`）。
 - `extra` 在加载时规范化合并到顶层字段，序列化回写不保留 `extra`。上述服务端可承接字段是真实生效于入站解析/响应，不做“只解析不执行”的占位支持。

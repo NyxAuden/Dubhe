@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use crate::forward::{Context, Upstream};
 use crate::session::Target;
 
-use super::brutal::{Bandwidth, BrutalControl, BrutalFactory};
+use super::brutal::{Bandwidth, BrutalControl, BrutalFactory, FallbackCongestion};
 use super::socket::{ObfsMode, ObfsUdpSocket};
 use super::wire;
 
@@ -35,6 +35,8 @@ pub(crate) struct ClientPrepared {
     password: String,
     obfs: Option<ObfsMode>,
     bandwidth: Bandwidth,
+    congestion_control: FallbackCongestion,
+    disable_loss_compensation: bool,
     state: Mutex<Option<Arc<State>>>,
 }
 
@@ -72,6 +74,7 @@ impl UdpParts {
 }
 
 impl ClientPrepared {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         endpoint: Target,
         tls: Arc<ClientConfig>,
@@ -79,6 +82,8 @@ impl ClientPrepared {
         password: String,
         obfs: Option<ObfsMode>,
         bandwidth: Bandwidth,
+        congestion_control: FallbackCongestion,
+        disable_loss_compensation: bool,
     ) -> Self {
         Self {
             endpoint,
@@ -87,6 +92,8 @@ impl ClientPrepared {
             password,
             obfs,
             bandwidth,
+            congestion_control,
+            disable_loss_compensation,
             state: Mutex::new(None),
         }
     }
@@ -170,11 +177,15 @@ impl ClientPrepared {
         transport.keep_alive_interval(Some(KEEP_ALIVE));
         transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
         transport.datagram_send_buffer_size(DATAGRAM_BUFFER);
-        // 客户端上行为 Brutal 仅在显式 up_mbps 时启用；认证响应可下调速率。
-        // Quinn 没有独立 pacer，控制器仍沿用模块内已记录的窗口近似边界。
         let brutal = (self.bandwidth.tx_bytes_per_sec() > 0).then(BrutalControl::new);
         if let Some(control) = &brutal {
-            transport.congestion_controller_factory(BrutalFactory::new(control.clone()));
+            transport.congestion_controller_factory(BrutalFactory::new(
+                control.clone(),
+                self.congestion_control,
+                self.disable_loss_compensation,
+            ));
+        } else {
+            transport.congestion_controller_factory(self.congestion_control.build_factory());
         }
         client.transport_config(Arc::new(transport));
         let mut endpoint = Endpoint::new_with_abstract_socket(

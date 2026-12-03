@@ -38,6 +38,10 @@ impl<S> Recording<S> {
     fn into_parts(self) -> (Vec<u8>, S, bool) {
         (self.recorded, self.io, self.overflow)
     }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.io
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Recording<S> {

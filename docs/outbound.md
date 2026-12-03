@@ -14,10 +14,10 @@
 | `http` | TCP 经 HTTP/1.1 CONNECT 转发；可选 TLS | **不支持，失败关闭** |
 | `naive` | 原生 TLS H1/H2/H3 普通 CONNECT；H1默认裸流或显式`h1_padding`，H2/H3协商首8块padding；每业务独立连接，非Cronet指纹等价 | 显式`naive.udp_over_tcp:true`走标准UoT v2；H1另需`h1_padding:true`及支持UoT的对端，默认失败关闭 |
 | `vless` | TCP 经 VLESS v0；可配置 `flow: "xtls-rprx-vision"`（TLS 1.3 或 REALITY 裸承载）；原生 UDP（命令 2，每目标一条隧道）；可选 TLS 或 REALITY、WS/gRPC/HTTPUpgrade/XHTTP、mKCP 或 QUIC 承载与 VLESS Encryption | 支持（协议层固定目标数据报，可经可靠/QUIC 流） |
-| `vmess` | TCP 经 VMess AEAD（security 3/4）转发；可选 TLS 或 REALITY、WS/gRPC/HTTPUpgrade/XHTTP、mKCP 或 QUIC 承载；原生 UDP 使用命令 2 固定目标隧道 | 支持（固定目标，每目标一条隧道；packetaddr 出站未实现） |
+| `vmess` | TCP 经 VMess AEAD（security 3/4）转发；可选 TLS 或 REALITY、WS/gRPC/HTTPUpgrade/XHTTP、mKCP 或 QUIC 承载；UDP 支持默认每目标命令 2、`"packet_encoding": "packetaddr"` 与 `"packet_encoding": "xudp"`（命令 3 Mux.Cool） | 支持（原生每目标 / `packetaddr` / `xudp`） |
 | `trojan` | TCP 经 Trojan 转发；原生 UDP（命令 3，逐包目标）；必须 TLS 或 REALITY；可选 WS/gRPC/HTTPUpgrade/XHTTP、mKCP 或 QUIC 承载 | 支持（逐包目标） |
 | `shadowsocks` | TCP 经 Shadowsocks AEAD（含 2022）转发；原生 UDP 使用 vendored 客户端加密 | 支持（每包独立目标） |
-| `wireguard` | TCP/UDP 经 WireGuard 隧道（boringtun + smoltcp 用户态栈）转发 | 支持（固定目标 socket，保留空包；受隧道 MTU 限制） |
+| `wireguard` | TCP/UDP 经 WireGuard 隧道（boringtun + smoltcp 用户态栈）转发；支持单 peer 与多 peer `peers[]`（按 `allowed_ips` 最长前缀匹配 LPM 选路与入向 cryptokey 源 IP ACL） | 支持（固定目标 socket，保留空包；受隧道 MTU 限制） |
 | `anytls` | TCP 经 AnyTLS（TLS 上的密码认证与帧流）转发；UDP 经协议层 UoT v2 | 支持（UoT over TCP） |
 | `shadowtls` | 无目标 ShadowTLS v3 detour：真实 TLS1.3 外观 + v3 记录层，返回内层 TCP；只能被其他代理出站经 `via` 引用 | **不支持，失败关闭** |
 | `snell` | TCP 经 Snell v4/v5/v6 CONNECT_V2；复用正式记录codec，v6支持default/unshaped/unsafe-raw | 支持（命令6 UDP-over-stream，逐目标会话，保留空包） |
@@ -71,7 +71,7 @@
 | `uuid` | `vless`/`vmess` 必需 | 标准 UUID |
 | `encryption` | 否 | `vless` 的 VLESS Encryption 客户端配置；仅 32 字节 X25519 公钥或 1184 字节 ML-KEM-768 公钥，支持 `native`/`xorpub`/`random` 与 `1rtt`/`0rtt` |
 | `security` | 否 | `vmess` 正文安全类型，缺省 3；只允许 3（AES-128-GCM）或 4（ChaCha20-Poly1305） |
-| `transport` | 否 | 仅 `vless`/`vmess`/`trojan`：`ws`、`grpc`、`httpupgrade`、`xhttp`、`kcp`、`quic`；QUIC 与 XHTTP/3 必须配置 `tls`，REALITY 不能与 QUIC/UDP 底层承载组合。`xhttp` 支持 `http_version`（1.1/2/3，默认 2）、`mode`（auto/stream-one/stream-up/packet-up）、`headers`、`x_padding` 与 `max_post_bytes`；`kcp`/`quic` 复用入站参数对象 |
+| `transport` | 否 | 仅 `vless`/`vmess`/`trojan`：`ws`、`grpc`、`httpupgrade`、`xhttp`、`kcp`、`quic`；QUIC 与 XHTTP/3 必须配置 `tls`，REALITY 不能与 QUIC/UDP 底层承载组合。`xhttp` 支持 `http_version`（1.1/2/3，默认 2）、`mode`（auto/stream-one/stream-up/packet-up）、`headers`、`x_padding`、`max_post_bytes` 与 `download_settings`（分离上/下行独立端点、安全层与 HTTP 版本）；`kcp`/`quic` 复用入站参数对象 |
 | `reality` | 否 | 仅 `vless`/`vmess`/`trojan`：服务端静态 X25519 公钥、SNI 与 shortId，见下节；与 `tls` 互斥，只可与 RAW、gRPC、XHTTP 组合；VLESS Vision 可与 REALITY 组合，但不能与 WebSocket、HTTPUpgrade、QUIC 或 mKCP 组合 |
 | `transport.path` | 否 | WebSocket 路径，缺省 `/`，必须以 `/` 开头 |
 | `transport.host` | 否 | WebSocket `Host` 头，缺省使用 `endpoint` 主机名；gRPC 禁止配置 |

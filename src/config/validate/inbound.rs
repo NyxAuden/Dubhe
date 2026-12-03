@@ -56,6 +56,13 @@ impl Config {
                     require_tls(inbound, index)?;
                     ensure!(!anytls.users.is_empty(), "inbounds[{index}].users 不得为空");
                     validate_users(&anytls.users, false, index)?;
+                    fallback::validate(&anytls.fallbacks, index)?;
+                    if let Some(idle_ms) = anytls.idle_session_timeout_ms {
+                        ensure!(
+                            (100..=86_400_000).contains(&idle_ms),
+                            "inbounds[{index}].idle_session_timeout_ms 必须在 100-86400000 之间"
+                        );
+                    }
                     #[cfg(feature = "anytls")]
                     if let Some(raw) = &anytls.padding_scheme {
                         crate::transport::anytls_padding::Scheme::parse(raw).map_err(|_| {
@@ -265,6 +272,12 @@ impl Config {
                     }
                     ensure!(!hy2.users.is_empty(), "inbounds[{index}].users 不得为空");
                     validate_users(&hy2.users, false, index)?;
+                    if let Some(algorithm) = hy2.congestion_control.as_deref() {
+                        ensure!(
+                            matches!(algorithm, "cubic" | "new_reno" | "new-reno" | "bbr"),
+                            "inbounds[{index}].congestion_control 仅支持cubic/new_reno/bbr"
+                        );
+                    }
                     if let Some(obfs) = &hy2.obfs {
                         ensure!(
                             !obfs.password.0.is_empty(),
@@ -291,8 +304,13 @@ impl Config {
                         match masquerade.kind {
                             Hysteria2MasqueradeType::String => {
                                 ensure!(
-                                    masquerade.content.is_some() && masquerade.directory.is_none(),
-                                    "inbounds[{index}].masquerade 的 string 类型只接受 content"
+                                    masquerade.content.is_some()
+                                        && masquerade.directory.is_none()
+                                        && masquerade.url.is_none()
+                                        && masquerade.ca_file.is_none()
+                                        && !masquerade.rewrite_host
+                                        && !masquerade.insecure,
+                                    "inbounds[{index}].masquerade 的 string 类型只接受 content 与 status_code"
                                 );
                                 ensure!(
                                     masquerade
@@ -305,7 +323,11 @@ impl Config {
                                 ensure!(
                                     masquerade.directory.is_some()
                                         && masquerade.content.is_none()
-                                        && masquerade.status_code.is_none(),
+                                        && masquerade.status_code.is_none()
+                                        && masquerade.url.is_none()
+                                        && masquerade.ca_file.is_none()
+                                        && !masquerade.rewrite_host
+                                        && !masquerade.insecure,
                                     "inbounds[{index}].masquerade 的 file 类型只接受 directory"
                                 );
                                 let directory = masquerade.directory.as_deref().unwrap_or("");
@@ -313,6 +335,42 @@ impl Config {
                                     !directory.is_empty() && directory.is_ascii(),
                                     "inbounds[{index}].masquerade.directory 必须是非空 ASCII 路径"
                                 );
+                            }
+                            Hysteria2MasqueradeType::Proxy => {
+                                ensure!(
+                                    masquerade.url.is_some()
+                                        && masquerade.content.is_none()
+                                        && masquerade.status_code.is_none()
+                                        && masquerade.directory.is_none(),
+                                    "inbounds[{index}].masquerade 的 proxy 类型只接受 url/rewrite_host/ca_file/insecure"
+                                );
+                                let parsed = crate::config::parse_masquerade_proxy_url(
+                                    masquerade.url.as_deref().unwrap_or(""),
+                                )
+                                .map_err(|err| {
+                                    anyhow::anyhow!("inbounds[{index}].masquerade: {err}")
+                                })?;
+                                if parsed.tls {
+                                    let has_ca = masquerade
+                                        .ca_file
+                                        .as_deref()
+                                        .is_some_and(|p| !p.trim().is_empty());
+                                    ensure!(
+                                        has_ca ^ masquerade.insecure,
+                                        "inbounds[{index}].masquerade 的 https 反代必须显式提供 ca_file 或设置 insecure: true（二者互斥）"
+                                    );
+                                    if let Some(ca) = &masquerade.ca_file {
+                                        ensure!(
+                                            !ca.trim().is_empty(),
+                                            "inbounds[{index}].masquerade.ca_file 不得为空"
+                                        );
+                                    }
+                                } else {
+                                    ensure!(
+                                        masquerade.ca_file.is_none() && !masquerade.insecure,
+                                        "inbounds[{index}].masquerade 的 http 反代不得配置 ca_file 或 insecure"
+                                    );
+                                }
                             }
                         }
                     }

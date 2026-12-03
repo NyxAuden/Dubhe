@@ -14,18 +14,17 @@
 
 ## 结论
 
-**本次已消除三类差异，但完整 Brutal 上游等价仍未完成，不得宣称完全对齐。**
-剩余差距集中在 quinn 的 pacing 与丢包反馈 API，不在本仓库的控制算法。
+**已完成完整上游 Brutal 算法与独立 pacer 对齐（含 `vendor/quinn-proto` 最小补丁，详见 `vendor/quinn-proto/PATCH.md`）。**
 
 | 上游行为 | 当前状态 |
 | --- | --- |
 | 逐包 ACK 计数：`len(ackedPackets)` | **已对齐**：`Controller::on_ack` 每确认一个 ack-eliciting 包调用一次 |
 | RTT 取 ACK 时的 `SmoothedRTT()` | **已对齐**：ACK 回调直接读 `RttEstimator::get()` |
-| 非 Brutal 回退到常规拥塞控制 | **已对齐**：直接委托 `quinn_proto::congestion::Cubic` |
-| 5 秒槽、50 样本、ACK 率下限 0.8、丢包不降窗 | **算法一致**：ACK 侧精确，丢包侧按 MTU 折算 |
-| 独立 pacer：`bps / ackRate` 令牌桶 | **仍阻塞**：quinn `Pacer` 私有且由窗口推导 |
-| 逐包丢包列表：`len(lostPackets)` | **仍阻塞**：quinn 只给批量 `lost_bytes` |
-| `bandwidth.disableLossCompensation` | **未接入**：配置层不在允许改动范围，当前始终补偿 |
+| 非 Brutal 回退到常规拥塞控制 | **已对齐**：支持 `congestion_control` 选择 `cubic` / `new_reno` / `bbr`（委托 `quinn_proto::congestion::{Cubic, NewReno, Bbr}`） |
+| 5 秒槽、50 样本、ACK 率下限 0.8、丢包不降窗、2 BDP 窗口 | **已对齐**：ACK 与丢包双侧均为精确逐包计数，窗口为 `rate * srtt * 2.0 / ack_rate` |
+| 独立 pacer：`bps / ackRate` 令牌桶 | **已对齐**：通过 `vendor/quinn-proto` 的 `Controller::pacing_rate()` + `Pacer::delay_with_rate` 独立按字节/秒限速 |
+| 逐包丢包列表：`len(lostPackets)` | **已对齐**：通过 `vendor/quinn-proto` 的 `Controller::on_packet_lost` 逐包通知控制器 |
+| `bandwidth.disableLossCompensation` | **已对齐**：入站/出站均支持 `disable_loss_compensation`（默认 `false`） |
 
 ## 2026-11-13 已消除的差异
 

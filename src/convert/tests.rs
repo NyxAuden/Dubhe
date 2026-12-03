@@ -604,6 +604,50 @@ mod transport_tests {
     }
 
     #[test]
+    fn xhttp_outbound_download_settings_converts_to_schema_v2() {
+        let input = json!({
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [{
+                "tag": "up",
+                "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": "up.example.com",
+                    "port": 443,
+                    "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]
+                }]},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "up.example.com"},
+                    "xhttpSettings": {
+                        "path": "/up",
+                        "host": "up.example.com",
+                        "mode": "packet-up",
+                        "extra": {
+                            "downloadSettings": {
+                                "address": "down.example.com",
+                                "port": 8443,
+                                "network": "xhttp",
+                                "security": "tls",
+                                "tlsSettings": {"serverName": "down.example.com", "alpn": ["h3"]},
+                                "xhttpSettings": {"path": "/down", "host": "down.example.com"}
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let converted = from_xray(&input.to_string(), Some("/etc/ssl/ca.pem")).unwrap();
+        let dl = &converted.json["outbounds"][0]["transport"]["download_settings"];
+        assert_eq!(dl["endpoint"], "down.example.com:8443");
+        assert_eq!(dl["path"], "/down");
+        assert_eq!(dl["host"], "down.example.com");
+        assert_eq!(dl["http_version"], "3");
+        assert_eq!(dl["security"]["type"], "tls");
+        assert_eq!(dl["security"]["server_name"], "down.example.com");
+    }
+
+    #[test]
     fn httpupgrade_inbound_converts_path_and_host() {
         let mut stream = certs();
         stream["network"] = json!("httpupgrade");

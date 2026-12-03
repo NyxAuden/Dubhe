@@ -63,7 +63,7 @@ pub(super) fn convert_outbound(
                 out.insert("flow".into(), json!("xtls-rprx-vision"));
             }
             apply_outbound_security(stream, &mut out, index, ca_file, report)?;
-            apply_outbound_transport(stream, &mut out, index)?;
+            apply_outbound_transport(stream, &mut out, index, ca_file, report)?;
             Ok(Value::Object(out))
         }
         "vmess" => {
@@ -80,7 +80,7 @@ pub(super) fn convert_outbound(
                 out.insert("cipher".into(), json!(security));
             }
             apply_outbound_security(stream, &mut out, index, ca_file, report)?;
-            apply_outbound_transport(stream, &mut out, index)?;
+            apply_outbound_transport(stream, &mut out, index, ca_file, report)?;
             Ok(Value::Object(out))
         }
         "trojan" => {
@@ -97,7 +97,7 @@ pub(super) fn convert_outbound(
                 ),
             );
             apply_outbound_security(stream, &mut out, index, ca_file, report)?;
-            apply_outbound_transport(stream, &mut out, index)?;
+            apply_outbound_transport(stream, &mut out, index, ca_file, report)?;
             Ok(Value::Object(out))
         }
         "shadowsocks" => {
@@ -334,6 +334,8 @@ pub(super) fn apply_outbound_transport(
     stream: Option<&Value>,
     out: &mut Map<String, Value>,
     index: usize,
+    ca_file: Option<&str>,
+    report: &mut Report,
 ) -> Result<()> {
     let network = stream_network(stream);
     if network == "tcp" {
@@ -398,12 +400,56 @@ pub(super) fn apply_outbound_transport(
             if let Some(mode) = settings.and_then(|s| s.get("mode")).and_then(Value::as_str) {
                 transport.insert("mode".into(), json!(mode));
             }
-            if settings
+            if let Some(download) = settings
                 .and_then(|s| s.get("extra"))
                 .and_then(|extra| extra.get("downloadSettings"))
-                .is_some()
             {
-                bail!("出站的 XHTTP downloadSettings 未实现，转换会改变下行语义");
+                let mut dl_map = Map::new();
+                if let (Some(addr), Some(port)) = (
+                    download.get("address").and_then(Value::as_str),
+                    download.get("port").and_then(Value::as_u64),
+                ) {
+                    let endpoint = if addr.contains(':') && !addr.starts_with('[') {
+                        format!("[{addr}]:{port}")
+                    } else {
+                        format!("{addr}:{port}")
+                    };
+                    dl_map.insert("endpoint".into(), json!(endpoint));
+                }
+                let dl_xhttp = download.get("xhttpSettings");
+                if let Some(dl_path) = dl_xhttp.and_then(|s| s.get("path")).and_then(Value::as_str)
+                {
+                    dl_map.insert("path".into(), json!(dl_path));
+                }
+                if let Some(dl_host) = dl_xhttp.and_then(|s| s.get("host")).and_then(Value::as_str)
+                {
+                    dl_map.insert("host".into(), json!(dl_host));
+                }
+                if let Some(alpn) = download
+                    .get("tlsSettings")
+                    .and_then(|t| t.get("alpn"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                {
+                    let version = match alpn {
+                        "h3" => Some("3"),
+                        "h2" => Some("2"),
+                        "http/1.1" => Some("1.1"),
+                        _ => None,
+                    };
+                    if let Some(version) = version {
+                        dl_map.insert("http_version".into(), json!(version));
+                    }
+                }
+                if download
+                    .get("security")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "none")
+                {
+                    apply_outbound_security(Some(download), &mut dl_map, index, ca_file, report)?;
+                }
+                transport.insert("download_settings".into(), Value::Object(dl_map));
             }
             out.insert("transport".into(), Value::Object(transport));
             Ok(())

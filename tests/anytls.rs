@@ -669,3 +669,105 @@ async fn peer_fin_is_not_echoed() {
     let result = timeout(Duration::from_millis(300), next_frame(&mut stream)).await;
     assert!(result.is_err(), "收到不应存在的帧: {result:?}");
 }
+
+#[tokio::test]
+async fn unauthenticated_http_probe_relays_to_fallback_backend() {
+    let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fallback_addr = fallback_listener.local_addr().unwrap();
+    let fallback_server = tokio::spawn(async move {
+        let (mut socket, _) = fallback_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = socket.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(
+            raw.starts_with("GET /anytls-probe HTTP/1.1\r\n"),
+            "fallback 必须收到原始首包: {raw}"
+        );
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nfallback-ok",
+            )
+            .await
+            .unwrap();
+    });
+
+    let echo = Echo::tcp("127.0.0.1", false).await;
+    let cert = Certificate::new();
+    let mut value = config(&cert);
+    value["inbounds"][0]["fallbacks"] = json!([{
+        "dest": fallback_addr.to_string()
+    }]);
+    let running = Running::start(value).await;
+
+    // 1. 非 AnyTLS HTTP 探测请求应原样回落到 fallback 后端。
+    let mut probe = cert.connect(running.address).await;
+    probe
+        .write_all(b"GET /anytls-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    probe.flush().await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(3), probe.read_to_end(&mut response))
+        .await
+        .expect("fallback 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.ends_with("fallback-ok"),
+        "应收到 fallback 响应: {text}"
+    );
+    fallback_server.await.unwrap();
+
+    // 2. 合法 AnyTLS 客户端在同一入口上仍正常转发。
+    let mut stream = cert.connect(running.address).await;
+    prologue(&mut stream, PASSWORD, true).await;
+    let (command, _, _) = timeout(Duration::from_secs(3), next_frame(&mut stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command, 10);
+    let mut request = address(echo.address);
+    request.extend_from_slice(b"after-fb");
+    stream.write_all(&frame(1, 1, &[])).await.unwrap();
+    stream.write_all(&frame(2, 1, &request)).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut payload = Vec::new();
+    while payload.windows(8).all(|w| w != b"after-fb") {
+        let (cmd, _, body) = timeout(Duration::from_secs(3), next_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        if cmd == 2 {
+            payload.extend_from_slice(&body);
+        }
+    }
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_session_timeout_closes_idle_session() {
+    let cert = Certificate::new();
+    let mut value = config(&cert);
+    value["inbounds"][0]["idle_session_timeout_ms"] = json!(200);
+    let running = Running::start(value).await;
+
+    let mut stream = cert.connect(running.address).await;
+    prologue(&mut stream, PASSWORD, true).await;
+    // 消费服务端发出的 SERVER_SETTINGS 帧，之后保持空会话不发任何帧。
+    let (command, _, _) = timeout(Duration::from_secs(3), next_frame(&mut stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command, 10);
+
+    // 超过 200ms 后服务端应主动关闭空闲会话（读到 EOF / UnexpectedEof）。
+    let mut buf = [0u8; 16];
+    let closed = timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("空闲会话未在预期时间内关闭");
+    assert!(
+        matches!(closed, Ok(0) | Err(_)),
+        "空闲会话应已关闭: {closed:?}"
+    );
+    running.shutdown().await;
+}

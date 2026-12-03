@@ -110,10 +110,10 @@ pub(crate) async fn handshake_request<S: AsyncWrite + Unpin>(
     security: u8,
     command: u8,
 ) -> io::Result<State> {
-    if !matches!(command, 1 | 2) {
+    if !matches!(command, 1..=3) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "VMess 出站命令只支持 TCP(1)/UDP(2)",
+            "VMess 出站命令只支持 TCP(1)/UDP(2)/Mux(3)",
         ));
     }
     if !matches!(security, 3 | 4) {
@@ -148,7 +148,10 @@ pub(crate) async fn handshake_request<S: AsyncWrite + Unpin>(
     header.push(security);
     header.push(0); // 保留位
     header.push(command);
-    header.extend_from_slice(&target_bytes(target)?);
+    // 命令 3（Mux / XUDP）固定不含目标字段，仅 38 字节头 + 4 字节 FNV1a 校验。
+    if command != 3 {
+        header.extend_from_slice(&target_bytes(target)?);
+    }
     let crc = fnv1a(&header);
     header.extend_from_slice(&crc.to_be_bytes());
 

@@ -6,10 +6,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn decode(bytes: Vec<u8>, fixed: &Option<Target>) -> io::Result<(Target, Vec<u8>)> {
-    if let Some(target) = fixed {
-        return Ok((target.clone(), bytes));
-    }
+pub(crate) fn decode_packetaddr(bytes: Vec<u8>) -> io::Result<(Target, Vec<u8>)> {
     let (ip, end) = match bytes.first() {
         Some(1) if bytes.len() >= 7 => (
             IpAddr::V4(Ipv4Addr::from(
@@ -32,10 +29,7 @@ fn decode(bytes: Vec<u8>, fixed: &Option<Target>) -> io::Result<(Target, Vec<u8>
     Ok((SocketAddr::new(ip, port).into(), bytes[end + 2..].to_vec()))
 }
 
-fn encode(target: &Target, payload: &[u8], packetaddr: bool) -> io::Result<Vec<u8>> {
-    if !packetaddr {
-        return Ok(payload.to_vec());
-    }
+pub(crate) fn encode_packetaddr(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(19 + payload.len());
     match target.host {
         Host::Ip(IpAddr::V4(ip)) => {
@@ -46,11 +40,25 @@ fn encode(target: &Target, payload: &[u8], packetaddr: bool) -> io::Result<Vec<u
             bytes.push(2);
             bytes.extend_from_slice(&ip.octets());
         }
-        Host::Domain(_) => return Err(invalid("VMess packetaddr 回程必须为实际IP")),
+        Host::Domain(_) => return Err(invalid("VMess packetaddr 地址必须为实际IP")),
     }
     bytes.extend_from_slice(&target.port.to_be_bytes());
     bytes.extend_from_slice(payload);
     Ok(bytes)
+}
+
+fn decode(bytes: Vec<u8>, fixed: &Option<Target>) -> io::Result<(Target, Vec<u8>)> {
+    if let Some(target) = fixed {
+        return Ok((target.clone(), bytes));
+    }
+    decode_packetaddr(bytes)
+}
+
+fn encode(target: &Target, payload: &[u8], packetaddr: bool) -> io::Result<Vec<u8>> {
+    if !packetaddr {
+        return Ok(payload.to_vec());
+    }
+    encode_packetaddr(target, payload)
 }
 
 pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(

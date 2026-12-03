@@ -14,13 +14,13 @@
 | VMess AEAD | 集中验收未做；Mihomo / Xray 有限组合通过 |
 | WebSocket / WSS | 19/27；Close 不提供通用透明半关闭 |
 | gRPC / HTTP2 | 开发 14/33；完整 headers/trailers 未覆盖 |
-| XHTTP | 四种模式本机通过；`downloadSettings`、CDN 会话放置未实现 |
+| XHTTP | 四种模式与出站 `download_settings` 本机通过；完整官方多节点矩阵未跑 |
 | HTTPUpgrade | 三协议入口本机通过；VMess/Trojan 官方组合未跑 |
 | VLESS Encryption | 与 Xray 双向本机通过；三平台/MSRV/release 未验收 |
 | Mux.Cool | 已实现；集中验收未做 |
 | UoT v1/v2 | 已实现；集中验收未做 |
 | Snell v4/v5/v6 | 客户端双向本机通过；官方全矩阵未做，QUIC 未实现 |
-| Hysteria2 | Brutal 未完全对齐；realm/端口跳跃未实现 |
+| Hysteria2 | Brutal 独立 pacer/逐包丢包、BBR 回退与 `masquerade.proxy` 本机通过；完整三平台矩阵未做 |
 | TUIC v5 | 0-RTT 受上游限制；完整矩阵未做 |
 | AnyTLS | 官方全矩阵未做 |
 | ShadowTLS v3 | 仅 v3；不支持 v1/v2 与内层 UDP |

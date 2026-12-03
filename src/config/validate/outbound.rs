@@ -283,6 +283,12 @@ impl Config {
                         "hysteria2 出站必须配置 security.type=tls（含 ca_file）"
                     );
                     ensure!(outbound.via.is_none(), "hysteria2 出站不得配置 via");
+                    if let Some(algorithm) = s.congestion_control.as_deref() {
+                        ensure!(
+                            matches!(algorithm, "cubic" | "new_reno" | "new-reno" | "bbr"),
+                            "outbounds[{index}].congestion_control 仅支持cubic/new_reno/bbr"
+                        );
+                    }
                     for (name, value) in [("up_mbps", s.up_mbps), ("down_mbps", s.down_mbps)] {
                         if let Some(mbps) = value {
                             let bps = mbps.checked_mul(1_000_000).ok_or_else(|| {
@@ -356,15 +362,77 @@ impl Config {
                         parse_wireguard_key(&s.private_key).is_some(),
                         "outbounds[{index}].private_key 必须是 32 字节 base64"
                     );
-                    ensure!(
-                        parse_wireguard_key(&s.peer_public_key).is_some(),
-                        "outbounds[{index}].peer_public_key 必须是 32 字节 base64"
-                    );
-                    if let Some(key) = &s.preshared_key {
+                    if s.peers.is_empty() {
                         ensure!(
-                            parse_wireguard_key(key).is_some(),
-                            "outbounds[{index}].preshared_key 必须是 32 字节 base64"
+                            s.endpoint.is_some() && s.peer_public_key.is_some(),
+                            "outbounds[{index}] 单 peer wireguard 必须配置 endpoint 与 peer_public_key"
                         );
+                        ensure!(
+                            parse_wireguard_key(s.peer_public_key.as_deref().unwrap_or(""))
+                                .is_some(),
+                            "outbounds[{index}].peer_public_key 必须是 32 字节 base64"
+                        );
+                        if let Some(key) = &s.preshared_key {
+                            ensure!(
+                                parse_wireguard_key(key).is_some(),
+                                "outbounds[{index}].preshared_key 必须是 32 字节 base64"
+                            );
+                        }
+                    } else {
+                        ensure!(
+                            s.endpoint.is_none()
+                                && s.peer_public_key.is_none()
+                                && s.preshared_key.is_none()
+                                && s.keepalive_secs.is_none(),
+                            "outbounds[{index}] 配置 peers 时不得再配置顶层 endpoint/peer_public_key/preshared_key/keepalive_secs"
+                        );
+                        ensure!(
+                            s.peers.len() <= 64,
+                            "outbounds[{index}].peers 最多 64 个对端"
+                        );
+                        let mut seen_keys = HashSet::new();
+                        let mut seen_cidrs = HashSet::new();
+                        for (peer_idx, peer) in s.peers.iter().enumerate() {
+                            let ambiguous_ipv6 = !peer.endpoint.starts_with('[')
+                                && peer.endpoint.matches(':').count() > 1;
+                            ensure!(
+                                !ambiguous_ipv6
+                                    && crate::session::parse_endpoint(&peer.endpoint).is_some(),
+                                "outbounds[{index}].peers[{peer_idx}].endpoint 无效"
+                            );
+                            let pubkey = parse_wireguard_key(&peer.peer_public_key).ok_or_else(
+                                || {
+                                    anyhow!(
+                                        "outbounds[{index}].peers[{peer_idx}].peer_public_key 必须是 32 字节 base64"
+                                    )
+                                },
+                            )?;
+                            ensure!(
+                                seen_keys.insert(pubkey),
+                                "outbounds[{index}].peers[{peer_idx}].peer_public_key 重复"
+                            );
+                            if let Some(psk) = &peer.preshared_key {
+                                ensure!(
+                                    parse_wireguard_key(psk).is_some(),
+                                    "outbounds[{index}].peers[{peer_idx}].preshared_key 必须是 32 字节 base64"
+                                );
+                            }
+                            ensure!(
+                                !peer.allowed_ips.is_empty() && peer.allowed_ips.len() <= 64,
+                                "outbounds[{index}].peers[{peer_idx}].allowed_ips 必须有 1-64 条 CIDR"
+                            );
+                            for cidr in &peer.allowed_ips {
+                                let net: IpNet = cidr.parse().map_err(|_| {
+                                    anyhow!(
+                                        "outbounds[{index}].peers[{peer_idx}].allowed_ips 含无效 CIDR"
+                                    )
+                                })?;
+                                ensure!(
+                                    seen_cidrs.insert(net.trunc()),
+                                    "outbounds[{index}].peers[{peer_idx}].allowed_ips 含重复前缀 {net}"
+                                );
+                            }
+                        }
                     }
                     #[cfg(feature = "wireguard")]
                     let max_iface_addrs = smoltcp::config::IFACE_MAX_ADDR_COUNT;

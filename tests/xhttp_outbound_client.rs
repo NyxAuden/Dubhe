@@ -249,3 +249,88 @@ async fn h2_upload_reset_fails_the_tunnel_instead_of_hanging() {
     local.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn download_settings_splits_uplink_and_downlink_across_transports() {
+    let cert = Certificate::new();
+    let echo = Echo::tcp("127.0.0.1", false).await;
+
+    // 1) TCP TLS 服务端同时接受 HTTP/1.1 与 HTTP/2（共享同一 xhttp::Pool）：
+    //    - 上行 H2 stream-up + 下行 H1（独立 download_settings）
+    //    - 上行 H1 auto（因配置了 download_settings 自动进入 packet-up）+ 下行 H2
+    let remote_tcp = Running::start(upstream("auto", "2", Some(&cert))).await;
+    for (up_mode, up_ver, dl_ver) in [("stream-up", "2", "1.1"), ("auto", "1.1", "2")] {
+        let mut client_cfg = downstream(remote_tcp.address, up_mode, up_ver, Some(&cert));
+        client_cfg["outbounds"][0]["transport"]["download_settings"] = json!({
+            "endpoint": remote_tcp.address.to_string(),
+            "path": PATH,
+            "host": "localhost",
+            "http_version": dl_ver,
+            "security": {
+                "type": "tls",
+                "ca_file": cert.dir.path().join("cert.pem"),
+                "server_name": "localhost"
+            }
+        });
+        let local = Running::start(client_cfg).await;
+        let mut stream = tunnel(local.address, echo.address).await;
+        exchange(&mut stream, b"split-uplink-downlink-hello").await;
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        exchange(&mut stream, &payload).await;
+        drop(stream);
+        local.shutdown().await;
+    }
+
+    // 2) 验证下行确实经 download_settings.endpoint 拨号（指向死端口时隧道必失败而非静默回退主端点）。
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let mut bad_dl_cfg = downstream(remote_tcp.address, "packet-up", "2", Some(&cert));
+    bad_dl_cfg["outbounds"][0]["transport"]["download_settings"] = json!({
+        "endpoint": dead_addr.to_string(),
+        "path": PATH,
+        "host": "localhost",
+        "http_version": "2",
+        "security": {
+            "type": "tls",
+            "ca_file": cert.dir.path().join("cert.pem"),
+            "server_name": "localhost"
+        }
+    });
+    let bad_local = Running::start(bad_dl_cfg).await;
+    let mut bad_stream = tunnel(bad_local.address, echo.address).await;
+    let _ = bad_stream.write_all(b"must-fail-downlink").await;
+    let _ = bad_stream.flush().await;
+    let mut buf = [0u8; 32];
+    let read_res = timeout(Duration::from_secs(5), bad_stream.read(&mut buf))
+        .await
+        .expect("死下行端点不应无限挂起");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "download_settings 指向死端口时不得收到回显: {read_res:?}"
+    );
+    drop(bad_stream);
+    bad_local.shutdown().await;
+    remote_tcp.shutdown().await;
+
+    // 3) H3 服务端：上行 H3 packet-up + 下行独立 H3 连接（download_settings）。
+    let remote_h3 = Running::start(upstream("packet-up", "3", Some(&cert))).await;
+    let mut h3_cfg = downstream(remote_h3.address, "packet-up", "3", Some(&cert));
+    h3_cfg["outbounds"][0]["transport"]["download_settings"] = json!({
+        "endpoint": remote_h3.address.to_string(),
+        "path": PATH,
+        "host": "localhost",
+        "http_version": "3",
+        "security": {
+            "type": "tls",
+            "ca_file": cert.dir.path().join("cert.pem"),
+            "server_name": "localhost"
+        }
+    });
+    let local_h3 = Running::start(h3_cfg).await;
+    let mut stream_h3 = tunnel(local_h3.address, echo.address).await;
+    exchange(&mut stream_h3, b"split-h3-downlink-ok").await;
+    drop(stream_h3);
+    local_h3.shutdown().await;
+    remote_h3.shutdown().await;
+}

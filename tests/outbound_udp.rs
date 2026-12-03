@@ -504,3 +504,127 @@ async fn tuic_outbound_relays_udp_datagrams() {
     });
     assert_udp_relayed_payload(upstream, outbound, &vec![0xa5; 3000]).await;
 }
+
+#[tokio::test]
+async fn vmess_outbound_packetaddr_relays_multi_target_udp() {
+    let cert = common::Certificate::new();
+    let echo_a = Echo::udp("127.0.0.1").await;
+    let echo_b = Echo::udp("127.0.0.1").await;
+    let upstream = Running::start(json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "vmess",
+            "tag": "vmess-pa",
+            "listen": "127.0.0.1:0",
+            "users": [{"name": "u", "uuid": UUID}],
+            "packetaddr": true,
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"default": "direct"},
+        "limits": {"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}
+    }))
+    .await;
+    let mut cfg = downstream(json!({
+        "type": "vmess",
+        "tag": "up",
+        "endpoint": upstream.address.to_string(),
+        "uuid": UUID,
+        "packet_encoding": "packetaddr",
+        "security": tls(&cert)
+    }));
+    cfg["dns"] = json!({"hosts": {"echo-b.test": ["127.0.0.1"]}});
+    let local = Running::start(cfg).await;
+
+    let (_control, socket) = udp_associate(local.address).await;
+    // 目标 A：直接 IPv4
+    socket
+        .send(&datagram(echo_a.address, b"pa-target-a"))
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
+        .await
+        .expect("packetaddr A 超时")
+        .unwrap();
+    let (from_a, data_a) = parse_datagram(&buf[..n]);
+    assert_eq!(from_a, echo_a.address);
+    assert_eq!(data_a, b"pa-target-a");
+
+    // 目标 B：经由同一条 packetaddr 隧道发往不同端口（域名解析为 IP 后编码）
+    let mut domain_pkt = vec![0, 0, 0, 3, "echo-b.test".len() as u8];
+    domain_pkt.extend_from_slice(b"echo-b.test");
+    domain_pkt.extend_from_slice(&echo_b.address.port().to_be_bytes());
+    domain_pkt.extend_from_slice(b"pa-target-b");
+    socket.send(&domain_pkt).await.unwrap();
+    let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
+        .await
+        .expect("packetaddr B 超时")
+        .unwrap();
+    let (from_b, data_b) = parse_datagram(&buf[..n]);
+    assert_eq!(from_b, echo_b.address);
+    assert_eq!(data_b, b"pa-target-b");
+
+    local.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn vmess_outbound_xudp_relays_multi_target_udp() {
+    let cert = common::Certificate::new();
+    let echo_a = Echo::udp("127.0.0.1").await;
+    let echo_b = Echo::udp("127.0.0.1").await;
+    let upstream = Running::start(json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "vmess",
+            "tag": "vmess-xudp",
+            "listen": "127.0.0.1:0",
+            "users": [{"name": "u", "uuid": UUID}],
+            "xudp": true,
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"default": "direct"},
+        "limits": {"shutdown_timeout_ms": 100, "handshake_timeout_ms": 3000}
+    }))
+    .await;
+    let local = Running::start(downstream(json!({
+        "type": "vmess",
+        "tag": "up",
+        "endpoint": upstream.address.to_string(),
+        "uuid": UUID,
+        "packet_encoding": "xudp",
+        "security": tls(&cert)
+    })))
+    .await;
+
+    let (_control, socket) = udp_associate(local.address).await;
+    let mut buf = vec![0u8; 4096];
+
+    // 第一包触发 Mux New+UDP，第二包走 Mux Keep+UDP 切换到不同目标。
+    for (target, payload) in [
+        (echo_a.address, b"xudp-first".as_slice()),
+        (echo_b.address, b"xudp-second".as_slice()),
+    ] {
+        socket.send(&datagram(target, payload)).await.unwrap();
+        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
+            .await
+            .expect("VMess XUDP 回包超时")
+            .unwrap();
+        let (from, data) = parse_datagram(&buf[..n]);
+        assert_eq!(from, target);
+        assert_eq!(data, payload);
+    }
+
+    local.shutdown().await;
+    upstream.shutdown().await;
+}
