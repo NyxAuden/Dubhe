@@ -11,12 +11,12 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::common::{
-    DEFAULT_RATE_LIMIT, DialPolicy, Logger, OutboundDialer, ServiceEndpoint, SocksConfig,
-    new_server_configs_with_reload_interval, query_first, rate_limit_bytes_per_second,
+    DialPolicy, Logger, OutboundDialer, ServiceEndpoint, SocksConfig,
+    new_server_configs_with_reload_interval, parse_rate, query_first, rate_limit_bytes_per_second,
     resolve_bind_addrs,
 };
 use crate::protocol::Credentials;
-use crate::transport::{Buffers, MorphKeys, RateLimiter, Stats};
+use crate::transport::{Buffers, MorphKeys, RateLimiter, Stats, parse_morph};
 
 use super::{
     Portal, PortalInner, admission,
@@ -25,7 +25,8 @@ use super::{
 };
 
 const PORTAL_QUERY_PARAMETERS: &[&str] = &[
-    "tls", "crt", "key", "rate", "etar", "dial", "dial4", "dial6", "morph", "out",
+    "tls", "crt", "key", "rate", "etar", "dial", "dial4", "dial6", "morph", "grade", "cipher",
+    "out",
 ];
 
 impl Portal {
@@ -39,14 +40,15 @@ impl Portal {
         }
         let query = query_first(&url, PORTAL_QUERY_PARAMETERS)?;
         validate_query(&query)?;
+        let morph = parse_morph(&query)?;
         let endpoint = ServiceEndpoint::parse(&url, true, "portal endpoint")?;
         let bind_host = listen_host.unwrap_or(&endpoint.host);
         let credentials = Credentials::for_service(&url, "Portal listener")?;
         let handshake_timeout =
             crate::common::read_handshake_timeout(&mut crate::common::env_value, &url)?;
         let runtime = super::config::PortalRuntimeConfig::from_env(handshake_timeout)?;
-        let morph_keys = (query.get("morph").is_none_or(|s| s == "1"))
-            .then(|| MorphKeys::from_url(&url))
+        let morph_keys = morph
+            .map(|(grade, cipher)| MorphKeys::from_url(&url, cipher, grade))
             .transpose()?;
         let out = query.get("out").map(String::as_str).unwrap_or("direct");
         let registry = if out == "egress" {
@@ -82,14 +84,14 @@ impl Portal {
             morph_keys.is_some(),
         )?;
         let effective = format!(
-            "portal://{}?out={out_label}&tls={tls_mode}{}&morph={}&rate={rate}&etar={etar}",
+            "portal://{}?out={out_label}&tls={tls_mode}{}&{}&rate={rate}&etar={etar}",
             endpoint.canonical(),
             if registry.is_some() {
                 String::new()
             } else {
                 format!("&{}", dial.to_string().replace(' ', "&"))
             },
-            u8::from(morph_keys.is_some())
+            MorphKeys::effective_query(morph_keys.as_ref())
         );
         let outbound = match &registry {
             Some(registry) => Outlet::Egress(registry.clone()),
@@ -147,7 +149,7 @@ impl Portal {
 }
 
 fn validate_query(query: &std::collections::HashMap<String, String>) -> Result<()> {
-    for name in ["tls", "crt", "key", "rate", "etar", "dial", "out"] {
+    for name in ["tls", "crt", "key", "dial", "out"] {
         if query.get(name).is_some_and(String::is_empty) {
             anyhow::bail!("empty {name} parameter");
         }
@@ -157,11 +159,6 @@ fn validate_query(query: &std::collections::HashMap<String, String>) -> Result<(
     {
         anyhow::bail!("tls=1 or tls=2 required");
     }
-    if let Some(morph) = query.get("morph")
-        && !matches!(morph.as_str(), "0" | "1")
-    {
-        anyhow::bail!("morph must be 0 or 1");
-    }
     let tls_is_ca = query.get("tls").is_some_and(|value| value == "2");
     let has_crt = query.contains_key("crt");
     let has_key = query.contains_key("key");
@@ -169,16 +166,6 @@ fn validate_query(query: &std::collections::HashMap<String, String>) -> Result<(
         anyhow::bail!("crt and key are required exactly when tls=2");
     }
     Ok(())
-}
-
-fn parse_rate(query: &std::collections::HashMap<String, String>, name: &str) -> Result<i32> {
-    query.get(name).map_or(Ok(DEFAULT_RATE_LIMIT), |value| {
-        value
-            .parse::<i32>()
-            .ok()
-            .filter(|value| *value >= 0)
-            .ok_or_else(|| anyhow::anyhow!("{name} must be a non-negative integer"))
-    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "nowhere"
-version = "3.3.0"
+version = "3.5.0"
 edition = "2024"
 description = "TCP and UDP relay over TLS and QUIC"
 license = "GPL-3.0-only"
@@ -8,16 +8,18 @@ repository = "https://github.com/NodePassProject/Nowhere"
 readme = "README.md"
 
 [dependencies]
+aes = "0.9.4"
 anyhow = "1.0.104"
 bytes = "1.12.1"
 chacha20 = "0.10.2"
+ctr = "0.10.1"
 getrandom = "0.4.3"
 hmac = "0.13.0"
 humantime = "2.4.0"
 libc = "0.2.191"
 percent-encoding = "2.3.2"
 quinn = { version = "0.11.11", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-ring"] }
-quinn-proto = { version = "0.11.16", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
