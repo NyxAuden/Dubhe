@@ -111,3 +111,4 @@ rustls = { path = "../vendor/rustls" }
 shadowsocks = { path = "../vendor/shadowsocks" }
 h3 = { path = "../vendor/h3" }
 h3-quinn = { path = "../vendor/h3-quinn" }
+quinn-proto = { path = "../vendor/quinn-proto" }

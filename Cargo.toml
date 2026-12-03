@@ -419,12 +419,13 @@ rustls = { path = "vendor/rustls" }
 shadowsocks = { path = "vendor/shadowsocks" }
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [workspace]
 members = ["crates/*", "vendor/shadowsocks"]
 default-members = [".", "crates/*"]
 # 固定版本的上游 HTTP/3 源码只作为依赖编译，不进入 workspace 成员与测试面。
-exclude = ["fuzz", "vendor/blake3", "vendor/h3", "vendor/h3-quinn", "vendor/h3-datagram", "vendor/nowhere"]
+exclude = ["fuzz", "vendor/blake3", "vendor/h3", "vendor/h3-quinn", "vendor/h3-datagram", "vendor/nowhere", "vendor/quinn-proto"]
 
 [workspace.dependencies]
 dubhe-core = { path = "crates/dubhe-core" }

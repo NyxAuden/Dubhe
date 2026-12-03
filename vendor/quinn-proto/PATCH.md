@@ -1,0 +1,12 @@
+# Local patch on quinn-proto 0.11.19 (MIT OR Apache-2.0)
+
+Minimal hooks added to `quinn_proto::congestion::Controller` and `Pacer` so Hysteria2 Brutal
+can implement upstream-equivalent pacing and per-packet loss tracking without altering default
+Cubic / BBR / NewReno behavior:
+
+1. `Controller::on_packet_lost(&mut self, now: Instant, bytes: u64)` (default no-op): called once
+   per lost ack-eliciting packet (`info.size > 0`) inside `detect_lost_packets`.
+2. `Controller::pacing_rate(&self) -> Option<u64>` (default `None`): returns an explicit target
+   pacing rate in bytes/sec. When `Some(rate)` (`rate > 0`), `Pacer::delay_with_rate` refills its
+   token bucket directly at `rate` bytes/sec instead of deriving pacing from `window * 1.25 / srtt`.
+   When `None`, original `Pacer` behavior is completely unchanged.
