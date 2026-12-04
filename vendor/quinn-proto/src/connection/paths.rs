@@ -300,7 +300,8 @@ pub struct RttEstimator {
 }
 
 impl RttEstimator {
-    pub(crate) fn new(initial_rtt: Duration) -> Self {
+    /// Construct an RTT estimator seeded with `initial_rtt`.
+    pub fn new(initial_rtt: Duration) -> Self {
         Self {
             latest: initial_rtt,
             smoothed: None,

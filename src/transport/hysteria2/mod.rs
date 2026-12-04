@@ -270,6 +270,7 @@ pub(crate) async fn serve(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TLS 配置无法用于 QUIC"))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport));
+    crate::util::prepare_quic_udp_buffers(&socket);
     let endpoint = ObfsUdpSocket::endpoint(socket, options.obfs.clone(), Some(server.clone()))?;
     let server = Arc::new(server);
 

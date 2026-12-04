@@ -318,6 +318,7 @@ pub(crate) async fn serve(
     force: CancellationToken,
 ) -> io::Result<()> {
     let runtime = crate::transport::tracked_quic_runtime::Runtime::new(ctx.children.clone());
+    crate::util::prepare_quic_udp_buffers(&socket);
     let endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(prepared.server.clone()),

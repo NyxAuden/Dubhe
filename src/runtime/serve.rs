@@ -768,6 +768,31 @@ pub(crate) async fn serve_plain_vless_scoped<
 
 /// Trojan CONNECT 统一入口：先按策略嗅探首包，再建立上游连接并转发。
 ///
+/// 标准 TLS Trojan TCP 转发入口：保留原始 [`tls::ServerTlsStream`]，在 Linux 启用 kTLS 且
+/// 命中直连 TCP 时自动走 `splice(2)` 零拷贝转发，同时保持首包嗅探与按用户计量完全一致。
+#[cfg(feature = "trojan")]
+pub(super) async fn serve_trojan_connect_tls(
+    stream: tls::ServerTlsStream,
+    tag: &str,
+    ctx: Arc<Context>,
+    request: &crate::session::Request,
+) -> io::Result<()> {
+    let target = &request.target;
+    let (mut stream, user_counters) = ctx
+        .stats
+        .admit_counter(tag, request.user.as_deref(), stream)?
+        .into_parts();
+    let (prefix, route, dial) =
+        crate::sniff::sniff_route_parts(&ctx, tag, &mut stream, target).await;
+    if !prefix.is_empty()
+        && let Some(counters) = &user_counters
+    {
+        counters.add(true, prefix.len());
+    }
+    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+    forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+}
+
 /// 嗅探失败或未启用时目标保持不变；`dest_override` 决定是否用域名拨号。
 #[cfg(feature = "trojan")]
 pub(crate) async fn serve_trojan_connect<S>(

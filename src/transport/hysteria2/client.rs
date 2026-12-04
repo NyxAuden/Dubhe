@@ -186,6 +186,9 @@ impl ClientPrepared {
             "[::]:0".parse().expect("IPv6 通配地址")
         };
         let socket = UdpSocket::bind(bind).await?;
+        if prefer_gso {
+            crate::util::prepare_quic_udp_buffers(&socket);
+        }
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())
             .map_err(|error| io::Error::other(format!("Hysteria2 TLS 配置无效: {error}")))?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));

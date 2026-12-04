@@ -274,7 +274,21 @@ impl KtlsCryptoInfo {
 pub enum ServerTlsStream {
     Userspace(Box<tokio_rustls::server::TlsStream<TcpStream>>),
     #[cfg(target_os = "linux")]
-    Ktls(KtlsStream),
+    Ktls(Box<KtlsStream>),
+}
+
+/// 拆分后的服务端 TLS 读半部；Linux kTLS 下共享 `Arc<TcpStream>`，完全消除 `BiLock` 读写锁竞争。
+pub enum ServerTlsReadHalf {
+    Userspace(tokio::io::ReadHalf<Box<tokio_rustls::server::TlsStream<TcpStream>>>),
+    #[cfg(target_os = "linux")]
+    Ktls(KtlsReadHalf),
+}
+
+/// 拆分后的服务端 TLS 写半部；Linux kTLS 下与读半部完全并行无锁竞争。
+pub enum ServerTlsWriteHalf {
+    Userspace(tokio::io::WriteHalf<Box<tokio_rustls::server::TlsStream<TcpStream>>>),
+    #[cfg(target_os = "linux")]
+    Ktls(KtlsWriteHalf),
 }
 
 impl ServerTlsStream {
@@ -301,6 +315,101 @@ impl ServerTlsStream {
             Self::Ktls(_) => true,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn ktls_mut(&mut self) -> Option<&mut KtlsStream> {
+        match self {
+            Self::Ktls(stream) => Some(stream.as_mut()),
+            Self::Userspace(_) => None,
+        }
+    }
+
+    /// 将服务端 TLS 流拆分为独立的读半部与写半部。
+    ///
+    /// Linux kTLS 路径直接共享 `Arc<TcpStream>`，避免 `tokio::io::split` 的 `BiLock` 读写互斥。
+    pub fn into_split(self) -> (ServerTlsReadHalf, ServerTlsWriteHalf) {
+        match self {
+            Self::Userspace(stream) => {
+                let (read, write) = tokio::io::split(stream);
+                (
+                    ServerTlsReadHalf::Userspace(read),
+                    ServerTlsWriteHalf::Userspace(write),
+                )
+            }
+            #[cfg(target_os = "linux")]
+            Self::Ktls(stream) => {
+                let (read, write) = stream.into_split();
+                (
+                    ServerTlsReadHalf::Ktls(read),
+                    ServerTlsWriteHalf::Ktls(write),
+                )
+            }
+        }
+    }
+}
+
+impl AsyncRead for ServerTlsReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Userspace(read) => Pin::new(read).poll_read(cx, buf),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(read) => Pin::new(read).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ServerTlsWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Userspace(write) => Pin::new(write).poll_write(cx, buf),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(write) => Pin::new(write).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Userspace(write) => Pin::new(write).poll_write_vectored(cx, bufs),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(write) => Pin::new(write).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Userspace(write) => write.is_write_vectored(),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(write) => write.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Userspace(write) => Pin::new(write).poll_flush(cx),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(write) => Pin::new(write).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Userspace(write) => Pin::new(write).poll_shutdown(cx),
+            #[cfg(target_os = "linux")]
+            Self::Ktls(write) => Pin::new(write).poll_shutdown(cx),
+        }
+    }
 }
 
 impl AsyncRead for ServerTlsStream {
@@ -312,7 +421,7 @@ impl AsyncRead for ServerTlsStream {
         match self.get_mut() {
             Self::Userspace(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             #[cfg(target_os = "linux")]
-            Self::Ktls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Ktls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -326,7 +435,7 @@ impl AsyncWrite for ServerTlsStream {
         match self.get_mut() {
             Self::Userspace(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             #[cfg(target_os = "linux")]
-            Self::Ktls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Ktls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -338,7 +447,7 @@ impl AsyncWrite for ServerTlsStream {
         match self.get_mut() {
             Self::Userspace(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
             #[cfg(target_os = "linux")]
-            Self::Ktls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Ktls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -354,7 +463,7 @@ impl AsyncWrite for ServerTlsStream {
         match self.get_mut() {
             Self::Userspace(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(target_os = "linux")]
-            Self::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Ktls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
@@ -362,7 +471,7 @@ impl AsyncWrite for ServerTlsStream {
         match self.get_mut() {
             Self::Userspace(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             #[cfg(target_os = "linux")]
-            Self::Ktls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Ktls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -620,42 +729,40 @@ async fn accept_linux_ktls(
     install_ktls_direction(fd, TLS_TX, &extracted.tx)?;
     install_ktls_direction(fd, TLS_RX, &extracted.rx)?;
     let confidentiality_limit = confidentiality_limit(extracted.kernel.negotiated_cipher_suite());
-    Ok(ServerTlsStream::Ktls(KtlsStream {
-        stream,
-        kernel: extracted.kernel,
+    Ok(ServerTlsStream::Ktls(Box::new(KtlsStream {
+        stream: Arc::new(stream),
+        shared: Arc::new(std::sync::Mutex::new(KtlsShared {
+            kernel: extracted.kernel,
+            tx_records_est: 0,
+            confidentiality_limit,
+        })),
         prefix: extracted.prefix,
         prefix_offset: 0,
         peer_closed: extracted.peer_closed,
-        tx_records_est: 0,
-        confidentiality_limit,
         sni: extracted.sni,
         alpn: extracted.alpn,
-    }))
+    })))
 }
 
-/// Linux 内核态 kTLS 流封装。
 #[cfg(target_os = "linux")]
-pub struct KtlsStream {
-    stream: TcpStream,
+struct KtlsShared {
     kernel: KernelConnection<ServerConnectionData>,
-    prefix: Vec<u8>,
-    prefix_offset: usize,
-    peer_closed: bool,
     tx_records_est: u64,
     confidentiality_limit: u64,
-    sni: Option<String>,
-    alpn: Option<Vec<u8>>,
 }
 
 #[cfg(target_os = "linux")]
-impl KtlsStream {
-    fn handle_control_record(&mut self, record_type: u8, payload: &[u8]) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
+impl KtlsShared {
+    fn handle_control_record(
+        &mut self,
+        fd: std::os::fd::RawFd,
+        record_type: u8,
+        payload: &[u8],
+    ) -> io::Result<bool> {
         match record_type {
             TLS_RECORD_TYPE_ALERT => {
                 // TLS Alert 为 2 字节 [level, description]；description == 0 表示 close_notify。
                 if payload.len() >= 2 && payload[1] == TLS_ALERT_CLOSE_NOTIFY {
-                    self.peer_closed = true;
                     return Ok(true);
                 }
                 Err(io::Error::new(
@@ -686,7 +793,6 @@ impl KtlsStream {
                         )
                     })?;
                     let rx_info = KtlsCryptoInfo::from_rustls(version, rx_seq, rx_secret)?;
-                    let fd = self.stream.as_raw_fd();
                     install_ktls_direction(fd, TLS_RX, &rx_info)?;
 
                     if request_update == 1 {
@@ -724,7 +830,7 @@ impl KtlsStream {
         }
         // Linux kTLS 按最高 16 KiB 分片生成 TLS 记录；估算记录计数并在触及
         // AEAD 保密上限前安全终止连接（避免 nonce/标签重用风险）。
-        let est = ((bytes as u64).saturating_add(16_383)) / 16_384;
+        let est = (bytes as u64).div_ceil(16_384);
         self.tx_records_est = self.tx_records_est.saturating_add(est);
         if self.tx_records_est >= self.confidentiality_limit {
             return Err(io::Error::other(
@@ -733,6 +839,130 @@ impl KtlsStream {
         }
         Ok(())
     }
+}
+
+/// Linux 内核态 kTLS 流封装。
+#[cfg(target_os = "linux")]
+pub struct KtlsStream {
+    stream: Arc<TcpStream>,
+    shared: Arc<std::sync::Mutex<KtlsShared>>,
+    prefix: Vec<u8>,
+    prefix_offset: usize,
+    peer_closed: bool,
+    sni: Option<String>,
+    alpn: Option<Vec<u8>>,
+}
+
+/// Linux kTLS 读半部（与写半部无 `BiLock` 锁竞争）。
+#[cfg(target_os = "linux")]
+pub struct KtlsReadHalf {
+    stream: Arc<TcpStream>,
+    shared: Arc<std::sync::Mutex<KtlsShared>>,
+    prefix: Vec<u8>,
+    prefix_offset: usize,
+    peer_closed: bool,
+}
+
+/// Linux kTLS 写半部（与读半部无 `BiLock` 锁竞争）。
+#[cfg(target_os = "linux")]
+pub struct KtlsWriteHalf {
+    stream: Arc<TcpStream>,
+    shared: Arc<std::sync::Mutex<KtlsShared>>,
+}
+
+#[cfg(target_os = "linux")]
+impl KtlsStream {
+    pub fn into_split(self) -> (KtlsReadHalf, KtlsWriteHalf) {
+        (
+            KtlsReadHalf {
+                stream: self.stream.clone(),
+                shared: self.shared.clone(),
+                prefix: self.prefix,
+                prefix_offset: self.prefix_offset,
+                peer_closed: self.peer_closed,
+            },
+            KtlsWriteHalf {
+                stream: self.stream,
+                shared: self.shared,
+            },
+        )
+    }
+
+    /// 供 Linux `splice(2)` 零拷贝转发路径访问底层已启用 kTLS 的 TCP 套接字。
+    pub fn tcp_stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
+    /// 取出握手粘包前置明文（若存在），供进入 `splice(2)` 前先刷入对端。
+    pub fn take_prefix(&mut self) -> Vec<u8> {
+        if self.prefix_offset >= self.prefix.len() {
+            self.prefix.clear();
+            self.prefix_offset = 0;
+            return Vec::new();
+        }
+        let rest = self.prefix[self.prefix_offset..].to_vec();
+        self.prefix.clear();
+        self.prefix_offset = 0;
+        rest
+    }
+
+    pub fn peer_closed(&self) -> bool {
+        self.peer_closed
+    }
+
+    /// 当 `splice(ktls_fd -> pipe)` 返回 `EIO` 时读取一条 TLS 控制记录（如 `close_notify`
+    /// 或 TLS 1.3 `KeyUpdate`），返回：
+    /// - `Ok(KtlsRxEvent::Eof)`：对端已发送 `close_notify` 或关闭连接；
+    /// - `Ok(KtlsRxEvent::ControlHandled)`：已透明完成密钥更新，可继续 `splice`；
+    /// - `Ok(KtlsRxEvent::Data(bytes))`：实际读出一段应用数据（极罕见竞态），调用方应写入目标。
+    pub fn handle_rx_control(&self, scratch: &mut [u8]) -> io::Result<KtlsRxEvent> {
+        use std::os::fd::AsRawFd;
+        let fd = self.stream.as_raw_fd();
+        let (n, record_type) = recv_ktls_record(fd, scratch)?;
+        if n == 0 {
+            return Ok(KtlsRxEvent::Eof);
+        }
+        if record_type == TLS_RECORD_TYPE_DATA {
+            return Ok(KtlsRxEvent::Data(n));
+        }
+        let is_eof = self
+            .shared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .handle_control_record(fd, record_type, &scratch[..n])?;
+        if is_eof {
+            Ok(KtlsRxEvent::Eof)
+        } else {
+            Ok(KtlsRxEvent::ControlHandled)
+        }
+    }
+
+    /// 记录通过 `splice(pipe -> ktls_fd)` 发出的明文字节并校验 AEAD 保密上限。
+    pub fn account_tx(&self, bytes: usize) -> io::Result<()> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .check_and_account_tx(bytes)
+    }
+
+    /// 向对端发送 TLS `close_notify` 告警并关闭 TCP 写半部。
+    pub fn shutdown_write(&self) {
+        use std::os::fd::AsRawFd;
+        let fd = self.stream.as_raw_fd();
+        let _ = send_ktls_control_record(fd, TLS_RECORD_TYPE_ALERT, &[1, TLS_ALERT_CLOSE_NOTIFY]);
+        // SAFETY: `fd` 为当前有效 TCP 套接字，`SHUT_WR` 仅半关闭写方向。
+        unsafe {
+            let _ = libc::shutdown(fd, libc::SHUT_WR);
+        }
+    }
+}
+
+/// `KtlsStream::handle_rx_control` 的处理结果。
+#[cfg(target_os = "linux")]
+pub enum KtlsRxEvent {
+    Eof,
+    ControlHandled,
+    Data(usize),
 }
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -831,66 +1061,160 @@ fn send_ktls_control_record(
 }
 
 #[cfg(target_os = "linux")]
+fn poll_ktls_read(
+    stream: &TcpStream,
+    shared: &std::sync::Mutex<KtlsShared>,
+    prefix: &mut Vec<u8>,
+    prefix_offset: &mut usize,
+    peer_closed: &mut bool,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    use std::os::fd::AsRawFd;
+    use tokio::io::Interest;
+
+    if *prefix_offset < prefix.len() {
+        let remaining = &prefix[*prefix_offset..];
+        let to_copy = remaining.len().min(buf.remaining());
+        buf.put_slice(&remaining[..to_copy]);
+        *prefix_offset += to_copy;
+        if *prefix_offset == prefix.len() {
+            *prefix = Vec::new();
+            *prefix_offset = 0;
+        }
+        return Poll::Ready(Ok(()));
+    }
+    if *peer_closed || buf.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+
+    loop {
+        match stream.poll_read_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let fd = stream.as_raw_fd();
+        let unfilled = buf.initialize_unfilled();
+        match stream.try_io(Interest::READABLE, || recv_ktls_record(fd, unfilled)) {
+            Ok((0, _)) => {
+                *peer_closed = true;
+                return Poll::Ready(Ok(()));
+            }
+            Ok((n, TLS_RECORD_TYPE_DATA)) => {
+                buf.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            Ok((n, record_type)) => {
+                let mut ctrl = [0u8; 64];
+                let copy_len = n.min(ctrl.len());
+                ctrl[..copy_len].copy_from_slice(&unfilled[..copy_len]);
+                let is_eof = shared
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .handle_control_record(fd, record_type, &ctrl[..copy_len])?;
+                if is_eof {
+                    *peer_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Poll::Ready(Err(err)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_ktls_write(
+    stream: &TcpStream,
+    shared: &std::sync::Mutex<KtlsShared>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        match stream.poll_write_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        match stream.try_write(buf) {
+            Ok(n) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .check_and_account_tx(n)?;
+                return Poll::Ready(Ok(n));
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Poll::Ready(Err(err)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_ktls_write_vectored(
+    stream: &TcpStream,
+    shared: &std::sync::Mutex<KtlsShared>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    loop {
+        match stream.poll_write_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        match stream.try_write_vectored(bufs) {
+            Ok(n) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .check_and_account_tx(n)?;
+                return Poll::Ready(Ok(n));
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Poll::Ready(Err(err)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_ktls_shutdown(stream: &TcpStream) -> Poll<io::Result<()>> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    // 尽力发送 TLS close_notify 告警再半关闭 TCP 写方向，与标准 TLS 语义一致。
+    let _ = send_ktls_control_record(fd, TLS_RECORD_TYPE_ALERT, &[1, TLS_ALERT_CLOSE_NOTIFY]);
+    // SAFETY: `fd` 为当前有效 TCP 套接字。
+    let rc = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+    if rc == 0 {
+        Poll::Ready(Ok(()))
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOTCONN) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(err))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl AsyncRead for KtlsStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        use std::os::fd::AsRawFd;
-        use tokio::io::Interest;
-
         let this = self.get_mut();
-        if this.prefix_offset < this.prefix.len() {
-            let remaining = &this.prefix[this.prefix_offset..];
-            let to_copy = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..to_copy]);
-            this.prefix_offset += to_copy;
-            if this.prefix_offset == this.prefix.len() {
-                this.prefix = Vec::new();
-                this.prefix_offset = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        if this.peer_closed || buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            match this.stream.poll_read_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(())) => {}
-            }
-            let fd = this.stream.as_raw_fd();
-            let unfilled = buf.initialize_unfilled();
-            match this
-                .stream
-                .try_io(Interest::READABLE, || recv_ktls_record(fd, unfilled))
-            {
-                Ok((0, _)) => {
-                    this.peer_closed = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Ok((n, TLS_RECORD_TYPE_DATA)) => {
-                    buf.advance(n);
-                    return Poll::Ready(Ok(()));
-                }
-                Ok((n, record_type)) => {
-                    // 把控制消息载荷复制到小栈缓冲，避免脏字节留在调用方缓冲区。
-                    let mut ctrl = [0u8; 64];
-                    let copy_len = n.min(ctrl.len());
-                    ctrl[..copy_len].copy_from_slice(&unfilled[..copy_len]);
-                    match this.handle_control_record(record_type, &ctrl[..copy_len]) {
-                        Ok(true) => return Poll::Ready(Ok(())),
-                        Ok(false) => continue,
-                        Err(err) => return Poll::Ready(Err(err)),
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
+        poll_ktls_read(
+            &this.stream,
+            &this.shared,
+            &mut this.prefix,
+            &mut this.prefix_offset,
+            &mut this.peer_closed,
+            cx,
+            buf,
+        )
     }
 }
 
@@ -902,15 +1226,7 @@ impl AsyncWrite for KtlsStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.stream).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                if let Err(err) = this.check_and_account_tx(n) {
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Ok(n))
-            }
-            other => other,
-        }
+        poll_ktls_write(&this.stream, &this.shared, cx, buf)
     }
 
     fn poll_write_vectored(
@@ -919,35 +1235,72 @@ impl AsyncWrite for KtlsStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.stream).poll_write_vectored(cx, bufs) {
-            Poll::Ready(Ok(n)) => {
-                if let Err(err) = this.check_and_account_tx(n) {
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Ok(n))
-            }
-            other => other,
-        }
+        poll_ktls_write_vectored(&this.stream, &this.shared, cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
+        true
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        use std::os::fd::AsRawFd;
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_ktls_shutdown(&self.get_mut().stream)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncRead for KtlsReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // 尽力发送 TLS close_notify 告警再关闭写半部，与标准 TLS 语义一致。
-        let _ = send_ktls_control_record(
-            this.stream.as_raw_fd(),
-            TLS_RECORD_TYPE_ALERT,
-            &[1, TLS_ALERT_CLOSE_NOTIFY],
-        );
-        Pin::new(&mut this.stream).poll_shutdown(cx)
+        poll_ktls_read(
+            &this.stream,
+            &this.shared,
+            &mut this.prefix,
+            &mut this.prefix_offset,
+            &mut this.peer_closed,
+            cx,
+            buf,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncWrite for KtlsWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        poll_ktls_write(&this.stream, &this.shared, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        poll_ktls_write_vectored(&this.stream, &this.shared, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_ktls_shutdown(&self.get_mut().stream)
     }
 }
 

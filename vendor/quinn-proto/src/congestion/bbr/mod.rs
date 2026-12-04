@@ -266,7 +266,7 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let bdp = self.min_rtt.as_micros().saturating_mul(u128::from(bw));
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -287,6 +287,11 @@ impl Bbr {
     fn calculate_pacing_rate(&mut self) {
         let bw = self.max_bandwidth.get_estimate();
         if bw == 0 {
+            if self.pacing_rate == 0 && !self.min_rtt.is_zero() {
+                let initial_burst = (self.init_cwnd as f64 * self.high_gain as f64) as u64;
+                self.pacing_rate =
+                    BandwidthEstimation::bw_from_delta(initial_burst, self.min_rtt).unwrap_or(0);
+            }
             return;
         }
         let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
@@ -295,11 +300,11 @@ impl Bbr {
             return;
         }
 
-        // Pace at the rate of initial_window / RTT as soon as RTT measurements are
-        // available.
-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
+        // Pace at high_gain * initial_window / RTT as soon as RTT measurements are available.
+        if self.pacing_rate == 0 && !self.min_rtt.is_zero() {
+            let initial_burst = (self.init_cwnd as f64 * self.high_gain as f64) as u64;
             self.pacing_rate =
-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
+                BandwidthEstimation::bw_from_delta(initial_burst, self.min_rtt).unwrap_or(0);
             return;
         }
 
@@ -327,7 +332,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
@@ -411,7 +416,10 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        if self.min_rtt.is_zero() || self.min_rtt > rtt.min() {
+            self.min_rtt = rtt.min();
+            self.probe_rtt_last_started_at = Some(now);
+        } else if self.is_min_rtt_expired(now, app_limited) {
             self.min_rtt = rtt.min();
         }
     }
@@ -430,7 +438,8 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
+        self.max_bandwidth
+            .end_acks(now, self.min_rtt, self.round_count, app_limited);
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -492,6 +501,10 @@ impl Controller for Bbr {
             return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
+    }
+
+    fn pacing_rate(&self) -> Option<u64> {
+        (self.pacing_rate > 0).then_some(self.pacing_rate)
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -587,7 +600,7 @@ impl BbrConfig {
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
-            initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            initial_window: K_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
             profile: BbrProfile::Standard,
         }
     }
@@ -703,8 +716,100 @@ const K_PACING_GAIN_AGGRESSIVE: [f32; 8] = [1.50, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0,
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 
-// Do not allow initial congestion window to be greater than 200 packets.
-const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
+// Initial congestion window of 32 packets (~38 KiB), matching Chromium QUIC / quic-go
+// BBR defaults and preventing 200-packet startup bursts from overflowing low-RTT links.
+const K_INITIAL_CONGESTION_WINDOW: u64 = 32;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_acks_estimate_true_delivery_rate_and_wire_pacing() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let mut rtt = RttEstimator::new(Duration::from_millis(1));
+        rtt.update(Duration::ZERO, Duration::from_millis(1));
+
+        let t0 = Instant::now();
+        // Baseline ACK initializes sampling window.
+        bbr.on_sent(t0, 1452, 1);
+        bbr.on_ack(t0 + Duration::from_millis(1), t0, 1452, false, &rtt);
+        bbr.on_end_acks(t0 + Duration::from_millis(1), 0, false, Some(1));
+
+        // Simulate quic-go delayed/batched ACK: 40 packets (58,080 B) delivered in 1 ms -> ~58 MB/s.
+        let t_ack = t0 + Duration::from_millis(2);
+        let sent_base = t0 + Duration::from_millis(1);
+        for i in 0..40u64 {
+            let sent = sent_base + Duration::from_micros(i * 25);
+            bbr.on_sent(sent, 1452, 2 + i);
+            bbr.on_ack(t_ack, sent, 1452, false, &rtt);
+        }
+        bbr.on_end_acks(t_ack, 0, false, Some(41));
+
+        let est = bbr.max_bandwidth.get_estimate();
+        assert!(
+            (45_000_000..=70_000_000).contains(&est),
+            "expected ~58 MB/s from 40-pkt batched ACK, got {est}"
+        );
+        let pace = bbr.pacing_rate().expect("BBR must expose pacing_rate()");
+        assert!(pace >= est, "startup pacing_rate {pace} should reflect bw {est}");
+    }
+
+    #[test]
+    fn compressed_acks_do_not_spike_and_stale_peak_decays() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let mut rtt = RttEstimator::new(Duration::from_millis(2));
+        rtt.update(Duration::ZERO, Duration::from_millis(2));
+
+        let t0 = Instant::now();
+        bbr.on_sent(t0, 1452, 1);
+        bbr.on_ack(t0 + Duration::from_millis(2), t0, 1452, false, &rtt);
+        bbr.on_end_acks(t0 + Duration::from_millis(2), 0, false, Some(1));
+
+        // Two ACKs arriving 20us apart (ACK compression) must be accumulated rather than spiking.
+        let t1 = t0 + Duration::from_millis(4);
+        bbr.on_sent(t0 + Duration::from_millis(2), 1452 * 20, 20);
+        bbr.on_ack(t1, t0 + Duration::from_millis(2), 1452 * 20, false, &rtt);
+        bbr.on_end_acks(t1, 0, false, Some(20));
+        let peak = bbr.max_bandwidth.get_estimate();
+        assert!(peak < 25_000_000, "initial sample should stay realistic, got {peak}");
+
+        // Back-to-back compressed ACK 20us later must NOT produce a 100 MB/s+ spike.
+        let t_comp = t1 + Duration::from_micros(20);
+        bbr.on_sent(t0 + Duration::from_millis(2) + Duration::from_micros(20), 1452 * 10, 30);
+        bbr.on_ack(
+            t_comp,
+            t0 + Duration::from_millis(2) + Duration::from_micros(20),
+            1452 * 10,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(t_comp, 0, false, Some(30));
+        assert_eq!(
+            bbr.max_bandwidth.get_estimate(),
+            peak,
+            "compressed 20us ACK must not spike bandwidth"
+        );
+
+        // Feed 12 rounds of lower bandwidth (~2 MB/s) so the 10-round MinMax window decays.
+        let mut t = t1;
+        let mut pn = 30u64;
+        for round in 1..=12u64 {
+            t += Duration::from_millis(5);
+            pn += 1;
+            let sent = t - Duration::from_millis(2);
+            bbr.on_sent(sent, 10_000, pn);
+            bbr.on_ack(t, sent, 10_000, false, &rtt);
+            bbr.on_end_acks(t, 0, false, Some(pn));
+            let _ = round;
+        }
+        assert!(
+            bbr.max_bandwidth.get_estimate() < peak / 2,
+            "MinMax filter should decay stale peak {peak}, still {}",
+            bbr.max_bandwidth.get_estimate()
+        );
+    }
+}

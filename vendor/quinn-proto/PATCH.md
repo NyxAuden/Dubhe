@@ -12,3 +12,12 @@ Cubic / BBR / NewReno behavior:
    When `None`, original `Pacer` behavior is completely unchanged.
 3. `BbrProfile` (`Conservative`, `Standard`, `Aggressive`) and `BbrConfig::profile(&mut self, BbrProfile)`:
    optional BBR gain profile selection (`Standard` preserves exact upstream gains).
+4. `Bbr` delivery-rate & pacing fixes:
+   - Wire `Bbr::pacing_rate(&self) -> Option<u64>` into `Controller::pacing_rate()` so `Pacer`
+     honors BBR's `pacing_gain` (Drain / Cruise / Probe) instead of pacing at `cwnd * 1.25 / srtt`.
+   - Fix `BandwidthEstimation` to measure delivery rate per ACK sampling window (`end_acks`) rather
+     than per-packet `now - prev_acked_time`, preventing 40x underestimation on batched ACKs
+     (`quic-go`), ACK-compression spikes, and locked `MinMax` peaks that never decayed.
+   - Fix Startup `self.cwnd < target_window` comparison (was comparing `self.cwnd_gain`), initialize
+     `min_rtt` and `probe_rtt_last_started_at` on the first RTT sample (preventing an immediate
+     200ms `ProbeRtt` stall on connection start), and default `BbrConfig::initial_window` to 32 packets (~38 KiB).

@@ -23,6 +23,9 @@ use crate::{
     telemetry::{Counted, Gauge, Stats},
 };
 
+#[cfg(target_os = "linux")]
+mod splice;
+
 /// XHTTP 各会话认证前排队负载的进程级共享预算名称。
 pub const XHTTP_BYTES_BUDGET: &str = "xhttp_bytes";
 
@@ -668,7 +671,7 @@ impl Context {
                 let stream =
                     dial_addresses_with_bind(&addresses, attempt, selected.direct_bind).await?;
                 let local = stream.local_addr().ok();
-                Upstream::new(Box::new(stream), local)
+                Upstream::new_direct_tcp(stream, local)
             }
             None => {
                 self.connect_selected(selected.proxy.as_deref(), dial)
@@ -697,7 +700,7 @@ impl Context {
                     let addresses = self.dns.resolve(target).await?;
                     let stream = dial_addresses(&addresses, attempt).await?;
                     let local = stream.local_addr().ok();
-                    Ok(Upstream::new(Box::new(stream), local))
+                    Ok(Upstream::new_direct_tcp(stream, local))
                 }
                 Some(proxy) => proxy.driver.connect_tcp(self, proxy, target).await,
             }
@@ -1302,11 +1305,81 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + ?Sized> AsyncStream for T
 
 pub(crate) type UpstreamStream = Box<dyn AsyncStream>;
 
+enum UpstreamIo {
+    DirectTcp(TcpStream),
+    Boxed(UpstreamStream),
+}
+
+impl AsyncRead for UpstreamIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::DirectTcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Boxed(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::DirectTcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Boxed(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::DirectTcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Boxed(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::DirectTcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Boxed(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::DirectTcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Boxed(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::DirectTcp(stream) => stream.is_write_vectored(),
+            Self::Boxed(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
 /// 统一出站流：直连 TCP，或到上游代理的 TLS。
 ///
 /// 保留 TCP 层本地地址供 SOCKS5 应答使用；TLS 不改变该地址。
+/// 直连 TCP 保持未装箱的 [`TcpStream`]，既免一次堆分配，也让 Linux kTLS 入站能直接走 `splice(2)`。
 pub struct Upstream {
-    inner: UpstreamStream,
+    inner: UpstreamIo,
     local_addr: Option<std::net::SocketAddr>,
     /// 管理接口的连接句柄；丢弃时自动从注册表注销。
     session: Option<Arc<Connection>>,
@@ -1324,7 +1397,18 @@ impl std::fmt::Debug for Upstream {
 impl Upstream {
     pub(crate) fn new(inner: UpstreamStream, local_addr: Option<std::net::SocketAddr>) -> Self {
         Self {
-            inner,
+            inner: UpstreamIo::Boxed(inner),
+            local_addr,
+            session: None,
+        }
+    }
+
+    pub(crate) fn new_direct_tcp(
+        stream: TcpStream,
+        local_addr: Option<std::net::SocketAddr>,
+    ) -> Self {
+        Self {
+            inner: UpstreamIo::DirectTcp(stream),
             local_addr,
             session: None,
         }
@@ -1353,7 +1437,23 @@ impl Upstream {
         Option<std::net::SocketAddr>,
         Option<Arc<Connection>>,
     ) {
-        (self.inner, self.local_addr, self.session)
+        let boxed = match self.inner {
+            UpstreamIo::DirectTcp(stream) => Box::new(stream) as UpstreamStream,
+            UpstreamIo::Boxed(stream) => stream,
+        };
+        (boxed, self.local_addr, self.session)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_into_direct_tcp(self) -> Result<(TcpStream, Option<Arc<Connection>>), Self> {
+        match self.inner {
+            UpstreamIo::DirectTcp(stream) => Ok((stream, self.session)),
+            UpstreamIo::Boxed(boxed) => Err(Self {
+                inner: UpstreamIo::Boxed(boxed),
+                local_addr: self.local_addr,
+                session: self.session,
+            }),
+        }
     }
 
     /// 用包装后的流重建 `Upstream`，保留本地地址与管理接口句柄。
@@ -1363,7 +1463,7 @@ impl Upstream {
         session: Option<Arc<Connection>>,
     ) -> Self {
         Self {
-            inner,
+            inner: UpstreamIo::Boxed(inner),
             local_addr,
             session,
         }
@@ -1797,6 +1897,99 @@ fn relay_blocks() -> (usize, usize) {
         relay_block_override(RelaySide::Uplink),
         relay_block_override(RelaySide::Downlink),
     )
+}
+
+/// 服务端原始 TLS 流与出站的中继入口：
+///
+/// 在 Linux 上若入站为 kTLS 且出站为直连 TCP，自动走内核 `splice(2)` 零拷贝转发；
+/// 其余场景透明回落至标准用户态 [`relay`]。
+#[cfg_attr(not(feature = "trojan"), allow(dead_code))]
+pub(crate) async fn relay_server_tls(
+    stream: crate::tls::ServerTlsStream,
+    prefix: Vec<u8>,
+    target: Upstream,
+    stats: Arc<Stats>,
+    user: Option<Arc<crate::telemetry::UserCounters>>,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (stream, target) = match stream {
+        crate::tls::ServerTlsStream::Ktls(ktls) => match target.try_into_direct_tcp() {
+            Ok((tcp, session)) => {
+                return splice::relay_ktls_tcp(ktls, prefix, tcp, session, stats, user).await;
+            }
+            Err(target) => (crate::tls::ServerTlsStream::Ktls(ktls), target),
+        },
+        userspace => (userspace, target),
+    };
+
+    match user {
+        Some(counters) => {
+            struct DirectUserCounted<S> {
+                inner: S,
+                counters: Arc<crate::telemetry::UserCounters>,
+            }
+            impl<S: AsyncRead + Unpin> AsyncRead for DirectUserCounted<S> {
+                fn poll_read(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> std::task::Poll<io::Result<()>> {
+                    let before = buf.filled().len();
+                    let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+                    if let std::task::Poll::Ready(Ok(())) = &res {
+                        self.counters.add(true, buf.filled().len() - before);
+                    }
+                    res
+                }
+            }
+            impl<S: AsyncWrite + Unpin> AsyncWrite for DirectUserCounted<S> {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<io::Result<usize>> {
+                    let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+                    if let std::task::Poll::Ready(Ok(n)) = &res {
+                        self.counters.add(false, *n);
+                    }
+                    res
+                }
+                fn poll_flush(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<io::Result<()>> {
+                    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<io::Result<()>> {
+                    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+                fn poll_write_vectored(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    bufs: &[io::IoSlice<'_>],
+                ) -> std::task::Poll<io::Result<usize>> {
+                    let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+                    if let std::task::Poll::Ready(Ok(n)) = &res {
+                        self.counters.add(false, *n);
+                    }
+                    res
+                }
+                fn is_write_vectored(&self) -> bool {
+                    self.inner.is_write_vectored()
+                }
+            }
+            // `prefix` 在嗅探后已归入用户上行计数，因此 `Prefixed` 包裹在 `DirectUserCounted` 外层避免重复计数。
+            let counted = DirectUserCounted {
+                inner: stream,
+                counters,
+            };
+            relay(crate::sniff::Prefixed::new(prefix, counted), target, stats).await
+        }
+        None => relay(crate::sniff::Prefixed::new(prefix, stream), target, stats).await,
+    }
 }
 
 /// 双向块大小不对称的中继：`uplink` 是 client→target，`downlink` 是 target→client。

@@ -51,6 +51,10 @@ pub fn decode_hex(value: &str) -> Option<Vec<u8>> {
 /// 合法最大 UDP 数据报负载对应的内核缓冲下限。
 const MIN_UDP_SOCKET_BUFFER: usize = 65507;
 
+/// QUIC 套接字推荐内核收发缓冲阶梯（4 MiB -> 2 MiB -> 1 MiB）。
+/// 尽力调大以吸收高吞吐 QUIC 突发窗口、避免 `UdpRcvbufErrors` 丢包；绝不缩小已有缓冲。
+const QUIC_UDP_SOCKET_BUFFER_STEPS: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+
 /// macOS 默认 UDP 发送缓冲（9216B）不足一个合法最大报文；只调大本内核持有
 /// 的 socket，不缩小平台已有缓冲，也不改动系统全局参数。
 pub fn prepare_udp_buffers(socket: &tokio::net::UdpSocket) -> std::io::Result<()> {
@@ -62,6 +66,32 @@ pub fn prepare_udp_buffers(socket: &tokio::net::UdpSocket) -> std::io::Result<()
         socket.set_recv_buffer_size(MIN_UDP_SOCKET_BUFFER)?;
     }
     Ok(())
+}
+
+/// 为 QUIC（Hysteria2 / TUIC）UDP 套接字按阶梯尽力放大内核收发缓冲。
+///
+/// Linux 默认 `rmem_default` 仅 208 KiB，高带宽 QUIC 多流下行极易触发内核接收队列溢出
+/// （`UdpRcvbufErrors`）；阶梯探测可在不同 `rmem_max`/`wmem_max` 环境下安全生效且永不失败启动。
+pub fn prepare_quic_udp_buffers<'a>(socket: impl Into<socket2::SockRef<'a>>) {
+    let sock = socket.into();
+    let current_recv = sock.recv_buffer_size().unwrap_or(0);
+    for &size in &QUIC_UDP_SOCKET_BUFFER_STEPS {
+        if current_recv >= size {
+            break;
+        }
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    let current_send = sock.send_buffer_size().unwrap_or(0);
+    for &size in &QUIC_UDP_SOCKET_BUFFER_STEPS {
+        if current_send >= size {
+            break;
+        }
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
 }
 
 /// 在缓冲区内查找 `\r\n\r\n`，返回结束位置（含分隔符）。

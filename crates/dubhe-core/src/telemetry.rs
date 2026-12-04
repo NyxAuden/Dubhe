@@ -530,6 +530,14 @@ impl Stats {
             self.rejected.fetch_add(count, Ordering::Relaxed);
         }
     }
+
+    /// 直接计入全局上行/下行字节数（供 Linux kTLS `splice(2)` 等旁路零拷贝中继使用）。
+    pub fn add_bytes(&self, uplink: bool, bytes: usize) {
+        if bytes > 0 {
+            let counter = if uplink { &self.uplink } else { &self.downlink };
+            counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -543,6 +551,13 @@ impl Drop for Guard {
 pub struct UserCounted<S> {
     inner: S,
     counters: Option<Arc<UserCounters>>,
+}
+
+impl<S> UserCounted<S> {
+    /// 拆出底层流与可选用户计数器，供零拷贝中继路径保留原始流类型同时维持用户计量。
+    pub fn into_parts(self) -> (S, Option<Arc<UserCounters>>) {
+        (self.inner, self.counters)
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for UserCounted<S> {

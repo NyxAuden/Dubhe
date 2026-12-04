@@ -208,6 +208,14 @@ impl FallbackController {
         }
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        match self {
+            Self::Cubic(c) => c.pacing_rate(),
+            Self::NewReno(c) => c.pacing_rate(),
+            Self::Bbr(c) => c.pacing_rate(),
+        }
+    }
+
     fn metrics(&self) -> ControllerMetrics {
         match self {
             Self::Cubic(c) => c.metrics(),
@@ -542,7 +550,7 @@ impl Controller for Brutal {
     fn pacing_rate(&self) -> Option<u64> {
         let rate = self.control.rate();
         if rate == 0 {
-            return None;
+            return self.fallback.pacing_rate();
         }
         Some(((rate as f64) / self.ack_rate()).max(1.0) as u64)
     }
@@ -772,5 +780,78 @@ mod tests {
             brutal.on_packet_lost(now, 1200);
         }
         assert_eq!(brutal.ack_rate(), MIN_ACK_RATE);
+    }
+
+    #[test]
+    fn bbr_batched_acks_estimate_true_rate_expose_pacing_and_decay() {
+        let control = BrutalControl::new();
+        let t0 = Instant::now();
+        let mut brutal = Brutal::with_options(
+            control,
+            FallbackCongestion::Bbr(BbrProfile::Standard),
+            false,
+            t0,
+            1452,
+        );
+        let rtt = RttEstimator::new(Duration::from_millis(1));
+
+        // 首个 ACK 建立采样窗口基线，且不得在建连首包立刻错误进入 ProbeRtt（否则窗口坍缩至 4*MTU）。
+        brutal.on_sent(t0, 1452, 1);
+        brutal.on_ack(t0 + Duration::from_millis(1), t0, 1452, false, &rtt);
+        brutal.on_end_acks(t0 + Duration::from_millis(1), 0, false, Some(1));
+        assert!(
+            brutal.window() >= 32 * 1200,
+            "首个 ACK 不得立刻触发 ProbeRtt 坍缩窗口: {}",
+            brutal.window()
+        );
+
+        // 模拟 quic-go 聚合 ACK：1 ms 内单帧确认 40 个 1452B 包（约 58 MB/s）。
+        let t_ack = t0 + Duration::from_millis(2);
+        let sent_base = t0 + Duration::from_millis(1);
+        for i in 0..40u64 {
+            let sent = sent_base + Duration::from_micros(i * 25);
+            brutal.on_sent(sent, 1452, 2 + i);
+            brutal.on_ack(t_ack, sent, 1452, false, &rtt);
+        }
+        brutal.on_end_acks(t_ack, 0, false, Some(41));
+
+        let pace = brutal
+            .pacing_rate()
+            .expect("BBR 回退控制器必须向 Pacer 暴露真实 pacing_rate");
+        // Startup 阶段 high_gain = 2.885，按 ~58 MB/s 推算 pacing_rate 应在合理区间。
+        assert!(
+            (45_000_000..=250_000_000).contains(&pace),
+            "40 包批量 ACK 后 BBR pacing_rate 失真: {pace}"
+        );
+
+        // 20us 紧邻的压缩 ACK 不得触发多 Gbps 尖峰。
+        let t_comp = t_ack + Duration::from_micros(20);
+        brutal.on_sent(sent_base + Duration::from_millis(1), 1452 * 10, 51);
+        brutal.on_ack(
+            t_comp,
+            sent_base + Duration::from_millis(1),
+            1452 * 10,
+            false,
+            &rtt,
+        );
+        brutal.on_end_acks(t_comp, 0, false, Some(51));
+        assert_eq!(brutal.pacing_rate(), Some(pace));
+
+        // 连续 15 轮低速样本（约 2 MB/s），验证 10 轮 MinMax 窗口能够自然回落。
+        let mut t = t_ack;
+        let mut pn = 51u64;
+        for _ in 0..15 {
+            t += Duration::from_millis(5);
+            pn += 1;
+            let sent = t - Duration::from_millis(2);
+            brutal.on_sent(sent, 10_000, pn);
+            brutal.on_ack(t, sent, 10_000, false, &rtt);
+            brutal.on_end_acks(t, 0, false, Some(pn));
+        }
+        let decayed = brutal.pacing_rate().unwrap_or(0);
+        assert!(
+            decayed < pace / 2,
+            "10 轮后陈旧峰值应回落: peak={pace}, decayed={decayed}"
+        );
     }
 }

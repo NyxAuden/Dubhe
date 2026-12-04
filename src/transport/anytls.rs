@@ -185,8 +185,10 @@ pub(crate) async fn serve(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"))??;
     drop(handshake);
-    session(
-        accepted,
+    let (read, write) = accepted.into_split();
+    session_split(
+        read,
+        write,
         &prepared.tag,
         &ctx,
         &prepared.scheme,
@@ -238,8 +240,9 @@ fn authenticate<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn session<S>(
-    io: S,
+async fn session_split<R, W>(
+    read: R,
+    mut write: W,
     tag: &str,
     ctx: &Arc<Context>,
     scheme: &super::anytls_padding::Scheme,
@@ -249,9 +252,9 @@ async fn session<S>(
     force: CancellationToken,
 ) -> io::Result<()>
 where
-    S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (read, mut write) = tokio::io::split(io);
     let mut read = BufReader::with_capacity(32 * 1024, read);
     let (frames, mut outgoing) = mpsc::channel(64);
     let writer = ctx.children.spawn(async move {
@@ -288,18 +291,21 @@ where
 /// 不设上限时一个快消费者会把所有排队帧合成一次巨大的写；`MAX_BATCH` 保证
 /// 公平性，并让控制帧在有限个数据帧之后就能出队。
 const MAX_WRITE_BATCH: usize = 16;
+/// 上下行 `BytesMut` 分片池默认块大小（128 KiB），使每帧编码/解码免于逐帧堆分配。
+const FRAME_SLAB_SIZE: usize = 128 * 1024;
 
 enum Outgoing {
-    Frame(Vec<u8>),
+    Frame(bytes::Bytes),
     Flush(oneshot::Sender<()>),
 }
 
-/// TCP 下行只在会话队列给出空位后复制调用方切片，Pending 不持有其数据。
+/// TCP 下行只在会话队列给出空位后切片写入共享 `BytesMut` 池，避免逐帧 `Vec` 分配。
 struct PshWriter {
     id: u32,
     tx: PollSender<Outgoing>,
     ack: Option<oneshot::Receiver<()>>,
     on_fin: Option<CancellationToken>,
+    slab: bytes::BytesMut,
     fin: bool,
     dirty: bool,
 }
@@ -315,6 +321,7 @@ impl PshWriter {
             tx: PollSender::new(tx),
             ack: None,
             on_fin: Some(on_fin),
+            slab: bytes::BytesMut::with_capacity(FRAME_SLAB_SIZE),
             fin: false,
             dirty: false,
         }
@@ -324,6 +331,18 @@ impl PshWriter {
     }
     fn send(&mut self, item: Outgoing) -> io::Result<()> {
         self.tx.send_item(item).map_err(|_| writer_closed())
+    }
+    fn encode_psh(&mut self, payload: &[u8]) -> bytes::Bytes {
+        use bytes::BufMut as _;
+        let total = FRAME_OVERHEAD + payload.len();
+        if self.slab.capacity() < total {
+            self.slab = bytes::BytesMut::with_capacity(total.max(FRAME_SLAB_SIZE));
+        }
+        self.slab.put_u8(COMMAND_PSH);
+        self.slab.put_u32(self.id);
+        self.slab.put_u16(payload.len() as u16);
+        self.slab.put_slice(payload);
+        self.slab.split().freeze()
     }
 }
 
@@ -344,8 +363,8 @@ impl AsyncWrite for PshWriter {
         }
         ready!(self.reserve(cx))?;
         let n = bytes.len().min(MAX_PSH);
-        let id = self.id;
-        self.send(control(COMMAND_PSH, id, &bytes[..n]))?;
+        let frame = self.encode_psh(&bytes[..n]);
+        self.send(Outgoing::Frame(frame))?;
         self.dirty = true;
         Poll::Ready(Ok(n))
     }
@@ -463,6 +482,7 @@ where
 {
     let mut streams: HashMap<u32, StreamHandle> = HashMap::new();
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut rx_slab = bytes::BytesMut::with_capacity(FRAME_SLAB_SIZE);
     let mut settings_received = false;
     let mut peer_version = 0u32;
     let frame_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
@@ -587,12 +607,16 @@ where
                 if length == 0 {
                     continue;
                 }
-                let mut payload = vec![0u8; length];
-                tokio::time::timeout(frame_timeout, read.read_exact(&mut payload))
+                if rx_slab.capacity() < length {
+                    rx_slab = bytes::BytesMut::with_capacity(length.max(FRAME_SLAB_SIZE));
+                }
+                rx_slab.resize(length, 0);
+                tokio::time::timeout(frame_timeout, read.read_exact(&mut rx_slab[..length]))
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
                     })??;
+                let payload = rx_slab.split().freeze();
                 if let Some(sender) = streams.get(&id).map(|handle| handle.data.clone())
                     && sender.send(payload).await.is_err()
                 {
@@ -675,7 +699,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream(
     id: u32,
-    incoming: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Receiver<bytes::Bytes>,
     frames: mpsc::Sender<Outgoing>,
     tag: String,
     ctx: Arc<Context>,
@@ -855,7 +879,7 @@ impl Drop for Bridge {
 
 /// `COMMAND_SERVER_SETTINGS` 与其它控制帧共用的 7 字节头编码。
 fn control(command: u8, id: u32, payload: &[u8]) -> Outgoing {
-    Outgoing::Frame(encode(command, id, payload))
+    Outgoing::Frame(bytes::Bytes::from(encode(command, id, payload)))
 }
 
 fn encode(command: u8, id: u32, payload: &[u8]) -> Vec<u8> {
@@ -973,23 +997,25 @@ fn invalid_target() -> io::Error {
 /// 上游收到对端 FIN 后走 `closeByPeer`：整条流立即关闭且不再回送 FIN。
 /// 取消令牌同时用于终止桥接、释放上游连接，并避免迟到的 FIN 误关复用流 ID 的新流。
 struct StreamHandle {
-    data: mpsc::Sender<Vec<u8>>,
+    data: mpsc::Sender<bytes::Bytes>,
     peer_closed: CancellationToken,
 }
 
-/// 按需从 PSH 通道取字节，供目标地址解析使用；解析完成后的剩余字节交给桥接任务。
+/// 按需从 PSH 通道取字节，供目标地址解析使用；解析完成后的剩余字节直接经 `AsyncRead` 零拷贝交付。
 struct Incoming {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<bytes::Bytes>,
     buffer: Vec<u8>,
     offset: usize,
+    current: bytes::Bytes,
 }
 
 impl Incoming {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    fn new(rx: mpsc::Receiver<bytes::Bytes>) -> Self {
         Self {
             rx,
             buffer: Vec::new(),
             offset: 0,
+            current: bytes::Bytes::new(),
         }
     }
 
@@ -1028,13 +1054,17 @@ impl Incoming {
     }
 
     fn take_rest(&mut self) -> Vec<u8> {
-        let rest = self.buffer[self.offset..].to_vec();
+        let mut rest = self.buffer[self.offset..].to_vec();
         self.buffer.clear();
         self.offset = 0;
+        if !self.current.is_empty() {
+            rest.extend_from_slice(&self.current);
+            self.current = bytes::Bytes::new();
+        }
         rest
     }
 
-    async fn recv(&mut self) -> Option<Vec<u8>> {
+    async fn recv(&mut self) -> Option<bytes::Bytes> {
         self.rx.recv().await
     }
 }
@@ -1045,6 +1075,7 @@ impl AsyncRead for Incoming {
         cx: &mut TaskContext<'_>,
         out: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        use bytes::Buf as _;
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -1059,18 +1090,24 @@ impl AsyncRead for Incoming {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if !self.current.is_empty() {
+                let count = out.remaining().min(self.current.len());
+                out.put_slice(&self.current[..count]);
+                self.current.advance(count);
+                return Poll::Ready(Ok(()));
+            }
             match self.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(chunk)) => {
+                Poll::Ready(Some(mut chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     let count = out.remaining().min(chunk.len());
                     out.put_slice(&chunk[..count]);
-                    if count < chunk.len() {
-                        self.buffer = chunk;
-                        self.offset = count;
+                    chunk.advance(count);
+                    if !chunk.is_empty() {
+                        self.current = chunk;
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -1212,7 +1249,9 @@ mod tests {
             })
             .collect();
         for frame in &frames {
-            tx.send(Outgoing::Frame(frame.clone())).await.unwrap();
+            tx.send(Outgoing::Frame(bytes::Bytes::from(frame.clone())))
+                .await
+                .unwrap();
         }
         drop(tx);
 
@@ -1287,7 +1326,7 @@ mod tests {
 
     async fn parse_target(bytes: Vec<u8>) -> io::Result<Target> {
         let (sender, receiver) = mpsc::channel(1);
-        sender.send(bytes).await.unwrap();
+        sender.send(bytes::Bytes::from(bytes)).await.unwrap();
         drop(sender);
         let mut incoming = Incoming::new(receiver);
         read_target(&mut incoming).await

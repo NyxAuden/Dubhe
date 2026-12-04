@@ -1117,11 +1117,23 @@ impl TcpHandler for TrojanTcpHandler {
                     drop(conn.handshake);
                     match request.command {
                         Command::Connect => {
-                            serve_trojan_connect(stream, &self.tag, conn.ctx, &request).await
+                            // 认证成功后立即剥离 Recording，释放回放缓冲并允许 Linux kTLS + 直连走 splice(2)。
+                            serve_trojan_connect_tls(
+                                stream.into_inner(),
+                                &self.tag,
+                                conn.ctx,
+                                &request,
+                            )
+                            .await
                         }
                         Command::UdpAssociate => {
-                            udp::trojan(stream, conn.ctx, self.tag.clone(), request.user.as_deref())
-                                .await
+                            udp::trojan(
+                                stream.into_inner(),
+                                conn.ctx,
+                                self.tag.clone(),
+                                request.user.as_deref(),
+                            )
+                            .await
                         }
                         Command::Bind => Err(io::Error::new(
                             io::ErrorKind::Unsupported,

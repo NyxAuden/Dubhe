@@ -29,6 +29,8 @@ use super::tuic::{
 
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const DATAGRAM_BUFFER: usize = 1 << 20;
+const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests;
@@ -152,6 +154,8 @@ impl ClientPrepared {
         let mut transport = quinn::TransportConfig::default();
         algorithm.apply(&mut transport);
         transport.keep_alive_interval(Some(KEEP_ALIVE));
+        transport.stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW));
+        transport.receive_window(quinn::VarInt::from_u32(CONNECTION_RECEIVE_WINDOW));
         transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
         transport.datagram_send_buffer_size(DATAGRAM_BUFFER);
         quic.transport_config(Arc::new(transport));
@@ -276,8 +280,17 @@ impl ClientPrepared {
         if let Some(endpoint) = slot {
             return Ok(endpoint.clone());
         }
-        let bind = if ipv4 { "0.0.0.0:0" } else { "[::]:0" };
-        let mut endpoint = Endpoint::client(bind.parse().expect("固定通配地址"))?;
+        let bind: std::net::SocketAddr = if ipv4 { "0.0.0.0:0" } else { "[::]:0" }
+            .parse()
+            .expect("固定通配地址");
+        let socket = std::net::UdpSocket::bind(bind)?;
+        crate::util::prepare_quic_udp_buffers(&socket);
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         endpoint.set_default_client_config(self.quic.clone());
         let endpoint = Arc::new(CachedEndpoint(endpoint));
         *slot = Some(endpoint.clone());
