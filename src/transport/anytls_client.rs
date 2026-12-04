@@ -199,22 +199,18 @@ impl<S: AsyncRead + Unpin> ClientStream<S> {
             self.payload_offset = 0;
             let payload = std::mem::take(&mut self.payload);
             match command {
-                COMMAND_PSH if id == STREAM_ID => {
-                    if !payload.is_empty() {
-                        self.buffer = payload;
-                        self.offset = 0;
-                        return Poll::Ready(Ok(true));
-                    }
+                COMMAND_PSH if id == STREAM_ID && !payload.is_empty() => {
+                    self.buffer = payload;
+                    self.offset = 0;
+                    return Poll::Ready(Ok(true));
                 }
-                COMMAND_SYNACK if id == STREAM_ID => {
-                    if !payload.is_empty() {
-                        // 对端文本不受信，不直接进入终端；只暴露固定拒绝类别。
-                        self.failure = Some(io::ErrorKind::ConnectionRefused);
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::ConnectionRefused,
-                            "AnyTLS 目标连接被拒绝",
-                        )));
-                    }
+                COMMAND_SYNACK if id == STREAM_ID && !payload.is_empty() => {
+                    // 对端文本不受信，不直接进入终端；只暴露固定拒绝类别。
+                    self.failure = Some(io::ErrorKind::ConnectionRefused);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "AnyTLS 目标连接被拒绝",
+                    )));
                 }
                 COMMAND_FIN if id == STREAM_ID => {
                     self.closed = true;

@@ -210,13 +210,10 @@ mod lease_tests {
             address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             no_port: true,
         };
-        let stream = super::dial_addresses_with_bind(
-            &[target_addr],
-            Duration::from_secs(2),
-            Some(bind),
-        )
-        .await
-        .unwrap();
+        let stream =
+            super::dial_addresses_with_bind(&[target_addr], Duration::from_secs(2), Some(bind))
+                .await
+                .unwrap();
         assert_eq!(stream.local_addr().unwrap().ip(), bind.address);
         let peer = accept.await.unwrap();
         assert_eq!(peer.ip(), bind.address);

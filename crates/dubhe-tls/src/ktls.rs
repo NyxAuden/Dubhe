@@ -367,7 +367,7 @@ impl AsyncWrite for ServerTlsStream {
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct ExtractedHandshake {
     pub(crate) tx: KtlsCryptoInfo,
     pub(crate) rx: KtlsCryptoInfo,
@@ -378,15 +378,28 @@ pub(crate) struct ExtractedHandshake {
     pub(crate) alpn: Option<Vec<u8>>,
 }
 
+/// 读取密码套件的 AEAD 单密钥保密记录上限（通过公开变体字段访问，不依赖 rustls 私有辅助方法）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn confidentiality_limit(suite: rustls::SupportedCipherSuite) -> u64 {
+    match suite {
+        rustls::SupportedCipherSuite::Tls13(inner) => inner.common.confidentiality_limit,
+        rustls::SupportedCipherSuite::Tls12(inner) => inner.common.confidentiality_limit,
+    }
+}
+
 /// 使用 `UnbufferedServerConnection` 执行服务端 TLS 握手，并在精确 TLS 记录边界提取
 /// kTLS 所需的对称密钥、序列号与已解密的粘包前置明文。
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) async fn handshake_unbuffered(
     stream: &mut TcpStream,
     config: Arc<ServerConfig>,
 ) -> io::Result<ExtractedHandshake> {
-    let mut conn = UnbufferedServerConnection::new(config)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("TLS 初始化失败: {err}")))?;
+    let mut conn = UnbufferedServerConnection::new(config).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TLS 初始化失败: {err}"),
+        )
+    })?;
     let mut incoming = vec![0u8; INITIAL_HANDSHAKE_BUF];
     let mut incoming_used = 0usize;
     let mut outgoing = Vec::with_capacity(4096);
@@ -550,15 +563,15 @@ pub(crate) async fn accept_tcp_with_fallback(
     ktls: KtlsOptions,
 ) -> io::Result<ServerTlsStream> {
     #[cfg(target_os = "linux")]
-    if ktls.enabled() {
-        if try_attach_tcp_ulp(&stream) {
-            return accept_linux_ktls(stream, config).await;
-        }
+    if ktls.enabled() && try_attach_tcp_ulp(&stream) {
+        return accept_linux_ktls(stream, config).await;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = ktls;
 
-    let accepted = tokio_rustls::TlsAcceptor::from(config).accept(stream).await?;
+    let accepted = tokio_rustls::TlsAcceptor::from(config)
+        .accept(stream)
+        .await?;
     Ok(ServerTlsStream::Userspace(Box::new(accepted)))
 }
 
@@ -606,11 +619,7 @@ async fn accept_linux_ktls(
     let fd = stream.as_raw_fd();
     install_ktls_direction(fd, TLS_TX, &extracted.tx)?;
     install_ktls_direction(fd, TLS_RX, &extracted.rx)?;
-    let confidentiality_limit = extracted
-        .kernel
-        .negotiated_cipher_suite()
-        .common()
-        .confidentiality_limit;
+    let confidentiality_limit = confidentiality_limit(extracted.kernel.negotiated_cipher_suite());
     Ok(ServerTlsStream::Ktls(KtlsStream {
         stream,
         kernel: extracted.kernel,
@@ -726,6 +735,16 @@ impl KtlsStream {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn linux_cmsg_len(len: u32) -> libc::socklen_t {
+    len
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+fn linux_cmsg_len(len: u32) -> libc::size_t {
+    len as libc::size_t
+}
+
 #[cfg(target_os = "linux")]
 fn recv_ktls_record(fd: std::os::fd::RawFd, dst: &mut [u8]) -> io::Result<(usize, u8)> {
     let mut iov = libc::iovec {
@@ -738,7 +757,7 @@ fn recv_ktls_record(fd: std::os::fd::RawFd, dst: &mut [u8]) -> io::Result<(usize
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_buf.len();
+    msg.msg_controllen = linux_cmsg_len(cmsg_buf.len() as u32);
 
     // SAFETY: `fd`、`iov`、`cmsg_buf` 指针及长度均有效。
     let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
@@ -772,21 +791,21 @@ fn send_ktls_control_record(
     payload: &[u8],
 ) -> io::Result<()> {
     let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
     };
     let mut cmsg_buf = [0u8; 64];
     // SAFETY: 全零初始化符合 POSIX `msghdr` 与 CMSG 宏前置条件。
     unsafe {
-        let cmsg_space = libc::CMSG_SPACE(std::mem::size_of::<u8>() as u32) as usize;
-        if cmsg_space > cmsg_buf.len() {
+        let cmsg_space = libc::CMSG_SPACE(1);
+        if (cmsg_space as usize) > cmsg_buf.len() {
             return Err(io::Error::other("kTLS 控制消息缓冲不足"));
         }
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space;
+        msg.msg_controllen = linux_cmsg_len(cmsg_space);
 
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         if cmsg.is_null() {
@@ -794,7 +813,7 @@ fn send_ktls_control_record(
         }
         (*cmsg).cmsg_level = SOL_TLS;
         (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u8>() as u32) as usize;
+        (*cmsg).cmsg_len = linux_cmsg_len(libc::CMSG_LEN(1));
         *libc::CMSG_DATA(cmsg) = record_type;
 
         let n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
@@ -1037,13 +1056,12 @@ mod tests {
         );
         let mut roots = RootCertStore::empty();
         roots.add(certified.cert.der().clone()).unwrap();
-        let mut client_cfg = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut client_cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         client_cfg.alpn_protocols = vec![b"h2".to_vec()];
         let connector = TlsConnector::from(Arc::new(client_cfg));
 
@@ -1056,7 +1074,11 @@ mod tests {
             let extracted = handshake_unbuffered(&mut tcp, cfg).await.unwrap();
             assert_eq!(extracted.sni.as_deref(), Some("localhost"));
             assert_eq!(extracted.alpn.as_deref(), Some(b"h2".as_slice()));
-            assert_eq!(extracted.kernel.protocol_version(), ProtocolVersion::TLSv1_3);
+            assert_eq!(
+                extracted.kernel.protocol_version(),
+                ProtocolVersion::TLSv1_3
+            );
+            assert!(confidentiality_limit(extracted.kernel.negotiated_cipher_suite()) > 0);
             extracted
         });
         let tcp = TcpStream::connect(addr).await.unwrap();

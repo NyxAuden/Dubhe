@@ -507,12 +507,7 @@ impl Stack {
         };
         let base_index = random_index();
         let mut peers = Vec::with_capacity(config.peers.len());
-        for (idx, (peer_cfg, endpoint)) in config
-            .peers
-            .iter()
-            .zip(peer_endpoints.into_iter())
-            .enumerate()
-        {
+        for (idx, (peer_cfg, endpoint)) in config.peers.iter().zip(peer_endpoints).enumerate() {
             let tunn = Tunn::new(
                 x25519::StaticSecret::from(config.private_key),
                 x25519::PublicKey::from(peer_cfg.public_key),

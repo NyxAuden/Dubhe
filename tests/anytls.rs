@@ -825,7 +825,10 @@ async fn upstream_eof_reclaims_stream_slots_and_sockets_without_client_fin() {
                 other => panic!("第 {stream_id} 条流收到意外帧: {other}"),
             }
         }
-        assert_eq!(payload, b"OK", "第 {stream_id} 条流载荷不匹配（可能被 MAX_STREAMS 拒流）");
+        assert_eq!(
+            payload, b"OK",
+            "第 {stream_id} 条流载荷不匹配（可能被 MAX_STREAMS 拒流）"
+        );
         // 注意：客户端刻意不回送 COMMAND_FIN，模拟 sing-box 与 Dubhe 客户端的真实线协议行为。
     }
 

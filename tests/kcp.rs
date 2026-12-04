@@ -439,10 +439,13 @@ impl Client {
                                         && ((entry.number.wrapping_sub(receiving_next) as i32) >= 0)
                                 });
                             }
-                            Segment::Cmd { conv, command, option, .. } if conv == self.conv => {
-                                if command == 2 || option & 1 == 1 {
-                                    terminated = true;
-                                }
+                            Segment::Cmd {
+                                conv,
+                                command,
+                                option,
+                                ..
+                            } if conv == self.conv && (command == 2 || option & 1 == 1) => {
+                                terminated = true;
                             }
                             _ => {}
                         }

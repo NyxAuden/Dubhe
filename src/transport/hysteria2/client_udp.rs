@@ -153,13 +153,8 @@ impl UdpSessionSender {
             .max_datagram_size()
             .unwrap_or(wire::UDP_MTU)
             .min(wire::UDP_MTU);
-        let fragments = wire::fragment_udp_message(
-            self.session_id,
-            packet_id,
-            &endpoint,
-            payload,
-            mtu,
-        )?;
+        let fragments =
+            wire::fragment_udp_message(self.session_id, packet_id, &endpoint, payload, mtu)?;
         for fragment in fragments {
             self.connection
                 .send_datagram_wait(fragment.into())

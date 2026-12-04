@@ -486,7 +486,9 @@ async fn malformed_truncated_records_and_handshake_cancellation_are_finite() {
 async fn read_ahead_fast_path_transfers_large_payload_and_forbids_read_direct() {
     let (sc, cc) = configs(&rustls::version::TLS13);
     let (client, server) = tokio::io::duplex(65536);
-    let payload: Vec<u8> = (0..262_144usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let payload: Vec<u8> = (0..262_144usize)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
     let expected = payload.clone();
     timeout(Duration::from_secs(5), async {
         let s = async {

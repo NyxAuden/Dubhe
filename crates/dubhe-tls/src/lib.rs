@@ -34,7 +34,9 @@ pub fn parse_certificate_sha256(raw: &str) -> Result<[u8; 32]> {
             count += 1;
         }
         if count != 32 {
-            return Err(anyhow!("certificate_sha256 必须为 32 字节（64 位十六进制）"));
+            return Err(anyhow!(
+                "certificate_sha256 必须为 32 字节（64 位十六进制）"
+            ));
         }
     } else {
         if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -188,7 +190,8 @@ struct CertificatePinMismatch;
 
 impl std::fmt::Display for CertificatePinMismatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("server certificate SHA-256 fingerprint does not match certificate_sha256")
+        formatter
+            .write_str("server certificate SHA-256 fingerprint does not match certificate_sha256")
     }
 }
 
@@ -211,13 +214,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
         now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         if let Some(inner) = &self.inner {
-            inner.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            )?;
+            inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
         }
         let digest: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
         let mut matched = false;
@@ -446,11 +443,7 @@ impl ServerTls {
         Self::new_with_ktls(loaded, alpn, KtlsOptions::default())
     }
 
-    pub fn new_with_ktls(
-        loaded: Arc<ServerConfig>,
-        alpn: Vec<Vec<u8>>,
-        ktls: KtlsOptions,
-    ) -> Self {
+    pub fn new_with_ktls(loaded: Arc<ServerConfig>, alpn: Vec<Vec<u8>>, ktls: KtlsOptions) -> Self {
         let alpn: Arc<[Vec<u8>]> = alpn.into();
         let config = apply_server_options(loaded, &alpn, ktls);
         Self {
@@ -511,8 +504,7 @@ fn apply_server_options(
 ) -> Arc<ServerConfig> {
     let needs_ktls_cfg = ktls.enabled();
     if loaded.alpn_protocols.as_slice() == alpn
-        && (!needs_ktls_cfg
-            || (loaded.enable_secret_extraction && loaded.send_tls13_tickets == 0))
+        && (!needs_ktls_cfg || (loaded.enable_secret_extraction && loaded.send_tls13_tickets == 0))
     {
         return loaded;
     }

@@ -222,9 +222,16 @@ mod tests {
         // quinn 0.11.19 同时提供 Cubic/NewReno/BBR；这里验证所有算法与 BBR 档位都能写入
         // TransportConfig，且三个 BBR 档位具备区分化的增益参数。
         use quinn_proto::congestion::BbrProfile;
-        assert!(BbrProfile::Conservative.probe_bw_cwnd_gain() < BbrProfile::Standard.probe_bw_cwnd_gain());
-        assert!(BbrProfile::Standard.probe_bw_cwnd_gain() < BbrProfile::Aggressive.probe_bw_cwnd_gain());
-        assert!(BbrProfile::Conservative.pacing_gains()[0] < BbrProfile::Standard.pacing_gains()[0]);
+        assert!(
+            BbrProfile::Conservative.probe_bw_cwnd_gain()
+                < BbrProfile::Standard.probe_bw_cwnd_gain()
+        );
+        assert!(
+            BbrProfile::Standard.probe_bw_cwnd_gain() < BbrProfile::Aggressive.probe_bw_cwnd_gain()
+        );
+        assert!(
+            BbrProfile::Conservative.pacing_gains()[0] < BbrProfile::Standard.pacing_gains()[0]
+        );
         assert!(BbrProfile::Standard.pacing_gains()[0] < BbrProfile::Aggressive.pacing_gains()[0]);
         for algorithm in [
             CongestionControl::Cubic,

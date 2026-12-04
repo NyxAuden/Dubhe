@@ -2179,7 +2179,9 @@ fn bbr_profile_and_ktls_security_fields_validate() {
     assert!(
         format!(
             "{:#}",
-            parse_value(&half_ktls).and_then(|c| c.validate()).unwrap_err()
+            parse_value(&half_ktls)
+                .and_then(|c| c.validate())
+                .unwrap_err()
         )
         .contains("kernel_tx")
     );
@@ -2190,7 +2192,9 @@ fn bbr_profile_and_ktls_security_fields_validate() {
     assert!(
         format!(
             "{:#}",
-            parse_value(&quic_ktls).and_then(|c| c.validate()).unwrap_err()
+            parse_value(&quic_ktls)
+                .and_then(|c| c.validate())
+                .unwrap_err()
         )
         .contains("kernel_tx")
     );

@@ -556,8 +556,7 @@ async fn read_loop(
                     && let Some(version) = text
                         .split('\n')
                         .filter_map(|line| line.split_once('='))
-                        .filter(|(key, _)| *key == "v")
-                        .next_back()
+                        .rfind(|(key, _)| *key == "v")
                         .and_then(|(_, v)| v.parse::<u32>().ok())
                         .filter(|v| *v > 0)
                 {

@@ -568,8 +568,8 @@ impl Config {
                         !is_udp_or_quic,
                         "inbounds[{index}].security: kernel_tx/kernel_rx 仅适用于 TCP/TLS 入站，不支持 QUIC/UDP 协议"
                     );
-                    let is_raw_vless =
-                        matches!(inbound.spec, InboundSpec::Vless(_)) && inbound.transport.is_none();
+                    let is_raw_vless = matches!(inbound.spec, InboundSpec::Vless(_))
+                        && inbound.transport.is_none();
                     ensure!(
                         !is_raw_vless,
                         "inbounds[{index}].security: RAW VLESS 使用受控记录层（Vision），不支持 kernel_tx/kernel_rx"

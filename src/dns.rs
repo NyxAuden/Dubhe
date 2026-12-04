@@ -431,13 +431,7 @@ impl Dns {
         Ok(addresses)
     }
 
-    fn spawn_optimistic_refresh(
-        &self,
-        group: usize,
-        key: String,
-        domain: &str,
-        backend: Backend,
-    ) {
+    fn spawn_optimistic_refresh(&self, group: usize, key: String, domain: &str, backend: Backend) {
         {
             let mut in_flight = self
                 .in_flight
@@ -934,7 +928,8 @@ mod tests {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let mut resp = Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
                 resp.metadata.recursion_desired = req.metadata.recursion_desired;
                 resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::NoError;
