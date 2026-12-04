@@ -774,7 +774,7 @@ async fn same_server_replay_authid_and_session_material_shared_across_ws_wss_and
         let request = Request::new(1, client::target(address), 3, 1);
         let mut live = Client::start(io, request.clone(), Some(b"first")).await;
         assert_eq!(live.read(5).await, b"first");
-        for destination in 0..4 {
+        for (destination, &dest_addr) in server.addresses.iter().enumerate().take(4) {
             let certificate = matches!(destination, 1 | 3).then_some(&cert);
             for replay in [
                 request.clone(),
@@ -789,7 +789,7 @@ async fn same_server_replay_authid_and_session_material_shared_across_ws_wss_and
                     Some((request.key, request.iv)),
                 ),
             ] {
-                let raw = raw_connect(server.addresses[destination], certificate).await;
+                let raw = raw_connect(dest_addr, certificate).await;
                 if destination < 2 {
                     let mut peer =
                         ws::upgrade(raw, "/proxy", "", &ws::masked(true, 2, &replay.wire)).await;

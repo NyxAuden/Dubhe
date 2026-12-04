@@ -112,7 +112,7 @@ fn short_id(value: &str) -> Result<[u8; 8]> {
         "REALITY short_ids 格式无效"
     );
     let mut decoded = [0; 8];
-    for (slot, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in decoded.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         let hex = |b: u8| match b {
             b'0'..=b'9' => Some(b - b'0'),
             b'a'..=b'f' => Some(b - b'a' + 10),

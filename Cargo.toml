@@ -64,10 +64,10 @@ tools = []
 fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "hysteria2", "wireguard", "transport-http"]
 
 [dependencies]
-dubhe-core = { path = "crates/dubhe-core" }
-dubhe-geo = { path = "crates/dubhe-geo", optional = true }
-dubhe-mux = { path = "crates/dubhe-mux", optional = true }
-dubhe-tls = { path = "crates/dubhe-tls" }
+dubhe-core = { workspace = true }
+dubhe-geo = { workspace = true, optional = true }
+dubhe-mux = { workspace = true, optional = true }
+dubhe-tls = { workspace = true }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }

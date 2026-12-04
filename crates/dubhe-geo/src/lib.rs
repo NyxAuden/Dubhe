@@ -478,10 +478,8 @@ fn geo_code(value: &str) -> Option<(GeoKind, &str)> {
         (GeoKind::RuleSet, code)
     } else if let Some(code) = value.strip_prefix("geoip:") {
         (GeoKind::Ip, code)
-    } else if let Some(code) = value.strip_prefix("mmdb:") {
-        (GeoKind::Mmdb, code)
     } else {
-        return None;
+        (GeoKind::Mmdb, value.strip_prefix("mmdb:")?)
     };
     (!code.is_empty()).then_some((kind, code))
 }

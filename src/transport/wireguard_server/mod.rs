@@ -2151,11 +2151,11 @@ fn l4_checksum(packet: &[u8], protocol: u8, offset: usize, end: usize) -> u16 {
 
 fn checksum_bytes(bytes: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = bytes.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = remainder {
         sum += u32::from(*last) << 8;
     }
     sum

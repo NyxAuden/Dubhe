@@ -79,8 +79,10 @@ fn words(bytes: &[u8]) -> io::Result<Vec<u16>> {
         return Err(invalid());
     }
     Ok(bytes
-        .chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_be_bytes(*p))
         .collect())
 }
 

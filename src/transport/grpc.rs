@@ -74,12 +74,20 @@ impl IoBudget {
         self.frames.load(Ordering::Relaxed) > 0
     }
 
+    fn saturating_sub(counter: &AtomicU64, delta: u64) {
+        let mut current = counter.load(Ordering::Relaxed);
+        while let Err(next) = counter.compare_exchange_weak(
+            current,
+            current.saturating_sub(delta),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            current = next;
+        }
+    }
+
     fn take_frame(&self) {
-        let _ = self
-            .frames
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            });
+        Self::saturating_sub(&self.frames, 1);
     }
 
     fn read_left(&self) -> usize {
@@ -87,11 +95,7 @@ impl IoBudget {
     }
 
     fn take_read(&self, count: usize) {
-        let _ = self
-            .read
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(count as u64))
-            });
+        Self::saturating_sub(&self.read, count as u64);
     }
 
     fn write_left(&self) -> usize {
@@ -99,11 +103,7 @@ impl IoBudget {
     }
 
     fn take_write(&self, count: usize) {
-        let _ = self
-            .write
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(count as u64))
-            });
+        Self::saturating_sub(&self.write, count as u64);
     }
 }
 
