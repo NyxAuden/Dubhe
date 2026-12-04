@@ -446,7 +446,7 @@ pub(super) async fn handle_vmess(
     let (stream, accepted) = timeout(deadline, async {
         let tls_enabled = tls.is_some();
         let mut stream: Box<dyn Io> = match tls {
-            Some(tls) => Box::new(tls.accept(stream).await?),
+            Some(tls) => Box::new(tls.accept_tcp(stream).await?),
             None => Box::new(stream),
         };
         let accepted = prepared.handshake(&mut stream, tls_enabled).await?;
@@ -1021,6 +1021,34 @@ where
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
     forward::relay(stream, target, ctx.stats.clone()).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_http_tcp(
+    stream: TcpStream,
+    tag: &str,
+    users: &[crate::config::User],
+    tls: Option<tls::ServerTls>,
+    ctx: Arc<Context>,
+    deadline: Duration,
+    handshake: crate::admission::HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
+) -> io::Result<()> {
+    match tls {
+        Some(tls) => {
+            let accepted = timeout(deadline, tls.accept_tcp(stream))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
+            let alpn = accepted.alpn_protocol().map(<[u8]>::to_vec);
+            if alpn.as_deref() == Some(b"h2") {
+                return serve_http_h2(accepted, tag, users, ctx, deadline, handshake, stop, force)
+                    .await;
+            }
+            serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
+        }
+        None => serve_http_h1(stream, tag, users, ctx, deadline, handshake).await,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -64,6 +64,7 @@ impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
+        let high_gain = config.profile.high_gain();
         Self {
             config,
             current_mtu: current_mtu as u64,
@@ -74,11 +75,11 @@ impl Bbr {
             recovery_state: RecoveryState::NotInRecovery,
             recovery_window: 0,
             is_at_full_bandwidth: false,
-            pacing_gain: K_DEFAULT_HIGH_GAIN,
-            high_gain: K_DEFAULT_HIGH_GAIN,
-            drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
-            cwnd_gain: K_DEFAULT_HIGH_GAIN,
-            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
+            pacing_gain: high_gain,
+            high_gain,
+            drain_gain: 1.0 / high_gain,
+            cwnd_gain: high_gain,
+            high_cwnd_gain: high_gain,
             last_cycle_start: None,
             current_cycle_offset: 0,
             init_cwnd: initial_window,
@@ -109,20 +110,21 @@ impl Bbr {
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
+        let gains = self.config.profile.pacing_gains();
         self.mode = Mode::ProbeBw;
-        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
+        self.cwnd_gain = self.config.profile.probe_bw_cwnd_gain();
         self.last_cycle_start = Some(now);
         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
         // excluded because in that case increased gain and decreased gain would not
         // follow each other.
         let mut rand_index = self
             .random_number_generator
-            .random_range(0..K_PACING_GAIN.len() as u8 - 1);
+            .random_range(0..gains.len() as u8 - 1);
         if rand_index >= 1 {
             rand_index += 1;
         }
         self.current_cycle_offset = rand_index;
-        self.pacing_gain = K_PACING_GAIN[rand_index as usize];
+        self.pacing_gain = gains[rand_index as usize];
     }
 
     fn update_recovery_state(&mut self, is_round_start: bool) {
@@ -184,18 +186,19 @@ impl Bbr {
         }
 
         if should_advance_gain_cycling {
-            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
+            let gains = self.config.profile.pacing_gains();
+            self.current_cycle_offset = (self.current_cycle_offset + 1) % gains.len() as u8;
             self.last_cycle_start = Some(now);
             // Stay in low gain mode until the target BDP is hit.  Low gain mode
             // will be exited immediately when the target BDP is achieved.
             if DRAIN_TO_TARGET
                 && self.pacing_gain < 1.0
-                && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
+                && (gains[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
                 && in_flight > self.get_target_cwnd(1.0)
             {
                 return;
             }
-            self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
+            self.pacing_gain = gains[self.current_cycle_offset as usize];
         }
     }
 
@@ -512,10 +515,52 @@ impl Controller for Bbr {
     }
 }
 
+/// Tuning profile for [`Bbr`] startup/probe gain aggressiveness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BbrProfile {
+    /// Gentler startup & ProbeBW gains for policed or cellular links.
+    Conservative,
+    /// Upstream default BBR gains (`high_gain = 2.885`, `cwnd_gain = 2.0`, probe `1.25 / 0.75`).
+    #[default]
+    Standard,
+    /// Higher ProbeBW pacing/cwnd gains for high-BDP or lossy WAN links.
+    Aggressive,
+}
+
+impl BbrProfile {
+    /// Startup / drain pacing gain for this profile.
+    pub const fn high_gain(self) -> f32 {
+        match self {
+            Self::Conservative => 2.0,
+            Self::Standard => K_DEFAULT_HIGH_GAIN,
+            Self::Aggressive => K_DEFAULT_HIGH_GAIN,
+        }
+    }
+
+    /// Congestion window gain used during the `ProbeBw` phase.
+    pub const fn probe_bw_cwnd_gain(self) -> f32 {
+        match self {
+            Self::Conservative => 1.5,
+            Self::Standard => K_DERIVED_HIGH_CWNDGAIN,
+            Self::Aggressive => 2.5,
+        }
+    }
+
+    /// Eight-phase pacing gain cycle used during `ProbeBw`.
+    pub const fn pacing_gains(self) -> &'static [f32; 8] {
+        match self {
+            Self::Conservative => &K_PACING_GAIN_CONSERVATIVE,
+            Self::Standard => &K_PACING_GAIN,
+            Self::Aggressive => &K_PACING_GAIN_AGGRESSIVE,
+        }
+    }
+}
+
 /// Configuration for the [`Bbr`] congestion controller
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    profile: BbrProfile,
 }
 
 impl BbrConfig {
@@ -526,12 +571,24 @@ impl BbrConfig {
         self.initial_window = value;
         self
     }
+
+    /// Select a BBR gain profile (`Conservative`, `Standard`, or `Aggressive`).
+    pub fn profile(&mut self, profile: BbrProfile) -> &mut Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Return the configured [`BbrProfile`].
+    pub fn current_profile(&self) -> BbrProfile {
+        self.profile
+    }
 }
 
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            profile: BbrProfile::Standard,
         }
     }
 }
@@ -640,6 +697,8 @@ const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
 // The cycle of gains used during the ProbeBw stage.
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+const K_PACING_GAIN_CONSERVATIVE: [f32; 8] = [1.10, 0.90, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+const K_PACING_GAIN_AGGRESSIVE: [f32; 8] = [1.50, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;

@@ -27,8 +27,8 @@ use std::{
 
 use quinn_proto::RttEstimator;
 use quinn_proto::congestion::{
-    Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics, Cubic, CubicConfig, NewReno,
-    NewRenoConfig,
+    Bbr, BbrConfig, BbrProfile, Controller, ControllerFactory, ControllerMetrics, Cubic,
+    CubicConfig, NewReno, NewRenoConfig,
 };
 
 /// 上游 `pktInfoSlotCount`：ACK 率统计的秒槽数量。
@@ -48,15 +48,46 @@ pub(crate) enum FallbackCongestion {
     #[default]
     Cubic,
     NewReno,
-    Bbr,
+    Bbr(BbrProfile),
+}
+
+pub(crate) fn parse_bbr_profile(value: Option<&str>) -> io::Result<BbrProfile> {
+    match value {
+        None | Some("standard") => Ok(BbrProfile::Standard),
+        Some("conservative") => Ok(BbrProfile::Conservative),
+        Some("aggressive") => Ok(BbrProfile::Aggressive),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bbr_profile 仅支持 conservative/standard/aggressive",
+        )),
+    }
 }
 
 impl FallbackCongestion {
-    pub(crate) fn parse(value: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn parse_with_profile(
+        value: Option<&str>,
+        bbr_profile: Option<&str>,
+    ) -> io::Result<Self> {
         match value {
-            None | Some("cubic") => Ok(Self::Cubic),
-            Some("new_reno" | "new-reno") => Ok(Self::NewReno),
-            Some("bbr") => Ok(Self::Bbr),
+            None | Some("cubic") => {
+                if bbr_profile.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Hysteria2 bbr_profile 仅在 congestion_control=bbr 时生效",
+                    ));
+                }
+                Ok(Self::Cubic)
+            }
+            Some("new_reno" | "new-reno") => {
+                if bbr_profile.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Hysteria2 bbr_profile 仅在 congestion_control=bbr 时生效",
+                    ));
+                }
+                Ok(Self::NewReno)
+            }
+            Some("bbr") => Ok(Self::Bbr(parse_bbr_profile(bbr_profile)?)),
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Hysteria2 congestion_control 仅支持 cubic/new_reno/bbr",
@@ -68,7 +99,11 @@ impl FallbackCongestion {
         match self {
             Self::Cubic => Arc::new(CubicConfig::default()),
             Self::NewReno => Arc::new(NewRenoConfig::default()),
-            Self::Bbr => Arc::new(BbrConfig::default()),
+            Self::Bbr(profile) => {
+                let mut config = BbrConfig::default();
+                config.profile(profile);
+                Arc::new(config)
+            }
         }
     }
 
@@ -83,8 +118,10 @@ impl FallbackCongestion {
                 now,
                 mtu,
             )),
-            Self::Bbr => {
-                FallbackController::Bbr(Box::new(Bbr::new(Arc::new(BbrConfig::default()), mtu)))
+            Self::Bbr(profile) => {
+                let mut config = BbrConfig::default();
+                config.profile(profile);
+                FallbackController::Bbr(Box::new(Bbr::new(Arc::new(config), mtu)))
             }
         }
     }
@@ -646,7 +683,13 @@ mod tests {
         // 禁用丢包补偿时，即使大量丢包也不放大窗口或 pacing 速率。
         let control = BrutalControl::new();
         control.set_rate(1_000_000);
-        let mut no_comp = Brutal::with_options(control, FallbackCongestion::Bbr, true, now, 1200);
+        let mut no_comp = Brutal::with_options(
+            control,
+            FallbackCongestion::Bbr(BbrProfile::Standard),
+            true,
+            now,
+            1200,
+        );
         no_comp.observe_ack(now, Duration::from_millis(100));
         for _ in 0..80 {
             no_comp.on_packet_lost(now, 100);

@@ -960,7 +960,7 @@ impl TcpHandler for HttpTcpHandler {
         Box::pin(async move {
             stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
-            serve_http(
+            serve_http_tcp(
                 stream,
                 &self.tag,
                 &self.users,
@@ -995,7 +995,7 @@ impl TcpHandler for MixedTcpHandler {
             let (stream, socks5): (Box<dyn tls::Io>, bool) = match self.tls.clone() {
                 Some(tls) => {
                     let mut stream: Box<dyn tls::Io> = Box::new(
-                        tokio::time::timeout_at(absolute, tls.accept(stream))
+                        tokio::time::timeout_at(absolute, tls.accept_tcp(stream))
                             .await
                             .map_err(|_| {
                                 io::Error::new(io::ErrorKind::TimedOut, "Mixed TLS 握手超时")
@@ -1095,13 +1095,11 @@ impl TcpHandler for TrojanTcpHandler {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let peer = stream.peer_addr()?;
             let local = stream.local_addr()?;
-            let tls_stream = timeout(deadline, self.tls.accept(stream))
+            let tls_stream = timeout(deadline, self.tls.accept_tcp(stream))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
-            let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
+            let sni = tls_stream.server_name().map(str::to_owned);
             let alpn = tls_stream
-                .get_ref()
-                .1
                 .alpn_protocol()
                 .map(<[u8]>::to_vec)
                 .and_then(|value| String::from_utf8(value).ok());

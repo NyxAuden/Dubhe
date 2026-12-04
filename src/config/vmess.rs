@@ -585,6 +585,8 @@ mod tests {
             crate::config::TlsServer {
                 certificate: std::path::PathBuf::new(),
                 private_key: "key.pem".into(),
+                kernel_tx: false,
+                kernel_rx: false,
             },
         ));
         assert_sanitized(&config.validate().unwrap_err());

@@ -185,10 +185,20 @@ impl Options {
         }
     }
 
-    /// 从配置文本设置拥塞控制算法，供运行器映射 `congestion_control` 字段。
-    pub fn set_congestion_control(&mut self, value: &str) -> io::Result<()> {
-        self.congestion_control = CongestionControl::parse(value)?;
+    /// 从配置文本设置拥塞控制算法及可选 BBR 档位，供运行器映射 `congestion_control` / `bbr_profile`。
+    pub fn set_congestion_control_with_profile(
+        &mut self,
+        value: &str,
+        bbr_profile: Option<&str>,
+    ) -> io::Result<()> {
+        self.congestion_control = CongestionControl::parse_with_profile(value, bbr_profile)?;
         Ok(())
+    }
+
+    /// 从配置文本设置拥塞控制算法，供测试和调用方映射 `congestion_control` 字段。
+    #[allow(dead_code)]
+    pub fn set_congestion_control(&mut self, value: &str) -> io::Result<()> {
+        self.set_congestion_control_with_profile(value, None)
     }
 
     /// 从布尔值设置 0-RTT 策略，供运行器映射 `zero_rtt_handshake` 字段。

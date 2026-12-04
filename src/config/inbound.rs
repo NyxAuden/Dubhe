@@ -6,12 +6,22 @@
 
 use super::*;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 入站 TLS 证书配置。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsServer {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
+    /// Linux kTLS 内核发送卸载（需与 `kernel_rx` 一同开启；内核未启用 `tls` 模块或非 Linux 自动回落用户态）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kernel_tx: bool,
+    /// Linux kTLS 内核接收卸载（需与 `kernel_tx` 一同开启；内核未启用 `tls` 模块或非 Linux 自动回落用户态）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kernel_rx: bool,
 }
 
 impl fmt::Debug for TlsServer {
@@ -19,6 +29,8 @@ impl fmt::Debug for TlsServer {
         formatter
             .debug_struct("TlsServer")
             .field("tls_paths", &"[REDACTED]")
+            .field("kernel_tx", &self.kernel_tx)
+            .field("kernel_rx", &self.kernel_rx)
             .finish()
     }
 }
@@ -304,6 +316,9 @@ pub struct Hysteria2Inbound {
     /// 非 Brutal 模式的回退拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
+    /// BBR 增益档位：`conservative`、`standard`（缺省）或 `aggressive`（仅 `congestion_control = "bbr"` 时有效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
     /// 禁用 Brutal 丢包补偿（默认 false，对应上游 `bandwidth.disableLossCompensation`）。
     #[serde(default)]
     pub disable_loss_compensation: bool,
@@ -331,6 +346,9 @@ pub struct TuicInbound {
     /// QUIC 拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
+    /// BBR 增益档位：`conservative`、`standard`（缺省）或 `aggressive`（仅 `congestion_control = "bbr"` 时有效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
     /// 服务端是否接受 TLS 1.3 0-RTT；默认关闭。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_rtt_handshake: Option<bool>,
@@ -805,6 +823,14 @@ impl Inbound {
             Some(InboundSecurity::Tls(tls)) => {
                 Some((tls.certificate.as_path(), tls.private_key.as_path()))
             }
+            _ => None,
+        }
+    }
+
+    /// 该入口配置的完整 TLS 服务端参数。
+    pub fn tls_server(&self) -> Option<&TlsServer> {
+        match self.security.as_ref() {
+            Some(InboundSecurity::Tls(tls)) => Some(tls),
             _ => None,
         }
     }

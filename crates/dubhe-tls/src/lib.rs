@@ -9,6 +9,76 @@ use rustls::{
     ClientConfig, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
+use sha2::{Digest, Sha256};
+
+/// 单条出站允许配置的 SHA-256 证书指纹上限（防御异常膨胀配置）。
+pub const MAX_CERTIFICATE_SHA256_PINS: usize = 16;
+
+/// 解析单条证书 DER 的 SHA-256 十六进制指纹。
+///
+/// 接受 64 位连续十六进制（如 `aabb...`）或冒号分隔的 32 组两字符十六进制（如 `AA:BB:...`），
+/// 大小写不敏感；拒绝长度不符、非十六进制字符或空字符串。
+pub fn parse_certificate_sha256(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("certificate_sha256 指纹不得为空"));
+    }
+    let mut hex = String::with_capacity(64);
+    if trimmed.contains(':') {
+        let mut count = 0usize;
+        for part in trimmed.split(':') {
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(anyhow!("certificate_sha256 冒号分隔格式无效"));
+            }
+            hex.push_str(part);
+            count += 1;
+        }
+        if count != 32 {
+            return Err(anyhow!("certificate_sha256 必须为 32 字节（64 位十六进制）"));
+        }
+    } else {
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!("certificate_sha256 必须为 64 位十六进制"));
+        }
+        hex.push_str(trimmed);
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[idx * 2])?;
+        let lo = hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// 将 32 字节 SHA-256 指纹格式化为规范的小写 64 位十六进制字符串。
+pub fn format_certificate_sha256(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(anyhow!("certificate_sha256 包含非十六进制字符")),
+    }
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 /// 已准备好的上游代理 TLS 客户端配置。
 ///
@@ -25,10 +95,7 @@ pub fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>> {
     client_config_versions(ca_file, rustls::DEFAULT_VERSIONS)
 }
 
-fn client_config_versions(
-    ca_file: &Path,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-) -> Result<Arc<ClientConfig>> {
+fn load_root_cert_store(ca_file: &Path) -> Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     for certificate in
         CertificateDer::pem_file_iter(ca_file).map_err(|_| anyhow!("无法读取上游 CA 证书"))?
@@ -41,13 +108,154 @@ fn client_config_versions(
     if roots.is_empty() {
         return Err(anyhow!("上游 CA 证书链为空"));
     }
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    Ok(roots)
+}
+
+fn client_config_versions(
+    ca_file: &Path,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<Arc<ClientConfig>> {
+    client_config_with_options(Some(ca_file), &[], versions, &[])
+}
+
+/// 按 CA 信任锚与/或叶证书 SHA-256 指纹锁定构建上游 TLS 客户端配置。
+///
+/// 安全约定（fail-closed）：
+/// - `ca_file` 与 `certificate_sha256` 至少提供其一，绝不读取系统根证书库。
+/// - 仅配置 `ca_file` 时执行标准 WebPKI 证书链与主机名校验。
+/// - 仅配置 `certificate_sha256` 时校验服务端叶证书 DER 的 SHA-256 指纹与握手私钥签名。
+/// - 同时配置两者时，服务端证书必须先通过 CA 链与主机名校验，再命中至少一条指纹。
+pub fn client_config_with_options(
+    ca_file: Option<&Path>,
+    certificate_sha256: &[String],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    alpn: &[&[u8]],
+) -> Result<Arc<ClientConfig>> {
+    if ca_file.is_none() && certificate_sha256.is_empty() {
+        return Err(anyhow!("上游 TLS 必须配置 ca_file 或 certificate_sha256"));
+    }
+    if certificate_sha256.len() > MAX_CERTIFICATE_SHA256_PINS {
+        return Err(anyhow!(
+            "上游 TLS certificate_sha256 数量不得超过 {MAX_CERTIFICATE_SHA256_PINS}"
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = if certificate_sha256.is_empty() {
+        let roots = load_root_cert_store(ca_file.expect("checked non-none"))?;
+        ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|_| anyhow!("无法配置上游 TLS 版本"))?
             .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_no_client_auth()
+    } else {
+        let mut pins = Vec::with_capacity(certificate_sha256.len());
+        for raw in certificate_sha256 {
+            pins.push(parse_certificate_sha256(raw)?);
+        }
+        let inner: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>> = match ca_file {
+            Some(path) => {
+                let roots = load_root_cert_store(path)?;
+                let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider.clone(),
+                )
+                .build()
+                .map_err(|_| anyhow!("无法构建上游 TLS 证书校验器"))?;
+                Some(verifier)
+            }
+            None => None,
+        };
+        let algorithms = provider.signature_verification_algorithms;
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|_| anyhow!("无法配置上游 TLS 版本"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedServerCertVerifier {
+                inner,
+                pins,
+                algorithms,
+            }))
+            .with_no_client_auth()
+    };
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    }
     Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct CertificatePinMismatch;
+
+impl std::fmt::Display for CertificatePinMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("server certificate SHA-256 fingerprint does not match certificate_sha256")
+    }
+}
+
+impl std::error::Error for CertificatePinMismatch {}
+
+#[derive(Debug)]
+struct PinnedServerCertVerifier {
+    inner: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    pins: Vec<[u8; 32]>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Some(inner) = &self.inner {
+            inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )?;
+        }
+        let digest: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        let mut matched = false;
+        for pin in &self.pins {
+            matched |= constant_time_eq_32(&digest, pin);
+        }
+        if matched {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                    CertificatePinMismatch,
+                ))),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 /// 构建带指定 ALPN 的上游 TLS 客户端配置；用于 QUIC（`h3`）。
@@ -127,6 +335,24 @@ pub fn client_vision(ca_file: &Path, server_name: &str) -> Result<ClientTls> {
     })
 }
 
+/// 按 CA 信任锚与/或叶证书 SHA-256 指纹构建上游 TLS 客户端。
+pub fn client_with_options(
+    ca_file: Option<&Path>,
+    certificate_sha256: &[String],
+    server_name: &str,
+    tls13_only: bool,
+) -> Result<ClientTls> {
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if tls13_only {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
+    Ok(ClientTls {
+        config: client_config_with_options(ca_file, certificate_sha256, versions, &[])?,
+        server_name: parse_server_name(server_name)?,
+    })
+}
+
 /// 解析 SNI/证书校验名；IP 字面量按 IP 地址校验，其余按 DNS 名校验。
 pub fn parse_server_name(value: &str) -> Result<rustls::pki_types::ServerName<'static>> {
     if let Ok(ip) = value.parse::<IpAddr>() {
@@ -165,12 +391,12 @@ impl InboundSecurity {
     ) -> std::io::Result<AcceptedInbound> {
         match self {
             Self::Tls(tls) => {
-                let accepted = tokio::time::timeout_at(deadline, tls.acceptor().accept(stream))
+                let accepted = tokio::time::timeout_at(deadline, tls.accept_tcp(stream))
                     .await
                     .map_err(|_| {
                         std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS 握手超时")
                     })??;
-                let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                let alpn = accepted.alpn_protocol().map(<[u8]>::to_vec);
                 Ok(AcceptedInbound::Stream {
                     io: Box::new(accepted),
                     alpn,
@@ -195,30 +421,42 @@ impl InboundSecurity {
 
 pub mod config;
 pub mod controlled;
+pub mod ktls;
 pub mod reality;
 pub mod reality_client;
 pub mod reality_mldsa;
 pub mod vision;
 pub mod vision_codec;
+pub use ktls::{KtlsOptions, ServerTlsStream};
 pub use reality::RealityDialer;
 
 /// 可在运行期整体替换证书的服务端 TLS 配置。
 ///
 /// 新连接读取当前配置；已建立的连接继续使用握手时的配置，因此轮换不会
-/// 中断现有会话。ALPN 在每次加载后重新应用，保证轮换不改变传输契约。
+/// 中断现有会话。ALPN 与 kTLS 策略在每次加载后重新应用，保证轮换不改变传输契约。
 #[derive(Clone)]
 pub struct ServerTls {
     config: Arc<RwLock<Arc<ServerConfig>>>,
     alpn: Arc<[Vec<u8>]>,
+    ktls: KtlsOptions,
 }
 
 impl ServerTls {
     pub fn new(loaded: Arc<ServerConfig>, alpn: Vec<Vec<u8>>) -> Self {
+        Self::new_with_ktls(loaded, alpn, KtlsOptions::default())
+    }
+
+    pub fn new_with_ktls(
+        loaded: Arc<ServerConfig>,
+        alpn: Vec<Vec<u8>>,
+        ktls: KtlsOptions,
+    ) -> Self {
         let alpn: Arc<[Vec<u8>]> = alpn.into();
-        let config = apply_alpn(loaded, &alpn);
+        let config = apply_server_options(loaded, &alpn, ktls);
         Self {
             config: Arc::new(RwLock::new(config)),
             alpn,
+            ktls,
         }
     }
 
@@ -247,9 +485,18 @@ impl ServerTls {
         self.acceptor().accept(stream).await
     }
 
-    /// 仅替换证书与私钥，保留本入口固定的 ALPN。
+    /// TCP 入站专用握手入口：在 Linux 上启用 `kernel_tx` + `kernel_rx` 且内核支持
+    /// `TCP_ULP=tls` 时自动卸载到 Linux kTLS，否则无缝回落至标准用户态 `tokio_rustls`。
+    pub async fn accept_tcp(
+        &self,
+        stream: tokio::net::TcpStream,
+    ) -> std::io::Result<ServerTlsStream> {
+        ktls::accept_tcp_with_fallback(stream, self.current(), self.ktls).await
+    }
+
+    /// 仅替换证书与私钥，保留本入口固定的 ALPN 与 kTLS 策略。
     pub fn replace(&self, loaded: Arc<ServerConfig>) {
-        let next = apply_alpn(loaded, &self.alpn);
+        let next = apply_server_options(loaded, &self.alpn, self.ktls);
         *self
             .config
             .write()
@@ -257,12 +504,25 @@ impl ServerTls {
     }
 }
 
-fn apply_alpn(loaded: Arc<ServerConfig>, alpn: &[Vec<u8>]) -> Arc<ServerConfig> {
-    if loaded.alpn_protocols.as_slice() == alpn {
+fn apply_server_options(
+    loaded: Arc<ServerConfig>,
+    alpn: &[Vec<u8>],
+    ktls: KtlsOptions,
+) -> Arc<ServerConfig> {
+    let needs_ktls_cfg = ktls.enabled();
+    if loaded.alpn_protocols.as_slice() == alpn
+        && (!needs_ktls_cfg
+            || (loaded.enable_secret_extraction && loaded.send_tls13_tickets == 0))
+    {
         return loaded;
     }
     let mut next = (*loaded).clone();
     next.alpn_protocols = alpn.to_vec();
+    if needs_ktls_cfg {
+        next.enable_secret_extraction = true;
+        // 禁用服务端握手后自动发送 NewSessionTicket，避免握手后控制记录打断 kTLS 边界。
+        next.send_tls13_tickets = 0;
+    }
     Arc::new(next)
 }
 
@@ -625,5 +885,141 @@ mod tests {
 
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load(&certificate, &key).is_ok());
+    }
+
+    #[test]
+    fn parse_certificate_sha256_accepts_compact_and_colon_hex_and_rejects_malformed() {
+        let compact = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef";
+        let colon = "01:23:45:67:89:ab:cd:ef:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef";
+        let a = parse_certificate_sha256(compact).unwrap();
+        let b = parse_certificate_sha256(colon).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(format_certificate_sha256(&a), compact.to_ascii_lowercase());
+
+        for bad in [
+            "",
+            "   ",
+            "aa:bb:cc",
+            "0123456789abcdef",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "01:2:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef",
+        ] {
+            assert!(parse_certificate_sha256(bad).is_err(), "应拒绝 {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_sha256_pinning_verifies_pin_only_and_dual_ca_plus_pin() {
+        let (directory, certified) = fixture();
+        let cert_path = directory.path().join("cert.pem");
+        let key_path = directory.path().join("key.pem");
+        let server_config = load(&cert_path, &key_path).unwrap();
+        let digest: [u8; 32] = Sha256::digest(certified.cert.der().as_ref()).into();
+        let good_pin = format_certificate_sha256(&digest);
+        let good_pin_colon = digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let wrong_pin = "ff".repeat(32);
+
+        // 1. 仅 SHA-256 指纹锁定（冒号分隔大写）：无需 ca_file 即可验证通过
+        let pin_only = client_with_options(None, &[good_pin_colon], "localhost", false).unwrap();
+        let connector = TlsConnector::from(pin_only.config);
+        let acceptor = TlsAcceptor::from(server_config.clone());
+        let (c, s) = tokio::io::duplex(16384);
+        let (c_res, s_res) = tokio::join!(
+            async {
+                let mut stream = connector.connect(pin_only.server_name, c).await?;
+                stream.write_all(b"pin-ok").await?;
+                stream.flush().await?;
+                let mut ack = [0u8; 2];
+                stream.read_exact(&mut ack).await?;
+                assert_eq!(&ack, b"ok");
+                Ok::<_, std::io::Error>(())
+            },
+            async {
+                let mut stream = acceptor.accept(s).await?;
+                let mut buf = [0u8; 6];
+                stream.read_exact(&mut buf).await?;
+                assert_eq!(&buf, b"pin-ok");
+                stream.write_all(b"ok").await?;
+                stream.flush().await?;
+                Ok::<_, std::io::Error>(())
+            }
+        );
+        c_res.unwrap();
+        s_res.unwrap();
+
+        // 2. 错误指纹必须拒绝握手
+        let bad_pin =
+            client_with_options(None, std::slice::from_ref(&wrong_pin), "localhost", false)
+                .unwrap();
+        let connector = TlsConnector::from(bad_pin.config);
+        let acceptor = TlsAcceptor::from(server_config.clone());
+        let (c, s) = tokio::io::duplex(16384);
+        let (c_res, _) = tokio::join!(
+            connector.connect(bad_pin.server_name, c),
+            acceptor.accept(s),
+        );
+        assert!(c_res.is_err(), "不匹配的 certificate_sha256 必须拒绝");
+
+        // 3. 同时配置 ca_file 与匹配指纹：通过
+        let dual_ok = client_with_options(
+            Some(&cert_path),
+            std::slice::from_ref(&good_pin),
+            "localhost",
+            true,
+        )
+        .unwrap();
+        let connector = TlsConnector::from(dual_ok.config);
+        let acceptor = TlsAcceptor::from(server_config.clone());
+        let (c, s) = tokio::io::duplex(16384);
+        let (c_res, s_res) = tokio::join!(
+            async {
+                let mut stream = connector.connect(dual_ok.server_name, c).await?;
+                stream.write_all(b"dual-ok").await?;
+                stream.flush().await?;
+                let mut ack = [0u8; 2];
+                stream.read_exact(&mut ack).await?;
+                assert_eq!(&ack, b"ok");
+                Ok::<_, std::io::Error>(())
+            },
+            async {
+                let mut stream = acceptor.accept(s).await?;
+                let mut buf = [0u8; 7];
+                stream.read_exact(&mut buf).await?;
+                assert_eq!(&buf, b"dual-ok");
+                stream.write_all(b"ok").await?;
+                stream.flush().await?;
+                Ok::<_, std::io::Error>(())
+            }
+        );
+        c_res.unwrap();
+        s_res.unwrap();
+
+        // 4. 同时配置 ca_file 但指纹不匹配：仍必须拒绝（双重约束）
+        let dual_bad_pin =
+            client_with_options(Some(&cert_path), &[wrong_pin], "localhost", false).unwrap();
+        let connector = TlsConnector::from(dual_bad_pin.config);
+        let acceptor = TlsAcceptor::from(server_config.clone());
+        let (c, s) = tokio::io::duplex(16384);
+        let (c_res, _) = tokio::join!(
+            connector.connect(dual_bad_pin.server_name, c),
+            acceptor.accept(s),
+        );
+        assert!(c_res.is_err(), "CA 通过但指纹不匹配时也必须拒绝");
+
+        // 5. 同时配置 ca_file 且指纹匹配但 SNI/主机名不匹配：CA 校验必须拒绝
+        let dual_bad_name =
+            client_with_options(Some(&cert_path), &[good_pin], "wrong.example", false).unwrap();
+        let connector = TlsConnector::from(dual_bad_name.config);
+        let acceptor = TlsAcceptor::from(server_config);
+        let (c, s) = tokio::io::duplex(16384);
+        let (c_res, _) = tokio::join!(
+            connector.connect(dual_bad_name.server_name, c),
+            acceptor.accept(s),
+        );
+        assert!(c_res.is_err(), "配置 ca_file 时主机名不匹配必须拒绝");
     }
 }

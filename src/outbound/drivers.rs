@@ -938,11 +938,12 @@ pub(crate) fn build_proxy(
                     Host::Domain(domain) => domain.clone(),
                 },
             };
-            let client = if needs_vision_tls {
-                crate::tls::client_vision(std::path::Path::new(&tls.ca_file), &name)
-            } else {
-                crate::tls::client(std::path::Path::new(&tls.ca_file), &name)
-            }
+            let client = crate::tls::client_with_options(
+                tls.ca_file.as_deref().map(std::path::Path::new),
+                &tls.certificate_sha256,
+                &name,
+                needs_vision_tls,
+            )
             .map_err(|error| anyhow!("出站 {} 的 TLS 配置无效: {error}", outbound.tag))?;
             Some(Arc::new(client))
         }
@@ -1104,14 +1105,18 @@ pub(crate) fn build_proxy(
                                 Host::Domain(domain) => domain.clone(),
                             },
                         };
-                        let client =
-                            crate::tls::client(std::path::Path::new(&tls_cfg.ca_file), &name)
-                                .map_err(|error| {
-                                    anyhow!(
-                                        "出站 {} 的 download_settings TLS 配置无效: {error}",
-                                        outbound.tag
-                                    )
-                                })?;
+                        let client = crate::tls::client_with_options(
+                            tls_cfg.ca_file.as_deref().map(std::path::Path::new),
+                            &tls_cfg.certificate_sha256,
+                            &name,
+                            false,
+                        )
+                        .map_err(|error| {
+                            anyhow!(
+                                "出站 {} 的 download_settings TLS 配置无效: {error}",
+                                outbound.tag
+                            )
+                        })?;
                         (Some(Arc::new(client)), None, Some(name))
                     }
                     Some(crate::config::OutboundSecurity::Reality(reality_cfg)) => {
@@ -1431,15 +1436,16 @@ pub(crate) fn build_proxy(
         OutboundSpec::Hysteria2(s) => {
             #[cfg(feature = "hysteria2")]
             {
-                let ca_file = outbound
+                let tls = outbound
                     .tls()
-                    .map(|tls| tls.ca_file.as_str())
                     .ok_or_else(|| anyhow!("出站 {} 缺少 TLS 配置", outbound.tag))?;
-                let tls_cfg =
-                    crate::tls::client_config_with_alpn(std::path::Path::new(ca_file), &[b"h3"])
-                        .map_err(|error| {
-                            anyhow!("出站 {} 的 TLS 配置无效: {error}", outbound.tag)
-                        })?;
+                let tls_cfg = crate::tls::client_config_with_options(
+                    tls.ca_file.as_deref().map(std::path::Path::new),
+                    &tls.certificate_sha256,
+                    rustls::DEFAULT_VERSIONS,
+                    &[b"h3"],
+                )
+                .map_err(|error| anyhow!("出站 {} 的 TLS 配置无效: {error}", outbound.tag))?;
                 let server_name = outbound
                     .tls()
                     .and_then(|tls| tls.server_name.clone())
@@ -1456,15 +1462,17 @@ pub(crate) fn build_proxy(
                         .map_err(|error| {
                             anyhow!("出站 {} 的 hysteria2 bandwidth 无效: {error}", outbound.tag)
                         })?;
-                let congestion_control = crate::transport::hysteria2::FallbackCongestion::parse(
-                    s.congestion_control.as_deref(),
-                )
-                .map_err(|error| {
-                    anyhow!(
-                        "出站 {} 的 hysteria2 congestion_control 无效: {error}",
-                        outbound.tag
+                let congestion_control =
+                    crate::transport::hysteria2::FallbackCongestion::parse_with_profile(
+                        s.congestion_control.as_deref(),
+                        s.bbr_profile.as_deref(),
                     )
-                })?;
+                    .map_err(|error| {
+                        anyhow!(
+                            "出站 {} 的 hysteria2 congestion_control 无效: {error}",
+                            outbound.tag
+                        )
+                    })?;
                 Arc::new(Hysteria2Driver {
                     prepared: Arc::new(crate::transport::hysteria2::ClientPrepared::new(
                         target_endpoint.clone(),
@@ -1490,12 +1498,16 @@ pub(crate) fn build_proxy(
         OutboundSpec::Tuic(s) => {
             #[cfg(feature = "tuic")]
             {
-                let ca_file = outbound
+                let tls = outbound
                     .tls()
-                    .map(|tls| tls.ca_file.as_str())
                     .ok_or_else(|| anyhow!("出站 {} 缺少 TLS 配置", outbound.tag))?;
-                let tls_cfg = crate::tls::client_config(std::path::Path::new(ca_file))
-                    .map_err(|error| anyhow!("出站 {} 的 TLS 配置无效: {error}", outbound.tag))?;
+                let tls_cfg = crate::tls::client_config_with_options(
+                    tls.ca_file.as_deref().map(std::path::Path::new),
+                    &tls.certificate_sha256,
+                    rustls::DEFAULT_VERSIONS,
+                    &[],
+                )
+                .map_err(|error| anyhow!("出站 {} 的 TLS 配置无效: {error}", outbound.tag))?;
                 let server_name = outbound
                     .tls()
                     .and_then(|tls| tls.server_name.clone())

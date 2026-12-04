@@ -1237,6 +1237,20 @@ fn proxy_outbounds_validate_and_redact_credentials() {
             }),
             "仅适用于",
         ),
+        (
+            json!({
+                "type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080",
+                "security": {"type": "tls", "certificate_sha256": ["aa:bb:cc"]}
+            }),
+            "certificate_sha256",
+        ),
+        (
+            json!({
+                "type": "socks5", "tag": "upstream", "endpoint": "127.0.0.1:1080",
+                "security": {"type": "tls", "certificate_sha256": vec!["00".repeat(32); 17]}
+            }),
+            "certificate_sha256",
+        ),
     ] {
         let mut bad = value.clone();
         bad["outbounds"][2] = mutate;
@@ -1247,6 +1261,21 @@ fn proxy_outbounds_validate_and_redact_credentials() {
             format!("{error:#}").contains(expected),
             "错误信息应提到 {expected}: {error:#}"
         );
+    }
+
+    // 仅配置 certificate_sha256（无 ca_file）与同时配置两者均合法
+    for security in [
+        json!({"type": "tls", "certificate_sha256": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}),
+        json!({
+            "type": "tls",
+            "ca_file": "/tmp/ca.pem",
+            "certificate_sha256": ["01:23:45:67:89:AB:CD:EF:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef"],
+            "server_name": "proxy.example"
+        }),
+    ] {
+        let mut ok = value.clone();
+        ok["outbounds"][2]["security"] = security;
+        parse_value(&ok).unwrap().validate().unwrap();
     }
 }
 
@@ -1939,9 +1968,57 @@ fn dns_config_and_domain_rule_fields_validate() {
             json!({"hosts": {"example.test": ["not-an-ip"]}}),
             "dns.hosts 的值",
         ),
+        (
+            json!({"optimistic_timeout_secs": 60}),
+            "optimistic_timeout_secs",
+        ),
+        (
+            json!({"optimistic": true, "optimistic_timeout_secs": 0}),
+            "optimistic_timeout_secs",
+        ),
+        (
+            json!({"optimistic": true, "optimistic_timeout_secs": 90000}),
+            "optimistic_timeout_secs",
+        ),
     ] {
         let mut bad = value.clone();
         bad["dns"] = dns;
+        let error = parse_value(&bad)
+            .and_then(|config| config.validate().map(|()| config))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "错误信息应提到 {expected}: {error:#}"
+        );
+    }
+
+    // 乐观 DNS 缓存与直连源 IP 绑定校验
+    let mut ok = value.clone();
+    ok["dns"] = json!({"servers": ["1.1.1.1"], "optimistic": true, "optimistic_timeout_secs": 600});
+    ok["outbounds"][0] = json!({
+        "type": "direct",
+        "tag": "direct",
+        "bind_address": "127.0.0.1",
+        "bind_address_no_port": true
+    });
+    parse_value(&ok).unwrap().validate().unwrap();
+
+    for (direct_cfg, expected) in [
+        (
+            json!({"type": "direct", "tag": "direct", "bind_address": "0.0.0.0"}),
+            "bind_address",
+        ),
+        (
+            json!({"type": "direct", "tag": "direct", "bind_address": "224.0.0.1"}),
+            "bind_address",
+        ),
+        (
+            json!({"type": "direct", "tag": "direct", "bind_address_no_port": true}),
+            "bind_address_no_port",
+        ),
+    ] {
+        let mut bad = value.clone();
+        bad["outbounds"][0] = direct_cfg;
         let error = parse_value(&bad)
             .and_then(|config| config.validate().map(|()| config))
             .unwrap_err();
@@ -2026,4 +2103,121 @@ fn debug_output_redacts_api_token_and_nw3_key() {
     // 序列化仍保留真实值，否则配置无法再写出。
     let json = serde_json::to_string(&config).unwrap();
     assert!(json.contains("TOKEN-MARKER-0123456789"));
+}
+
+#[test]
+fn bbr_profile_and_ktls_security_fields_validate() {
+    // Hysteria2 / TUIC bbr_profile 合法组合
+    let hy2_ok = json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "hysteria2", "tag": "hy2", "listen": "127.0.0.1:0",
+            "users": [{"name": "a", "password": "pw"}],
+            "congestion_control": "bbr",
+            "bbr_profile": "aggressive",
+            "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"}
+        }],
+        "outbounds": [
+            {"tag": "direct", "type": "direct"},
+            {
+                "tag": "hy2-out", "type": "hysteria2", "endpoint": "127.0.0.1:443",
+                "password": "pw", "congestion_control": "bbr", "bbr_profile": "conservative",
+                "security": {"type": "tls", "ca_file": "/tmp/ca.pem"}
+            },
+            {
+                "tag": "tuic-out", "type": "tuic", "endpoint": "127.0.0.1:443",
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "pw",
+                "congestion_control": "bbr", "bbr_profile": "standard",
+                "security": {"type": "tls", "ca_file": "/tmp/ca.pem"}
+            }
+        ],
+        "route": {"default": "direct"}
+    });
+    parse_value(&hy2_ok).unwrap().validate().unwrap();
+
+    // bbr_profile 非 bbr 控制器或未知档位必须拒绝
+    for (cc, profile) in [
+        (Some("cubic"), "aggressive"),
+        (None, "standard"),
+        (Some("bbr"), "fast"),
+    ] {
+        let mut bad = hy2_ok.clone();
+        if let Some(cc) = cc {
+            bad["inbounds"][0]["congestion_control"] = json!(cc);
+        } else {
+            bad["inbounds"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("congestion_control");
+        }
+        bad["inbounds"][0]["bbr_profile"] = json!(profile);
+        let err = parse_value(&bad).and_then(|c| c.validate()).unwrap_err();
+        assert!(format!("{err:#}").contains("bbr_profile"), "{err:#}");
+    }
+
+    // kTLS 在 Trojan/AnyTLS/VMess TCP TLS 入站合法；单侧开启、QUIC/Hysteria2 或 RAW VLESS 必须拒绝
+    let trojan_ktls = json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "trojan", "tag": "t", "listen": "127.0.0.1:0",
+            "users": [{"name": "a", "password": "pw"}],
+            "security": {
+                "type": "tls",
+                "certificate": "/tmp/c.pem",
+                "private_key": "/tmp/k.pem",
+                "kernel_tx": true,
+                "kernel_rx": true
+            }
+        }],
+        "outbounds": [{"tag": "direct", "type": "direct"}],
+        "route": {"default": "direct"}
+    });
+    parse_value(&trojan_ktls).unwrap().validate().unwrap();
+
+    let mut half_ktls = trojan_ktls.clone();
+    half_ktls["inbounds"][0]["security"]["kernel_rx"] = json!(false);
+    assert!(
+        format!(
+            "{:#}",
+            parse_value(&half_ktls).and_then(|c| c.validate()).unwrap_err()
+        )
+        .contains("kernel_tx")
+    );
+
+    let mut quic_ktls = hy2_ok.clone();
+    quic_ktls["inbounds"][0]["security"]["kernel_tx"] = json!(true);
+    quic_ktls["inbounds"][0]["security"]["kernel_rx"] = json!(true);
+    assert!(
+        format!(
+            "{:#}",
+            parse_value(&quic_ktls).and_then(|c| c.validate()).unwrap_err()
+        )
+        .contains("kernel_tx")
+    );
+
+    let raw_vless_ktls = json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "vless", "tag": "v", "listen": "127.0.0.1:0",
+            "users": [{"name": "a", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "security": {
+                "type": "tls",
+                "certificate": "/tmp/c.pem",
+                "private_key": "/tmp/k.pem",
+                "kernel_tx": true,
+                "kernel_rx": true
+            }
+        }],
+        "outbounds": [{"tag": "direct", "type": "direct"}],
+        "route": {"default": "direct"}
+    });
+    assert!(
+        format!(
+            "{:#}",
+            parse_value(&raw_vless_ktls)
+                .and_then(|c| c.validate())
+                .unwrap_err()
+        )
+        .contains("kernel_tx")
+    );
 }

@@ -22,6 +22,9 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 x509-parser = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = { version = "=0.13.2", features = ["crypto", "pem", "ring"] }
 serde_json = { workspace = true }

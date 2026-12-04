@@ -249,20 +249,41 @@ pub(super) fn apply_outbound_security(
         "tls" => {
             let tls_settings = stream.and_then(|s| s.get("tlsSettings"));
             // Xray v26 用 pinnedPeerCertSha256 / verifyPeerCertByName 代替已移除的
-            // allowInsecure。这两项都在收紧信任条件，丢弃等于放宽。
-            if tls_settings
-                .and_then(|s| s.get("pinnedPeerCertSha256"))
-                .is_some_and(|value| match value {
-                    Value::Null => false,
-                    Value::String(text) => !text.trim().is_empty(),
-                    Value::Array(items) => !items.is_empty(),
-                    _ => true,
-                })
-            {
-                bail!(
-                    "outbounds[{index}] 的 TLS 使用 pinnedPeerCertSha256 证书固定，\
-                     dubhe 的 TLS 客户端不支持；继续转换会退化成只校验 CA"
-                );
+            // allowInsecure。pinnedPeerCertSha256 现可无损转换为 dubhe 的
+            // security.certificate_sha256；格式非法时仍 fail-closed。
+            let mut pinned_sha256 = Vec::new();
+            if let Some(raw_pins) = tls_settings.and_then(|s| s.get("pinnedPeerCertSha256")) {
+                match raw_pins {
+                    Value::Null => {}
+                    Value::String(text) => {
+                        for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let digest =
+                                crate::tls::parse_certificate_sha256(item).map_err(|err| {
+                                    anyhow!(
+                                        "outbounds[{index}] 的 TLS pinnedPeerCertSha256 无效: {err}"
+                                    )
+                                })?;
+                            pinned_sha256.push(crate::tls::format_certificate_sha256(&digest));
+                        }
+                    }
+                    Value::Array(items) => {
+                        for item in items {
+                            let text = item.as_str().ok_or_else(|| {
+                                anyhow!(
+                                    "outbounds[{index}] 的 TLS pinnedPeerCertSha256 数组项必须是字符串"
+                                )
+                            })?;
+                            let digest =
+                                crate::tls::parse_certificate_sha256(text).map_err(|err| {
+                                    anyhow!(
+                                        "outbounds[{index}] 的 TLS pinnedPeerCertSha256 无效: {err}"
+                                    )
+                                })?;
+                            pinned_sha256.push(crate::tls::format_certificate_sha256(&digest));
+                        }
+                    }
+                    _ => bail!("outbounds[{index}] 的 TLS pinnedPeerCertSha256 类型无效"),
+                }
             }
             if let Some(value) = tls_settings
                 .and_then(|s| s.get("verifyPeerCertByName"))
@@ -284,6 +305,7 @@ pub(super) fn apply_outbound_security(
                      dubhe 的 TLS 客户端允许 TLS 1.2；继续转换会放宽版本下限"
                 );
             }
+            let mut has_verify_cert = false;
             if let Some(certificates) = tls_settings
                 .and_then(|s| s.get("certificates"))
                 .and_then(Value::as_array)
@@ -300,10 +322,13 @@ pub(super) fn apply_outbound_security(
                         "outbounds[{index}] 的 TLS 使用 {usage} 证书（客户端证书/mTLS），\
                          dubhe 的 TLS 客户端不支持；继续转换会丢掉这项认证"
                     );
+                    has_verify_cert = true;
                 }
-                report.note(format!(
-                    "outbounds[{index}] 的 tlsSettings.certificates 是信任锚；请用 --ca-file 指定同一证书"
-                ));
+                if has_verify_cert {
+                    report.note(format!(
+                        "outbounds[{index}] 的 tlsSettings.certificates 是信任锚；请用 --ca-file 指定同一证书"
+                    ));
+                }
             }
             for field in ["alpn", "fingerprint"] {
                 if tls_settings
@@ -315,15 +340,25 @@ pub(super) fn apply_outbound_security(
                     ));
                 }
             }
-            let ca_file = ca_file.ok_or_else(|| {
-                anyhow!("outbounds[{index}] 使用 TLS；请用 --ca-file 指定信任锚 PEM")
-            })?;
             let server_name = tls_settings
                 .and_then(|s| s.get("serverName"))
                 .and_then(Value::as_str);
             let mut tls = Map::new();
             tls.insert("type".into(), json!("tls"));
-            tls.insert("ca_file".into(), json!(ca_file));
+            if pinned_sha256.is_empty() || has_verify_cert {
+                let ca_file = ca_file.ok_or_else(|| {
+                    anyhow!("outbounds[{index}] 使用 TLS；请用 --ca-file 指定信任锚 PEM")
+                })?;
+                tls.insert("ca_file".into(), json!(ca_file));
+            }
+            if !pinned_sha256.is_empty() {
+                tls.insert("certificate_sha256".into(), json!(pinned_sha256));
+                if !has_verify_cert {
+                    report.note(format!(
+                        "outbounds[{index}] 的 pinnedPeerCertSha256 已迁移为 security.certificate_sha256 证书指纹锁定"
+                    ));
+                }
+            }
             if let Some(server_name) = server_name {
                 tls.insert("server_name".into(), json!(server_name));
             }

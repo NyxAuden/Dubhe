@@ -335,11 +335,24 @@ struct CompiledRule {
     destination: Resolved,
 }
 
+/// 直连出站的源地址绑定选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectBind {
+    pub address: IpAddr,
+    pub no_port: bool,
+}
+
 /// 路由目标的解析结果：静态终端出站，或运行期动态选路的 urltest 组。
 #[derive(Clone, Debug)]
 enum Resolved {
-    /// `reverse` 出站额外携带自身 tag，用于查找已注册的 portal 隧道。
-    Static(OutboundKind, Option<Arc<ProxyOutbound>>, Option<Arc<str>>),
+    /// `reverse` 出站额外携带自身 tag，用于查找已注册的 portal 隧道；
+    /// `direct` 出站可选携带源地址绑定选项。
+    Static(
+        OutboundKind,
+        Option<Arc<ProxyOutbound>>,
+        Option<Arc<str>>,
+        Option<DirectBind>,
+    ),
     Urltest(Arc<UrltestGroup>),
 }
 
@@ -349,6 +362,7 @@ pub(crate) struct UrltestMember {
     pub(crate) tag: String,
     kind: OutboundKind,
     proxy: Option<Arc<ProxyOutbound>>,
+    direct_bind: Option<DirectBind>,
 }
 
 impl UrltestMember {
@@ -423,9 +437,9 @@ impl UrltestGroup {
             .min(self.members.len().saturating_sub(1))
     }
 
-    pub(crate) fn select(&self) -> (OutboundKind, Option<Arc<ProxyOutbound>>) {
+    pub(crate) fn select(&self) -> (OutboundKind, Option<Arc<ProxyOutbound>>, Option<DirectBind>) {
         let member = &self.members[self.selected_index()];
-        (member.kind, member.proxy.clone())
+        (member.kind, member.proxy.clone(), member.direct_bind)
     }
 
     pub(crate) fn update(&self, index: usize) {
@@ -594,6 +608,8 @@ pub struct Selected {
     pub proxy: Option<Arc<ProxyOutbound>>,
     /// `reverse` 出站的 tag；其他出站为 `None`。
     pub(crate) reverse: Option<Arc<str>>,
+    /// `direct` 出站的源地址绑定选项。
+    pub(crate) direct_bind: Option<DirectBind>,
     /// 是否由规则命中，而非回落到默认出站。
     pub(crate) matched: bool,
     /// 为判定 IP 规则而解析出的地址集合。
@@ -1021,22 +1037,24 @@ impl Router {
 
 fn resolved_select(destination: &Resolved, matched: bool) -> Selected {
     match destination {
-        Resolved::Static(kind, proxy, reverse) => Selected {
+        Resolved::Static(kind, proxy, reverse, direct_bind) => Selected {
             kind: *kind,
             proxy: proxy.clone(),
             reverse: reverse.clone(),
+            direct_bind: *direct_bind,
             matched,
             resolved: None,
             permitted: None,
         },
         Resolved::Urltest(group) => {
-            let (kind, proxy) = group.select();
+            let (kind, proxy, direct_bind) = group.select();
             Selected {
                 kind,
                 proxy,
                 resolved: None,
                 permitted: None,
                 reverse: None,
+                direct_bind,
                 matched,
             }
         }
@@ -1081,9 +1099,14 @@ fn resolve_outbound(
             let mut members = Vec::with_capacity(urltest.outbounds.len());
             for member in &urltest.outbounds {
                 match resolve_outbound(member, outbounds, proxies, groups, visiting)? {
-                    Resolved::Static(kind, proxy, _) => {
+                    Resolved::Static(kind, proxy, _, direct_bind) => {
                         let tag = outbounds[member.as_str()].tag.clone();
-                        members.push(UrltestMember { tag, kind, proxy });
+                        members.push(UrltestMember {
+                            tag,
+                            kind,
+                            proxy,
+                            direct_bind,
+                        });
                     }
                     // 嵌套 urltest 已在配置校验阶段拒绝；直接构造的配置这里也
                     // 失败关闭，避免探测与选路语义变成两跳。
@@ -1099,10 +1122,20 @@ fn resolve_outbound(
         }
         _ => {
             let kind = outbound.kind();
+            let direct_bind = match &outbound.spec {
+                crate::config::OutboundSpec::Direct(direct) => {
+                    direct.bind_address.map(|address| DirectBind {
+                        address,
+                        no_port: direct.bind_address_no_port,
+                    })
+                }
+                _ => None,
+            };
             Ok(Resolved::Static(
                 kind,
                 proxies.get(tag).cloned(),
                 (kind == OutboundKind::Reverse).then(|| Arc::<str>::from(outbound.tag.as_str())),
+                direct_bind,
             ))
         }
     }

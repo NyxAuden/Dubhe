@@ -293,6 +293,16 @@ impl Config {
                             "inbounds[{index}].congestion_control 仅支持cubic/new_reno/bbr"
                         );
                     }
+                    if let Some(profile) = hy2.bbr_profile.as_deref() {
+                        ensure!(
+                            hy2.congestion_control.as_deref() == Some("bbr"),
+                            "inbounds[{index}].bbr_profile 仅在 congestion_control=bbr 时生效"
+                        );
+                        ensure!(
+                            matches!(profile, "conservative" | "standard" | "aggressive"),
+                            "inbounds[{index}].bbr_profile 仅支持 conservative/standard/aggressive"
+                        );
+                    }
                     if let Some(obfs) = &hy2.obfs {
                         ensure!(
                             !obfs.password.0.is_empty(),
@@ -404,6 +414,16 @@ impl Config {
                         ensure!(
                             matches!(value.as_str(), "cubic" | "new_reno" | "bbr"),
                             "inbounds[{index}].congestion_control 仅支持 cubic/new_reno/bbr"
+                        );
+                    }
+                    if let Some(profile) = tuic.bbr_profile.as_deref() {
+                        ensure!(
+                            tuic.congestion_control.as_deref() == Some("bbr"),
+                            "inbounds[{index}].bbr_profile 仅在 congestion_control=bbr 时生效"
+                        );
+                        ensure!(
+                            matches!(profile, "conservative" | "standard" | "aggressive"),
+                            "inbounds[{index}].bbr_profile 仅支持 conservative/standard/aggressive"
                         );
                     }
                     ensure!(!tuic.users.is_empty(), "inbounds[{index}].users 不得为空");
@@ -520,15 +540,41 @@ impl Config {
                     }
                 }
             }
-            if let Some((certificate, private_key)) = inbound.tls_paths() {
+            if let Some(tls) = inbound.tls_server() {
                 ensure!(
-                    !certificate.as_os_str().is_empty(),
+                    !tls.certificate.as_os_str().is_empty(),
                     "inbounds[{index}].security.certificate 不得为空"
                 );
                 ensure!(
-                    !private_key.as_os_str().is_empty(),
+                    !tls.private_key.as_os_str().is_empty(),
                     "inbounds[{index}].security.private_key 不得为空"
                 );
+                ensure!(
+                    tls.kernel_tx == tls.kernel_rx,
+                    "inbounds[{index}].security: rustls kTLS 需同时开启 kernel_tx 与 kernel_rx"
+                );
+                if tls.kernel_tx && tls.kernel_rx {
+                    let is_udp_or_quic = matches!(
+                        inbound.spec,
+                        InboundSpec::Hysteria2(_) | InboundSpec::Tuic(_)
+                    ) || matches!(
+                        &inbound.transport,
+                        Some(InboundTransport::Quic(_) | InboundTransport::Kcp(_))
+                    ) || matches!(
+                        &inbound.transport,
+                        Some(InboundTransport::Xhttp(xhttp)) if xhttp.h3
+                    );
+                    ensure!(
+                        !is_udp_or_quic,
+                        "inbounds[{index}].security: kernel_tx/kernel_rx 仅适用于 TCP/TLS 入站，不支持 QUIC/UDP 协议"
+                    );
+                    let is_raw_vless =
+                        matches!(inbound.spec, InboundSpec::Vless(_)) && inbound.transport.is_none();
+                    ensure!(
+                        !is_raw_vless,
+                        "inbounds[{index}].security: RAW VLESS 使用受控记录层（Vision），不支持 kernel_tx/kernel_rx"
+                    );
+                }
             }
         }
         // ShadowTLS 认证后的明文流只能交给同配置内的明文 TCP 入站。

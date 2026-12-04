@@ -72,26 +72,7 @@ impl Config {
                             ),
                             "outbounds[{index}] 不支持 security.type=tls"
                         );
-                        ensure!(
-                            !tls.ca_file.is_empty()
-                                && tls.ca_file.is_ascii()
-                                && !tls
-                                    .ca_file
-                                    .chars()
-                                    .any(|ch| ch == '\0' || ch == '\r' || ch == '\n'),
-                            "outbounds[{index}].security.ca_file 必须是非空 ASCII 路径且不含控制字符"
-                        );
-                        if let Some(name) = &tls.server_name {
-                            ensure!(
-                                !name.is_empty()
-                                    && name.len() <= 253
-                                    && name.is_ascii()
-                                    && !name
-                                        .chars()
-                                        .any(|ch| ch.is_ascii_whitespace() || ch == '\0'),
-                                "outbounds[{index}].security.server_name 无效"
-                            );
-                        }
+                        tls.validate(&format!("outbounds[{index}].security"))?;
                     }
                     OutboundSecurity::Reality(reality) => {
                         ensure!(
@@ -181,7 +162,19 @@ impl Config {
             };
 
             match &outbound.spec {
-                OutboundSpec::Direct | OutboundSpec::Reject => {}
+                OutboundSpec::Direct(direct) => {
+                    if let Some(ip) = direct.bind_address {
+                        ensure!(
+                            !ip.is_unspecified() && !ip.is_multicast(),
+                            "outbounds[{index}].bind_address 不能是未指定地址或组播地址"
+                        );
+                    }
+                    ensure!(
+                        !direct.bind_address_no_port || direct.bind_address.is_some(),
+                        "outbounds[{index}].bind_address_no_port 需要同时配置 bind_address"
+                    );
+                }
+                OutboundSpec::Reject => {}
                 OutboundSpec::Socks5(s) => {
                     ensure!(
                         s.username.is_some() == s.password.is_some(),
@@ -295,6 +288,16 @@ impl Config {
                             "outbounds[{index}].congestion_control 仅支持cubic/new_reno/bbr"
                         );
                     }
+                    if let Some(profile) = s.bbr_profile.as_deref() {
+                        ensure!(
+                            s.congestion_control.as_deref() == Some("bbr"),
+                            "outbounds[{index}].bbr_profile 仅在 congestion_control=bbr 时生效"
+                        );
+                        ensure!(
+                            matches!(profile, "conservative" | "standard" | "aggressive"),
+                            "outbounds[{index}].bbr_profile 仅支持 conservative/standard/aggressive"
+                        );
+                    }
                     for (name, value) in [("up_mbps", s.up_mbps), ("down_mbps", s.down_mbps)] {
                         if let Some(mbps) = value {
                             let bps = mbps.checked_mul(1_000_000).ok_or_else(|| {
@@ -342,6 +345,16 @@ impl Config {
                         ensure!(
                             matches!(algorithm, "cubic" | "new_reno" | "new-reno" | "bbr"),
                             "outbounds[{index}].congestion_control 仅支持cubic/new_reno/bbr"
+                        );
+                    }
+                    if let Some(profile) = s.bbr_profile.as_deref() {
+                        ensure!(
+                            s.congestion_control.as_deref() == Some("bbr"),
+                            "outbounds[{index}].bbr_profile 仅在 congestion_control=bbr 时生效"
+                        );
+                        ensure!(
+                            matches!(profile, "conservative" | "standard" | "aggressive"),
+                            "outbounds[{index}].bbr_profile 仅支持 conservative/standard/aggressive"
                         );
                     }
                 }

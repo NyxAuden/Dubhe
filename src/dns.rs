@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -84,16 +84,39 @@ impl Encrypted {
     }
 }
 
-/// 加密 DNS 的本地缓存上限与最短/最长缓存时间。
+/// 加密 DNS 与乐观缓存的本地缓存上限及最短/最长 TTL。
 ///
-/// hickory 自身带缓存；DoT/DoH 直接实现，需要缓存以避免 UDP 每包查询。
+/// hickory 自身带缓存；DoT/DoH 直接实现，启用 `optimistic` 时所有后端统一走此缓存以支持
+/// stale-while-revalidate（过期先行返回 + 后台去重刷新）。
 const CACHE_ENTRIES: usize = 1024;
 const CACHE_MIN_TTL: u32 = 1;
 const CACHE_MAX_TTL: u32 = 3600;
+const DEFAULT_OPTIMISTIC_TIMEOUT: Duration = Duration::from_secs(3600);
 
 struct CacheEntry {
     expires: Instant,
+    stale_until: Instant,
     addresses: Vec<IpAddr>,
+}
+
+enum CacheLookup {
+    Fresh(Vec<IpAddr>),
+    Stale(Vec<IpAddr>),
+    Miss,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashSet<(usize, String)>>>,
+    entry: (usize, String),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.entry);
+    }
 }
 
 /// 按域名选择后端的规则；匹配语义与路由规则一致。
@@ -131,6 +154,9 @@ pub struct Dns {
     hosts: Arc<HashMap<String, Vec<IpAddr>>>,
     /// 键按后端分组嵌套，命中缓存时借用 `&str` 零分配查找。
     cache: Arc<Mutex<HashMap<usize, HashMap<String, CacheEntry>>>>,
+    /// 乐观缓存后台刷新去重表：同一 `(group, key)` 最多并发一次后台刷新。
+    in_flight: Arc<Mutex<HashSet<(usize, String)>>>,
+    optimistic_timeout: Option<Duration>,
     permits: Arc<Semaphore>,
     deadline: Duration,
 }
@@ -304,11 +330,19 @@ impl Dns {
                 .collect();
             hosts.insert(normalize_domain(domain), ips);
         }
+        let optimistic_timeout = config.optimistic.then(|| {
+            config
+                .optimistic_timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_OPTIMISTIC_TIMEOUT)
+        });
         Ok(Self {
             backend,
             rules: Arc::new(rules),
             hosts: Arc::new(hosts),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            optimistic_timeout,
             permits: Arc::new(Semaphore::new(max_queries)),
             deadline,
         })
@@ -320,6 +354,8 @@ impl Dns {
             rules: Arc::new(Vec::new()),
             hosts: Arc::new(HashMap::new()),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            optimistic_timeout: None,
             permits: Arc::new(Semaphore::new(max_queries)),
             deadline,
         }
@@ -376,39 +412,79 @@ impl Dns {
     async fn lookup(&self, domain: &str) -> io::Result<Vec<IpAddr>> {
         let key = normalize_domain(domain);
         let (group, backend) = self.backend_for(&key);
-        match backend {
-            Backend::Hickory(resolver) => {
-                let response = resolver
-                    .lookup_ip(domain)
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "DNS 解析失败"))?;
-                Ok(response.iter().collect())
-            }
-            Backend::Encrypted(encrypted) => {
-                if let Some(addresses) = self.cache_get(group, &key) {
+        let use_cache =
+            self.optimistic_timeout.is_some() || !matches!(backend, Backend::Hickory(_));
+        if use_cache {
+            match self.cache_get(group, &key) {
+                CacheLookup::Fresh(addresses) => return Ok(addresses),
+                CacheLookup::Stale(addresses) => {
+                    self.spawn_optimistic_refresh(group, key, domain, backend.clone());
                     return Ok(addresses);
                 }
-                let (addresses, ttl) = Self::lookup_encrypted(encrypted, domain).await?;
-                self.cache_put(group, key, &addresses, ttl);
-                Ok(addresses)
+                CacheLookup::Miss => {}
+            }
+        }
+        let (addresses, ttl) = Self::query_backend(backend, domain).await?;
+        if use_cache {
+            self.cache_put(group, key, &addresses, ttl);
+        }
+        Ok(addresses)
+    }
+
+    fn spawn_optimistic_refresh(
+        &self,
+        group: usize,
+        key: String,
+        domain: &str,
+        backend: Backend,
+    ) {
+        {
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !in_flight.insert((group, key.clone())) {
+                return;
+            }
+        }
+        let dns = self.clone();
+        let domain = domain.to_owned();
+        tokio::spawn(async move {
+            let _guard = InFlightGuard {
+                in_flight: dns.in_flight.clone(),
+                entry: (group, key.clone()),
+            };
+            // 后台刷新绝不抢占/阻塞前台查询预算：额度耗尽时跳过本次刷新。
+            let Ok(_permit) = dns.permits.clone().try_acquire_owned() else {
+                return;
+            };
+            if let Ok(Ok((addresses, ttl))) =
+                timeout(dns.deadline, Self::query_backend(&backend, &domain)).await
+                && !addresses.is_empty()
+            {
+                dns.cache_put(group, key, &addresses, ttl);
+            }
+        });
+    }
+
+    async fn query_backend(backend: &Backend, domain: &str) -> io::Result<(Vec<IpAddr>, u32)> {
+        match backend {
+            Backend::Hickory(_) | Backend::Encrypted(_) => {
+                Self::backend_lookup(backend, domain).await
             }
             Backend::Race(backends) => {
-                if let Some(addresses) = self.cache_get(group, &key) {
-                    return Ok(addresses);
-                }
                 let mut tasks = JoinSet::new();
-                for backend in backends {
-                    let backend = backend.clone();
+                for sub in backends {
+                    let sub = sub.clone();
                     let domain = domain.to_owned();
-                    tasks.spawn(async move { Self::backend_lookup(&backend, &domain).await });
+                    tasks.spawn(async move { Self::backend_lookup(&sub, &domain).await });
                 }
                 let mut last_error = None;
                 while let Some(joined) = tasks.join_next().await {
                     match joined {
                         Ok(Ok((addresses, ttl))) if !addresses.is_empty() => {
                             tasks.abort_all();
-                            self.cache_put(group, key, &addresses, ttl);
-                            return Ok(addresses);
+                            return Ok((addresses, ttl));
                         }
                         Ok(Ok(_)) => {
                             last_error =
@@ -426,15 +502,23 @@ impl Dns {
         }
     }
 
-    fn cache_get(&self, group: usize, key: &str) -> Option<Vec<IpAddr>> {
+    fn cache_get(&self, group: usize, key: &str) -> CacheLookup {
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let bucket = cache.get_mut(&group)?;
-        let entry = bucket.get(key)?;
-        if entry.expires <= Instant::now() {
-            bucket.remove(key);
-            return None;
+        let Some(bucket) = cache.get_mut(&group) else {
+            return CacheLookup::Miss;
+        };
+        let Some(entry) = bucket.get(key) else {
+            return CacheLookup::Miss;
+        };
+        let now = Instant::now();
+        if now < entry.expires {
+            return CacheLookup::Fresh(entry.addresses.clone());
         }
-        Some(entry.addresses.clone())
+        if now < entry.stale_until {
+            return CacheLookup::Stale(entry.addresses.clone());
+        }
+        bucket.remove(key);
+        CacheLookup::Miss
     }
 
     fn cache_put(&self, group: usize, key: String, addresses: &[IpAddr], ttl: u32) {
@@ -443,11 +527,23 @@ impl Dns {
         }
         let ttl = ttl.clamp(CACHE_MIN_TTL, CACHE_MAX_TTL);
         let now = Instant::now();
+        let expires = now + Duration::from_secs(u64::from(ttl));
+        let stale_until = match self.optimistic_timeout {
+            Some(grace) => expires + grace,
+            None => expires,
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
         let total: usize = cache.values().map(HashMap::len).sum();
         if total >= CACHE_ENTRIES {
             for bucket in cache.values_mut() {
-                bucket.retain(|_, entry| entry.expires > now);
+                bucket.retain(|_, entry| entry.stale_until > now);
+            }
+            let remaining: usize = cache.values().map(HashMap::len).sum();
+            if remaining >= CACHE_ENTRIES {
+                // 优先淘汰已进入过期宽限期的陈旧条目，避免陈旧项挤占新鲜记录容量。
+                for bucket in cache.values_mut() {
+                    bucket.retain(|_, entry| entry.expires > now);
+                }
             }
             let remaining: usize = cache.values().map(HashMap::len).sum();
             if remaining >= CACHE_ENTRIES {
@@ -457,7 +553,8 @@ impl Dns {
         cache.entry(group).or_default().insert(
             key,
             CacheEntry {
-                expires: now + Duration::from_secs(u64::from(ttl)),
+                expires,
+                stale_until,
                 addresses: addresses.to_vec(),
             },
         );
@@ -799,4 +896,145 @@ fn parse_response(bytes: &[u8], record_type: RecordType) -> io::Result<(Vec<IpAd
         }
     }
     Ok((addresses, ttl))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::Ipv4Addr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use hickory_resolver::{
+        config::ResolveHosts,
+        proto::{
+            op::MessageType,
+            rr::{Record, rdata::A},
+        },
+    };
+    use tokio::net::UdpSocket;
+
+    use super::*;
+
+    async fn spawn_mock_dns(
+        answer_ip: Ipv4Addr,
+        delay: Duration,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let Ok(req) = Message::from_vec(&buf[..len]) else {
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::NoError;
+                for query in &req.queries {
+                    resp.add_query(query.clone());
+                    if query.query_type() == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            60,
+                            RData::A(A(answer_ip)),
+                        ));
+                    }
+                }
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = socket.send_to(&wire, peer).await;
+                }
+            }
+        });
+        (addr, queries, handle)
+    }
+
+    #[tokio::test]
+    async fn optimistic_cache_returns_stale_immediately_and_deduplicates_background_refresh() {
+        let fresh_ip = Ipv4Addr::new(198, 51, 100, 42);
+        let stale_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let (dns_addr, query_count, server) =
+            spawn_mock_dns(fresh_ip, Duration::from_millis(80)).await;
+
+        let mut opts = ResolverOpts::default();
+        opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+        opts.use_hosts_file = ResolveHosts::Never;
+        opts.attempts = 1;
+        let mut dns = Dns::new(
+            udp_resolver(dns_addr, opts).unwrap(),
+            16,
+            Duration::from_secs(2),
+        );
+        dns.optimistic_timeout = Some(Duration::from_secs(300));
+
+        // 注入一条 TTL 已过期但仍在宽限窗口内的旧缓存条目。
+        let now = Instant::now();
+        dns.cache.lock().unwrap().entry(0).or_default().insert(
+            "opt.example".to_owned(),
+            CacheEntry {
+                expires: now - Duration::from_secs(5),
+                stale_until: now + Duration::from_secs(60),
+                addresses: vec![stale_ip],
+            },
+        );
+
+        let target = Target {
+            host: Host::Domain("opt.example".into()),
+            port: 443,
+        };
+        // 8 个并发查询全部应立即拿到旧地址（不等待 80ms 上游延迟），且只触发 1 次后台刷新。
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dns = dns.clone();
+            let target = target.clone();
+            handles.push(tokio::spawn(async move { dns.resolve(&target).await }));
+        }
+        for handle in handles {
+            let addrs = handle.await.unwrap().unwrap();
+            assert_eq!(addrs, vec![SocketAddr::new(stale_ip, 443)]);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(60),
+            "乐观缓存陈旧命中必须立即返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+
+        // 等待后台刷新完成后，缓存应更新为新地址，且上游仅收到 1 次查询。
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            query_count.load(Ordering::SeqCst),
+            1,
+            "并发陈旧命中必须去重为单次后台刷新"
+        );
+        let refreshed = dns.resolve(&target).await.unwrap();
+        assert_eq!(refreshed, vec![SocketAddr::new(IpAddr::V4(fresh_ip), 443)]);
+        assert_eq!(query_count.load(Ordering::SeqCst), 1, "新鲜缓存应直接命中");
+
+        // 超过 stale_until 后必须视为 miss 并前台同步解析。
+        let expired = Instant::now() - Duration::from_secs(1);
+        dns.cache.lock().unwrap().entry(0).or_default().insert(
+            "expired.example".to_owned(),
+            CacheEntry {
+                expires: expired - Duration::from_secs(10),
+                stale_until: expired,
+                addresses: vec![stale_ip],
+            },
+        );
+        let expired_target = Target {
+            host: Host::Domain("expired.example".into()),
+            port: 80,
+        };
+        let resolved = dns.resolve(&expired_target).await.unwrap();
+        assert_eq!(resolved, vec![SocketAddr::new(IpAddr::V4(fresh_ip), 80)]);
+
+        server.abort();
+    }
 }

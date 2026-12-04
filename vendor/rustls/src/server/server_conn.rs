@@ -980,6 +980,11 @@ impl UnbufferedServerConnection {
         self.inner.dangerous_extract_secrets()
     }
 
+    /// Retrieves the server name, if any, used to select the certificate and private key.
+    pub fn server_name(&self) -> Option<&str> {
+        self.inner.core.get_sni_str()
+    }
+
     /// Extract secrets and an [`KernelConnection`] object.
     ///
     /// This allows you use rustls to manage keys and then manage encryption and

@@ -32,6 +32,7 @@
 use std::{io, sync::Arc};
 
 use quinn::TransportConfig;
+use quinn_proto::congestion::{BbrConfig, BbrProfile};
 
 /// QUIC 拥塞控制算法。
 ///
@@ -43,21 +44,49 @@ pub(crate) enum CongestionControl {
     #[default]
     Cubic,
     NewReno,
-    Bbr,
+    Bbr(BbrProfile),
 }
 
 impl CongestionControl {
     /// 解析配置文本。接受上游常见的下划线与连字符写法。
+    #[cfg(test)]
     pub(crate) fn parse(value: &str) -> io::Result<Self> {
-        match value {
-            "cubic" => Ok(Self::Cubic),
-            "new_reno" | "new-reno" => Ok(Self::NewReno),
-            "bbr" => Ok(Self::Bbr),
-            _ => Err(io::Error::new(
+        Self::parse_with_profile(value, None)
+    }
+
+    /// 解析拥塞控制算法及可选 `bbr_profile` 档位（`conservative`/`standard`/`aggressive`）。
+    pub(crate) fn parse_with_profile(value: &str, bbr_profile: Option<&str>) -> io::Result<Self> {
+        let algorithm = match value {
+            "cubic" => Self::Cubic,
+            "new_reno" | "new-reno" => Self::NewReno,
+            "bbr" => {
+                let profile = match bbr_profile {
+                    None | Some("standard") => BbrProfile::Standard,
+                    Some("conservative") => BbrProfile::Conservative,
+                    Some("aggressive") => BbrProfile::Aggressive,
+                    Some(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "TUIC bbr_profile 无效（仅支持 conservative/standard/aggressive）",
+                        ));
+                    }
+                };
+                return Ok(Self::Bbr(profile));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TUIC 拥塞控制算法无效（仅支持 cubic/new_reno/bbr）",
+                ));
+            }
+        };
+        if bbr_profile.is_some() {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "TUIC 拥塞控制算法无效（仅支持 cubic/new_reno/bbr）",
-            )),
+                "TUIC bbr_profile 仅在 congestion_control=bbr 时生效",
+            ));
         }
+        Ok(algorithm)
     }
 
     #[cfg(test)]
@@ -65,7 +94,7 @@ impl CongestionControl {
         match self {
             Self::Cubic => "cubic",
             Self::NewReno => "new_reno",
-            Self::Bbr => "bbr",
+            Self::Bbr(_) => "bbr",
         }
     }
 
@@ -77,8 +106,11 @@ impl CongestionControl {
             Self::NewReno => transport.congestion_controller_factory(Arc::new(
                 quinn::congestion::NewRenoConfig::default(),
             )),
-            Self::Bbr => transport
-                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default())),
+            Self::Bbr(profile) => {
+                let mut config = BbrConfig::default();
+                config.profile(profile);
+                transport.congestion_controller_factory(Arc::new(config))
+            }
         };
     }
 }
@@ -163,10 +195,23 @@ mod tests {
         );
         assert_eq!(
             CongestionControl::parse("bbr").unwrap(),
-            CongestionControl::Bbr
+            CongestionControl::Bbr(quinn_proto::congestion::BbrProfile::Standard)
         );
+        assert_eq!(
+            CongestionControl::parse_with_profile("bbr", Some("conservative")).unwrap(),
+            CongestionControl::Bbr(quinn_proto::congestion::BbrProfile::Conservative)
+        );
+        assert_eq!(
+            CongestionControl::parse_with_profile("bbr", Some("aggressive")).unwrap(),
+            CongestionControl::Bbr(quinn_proto::congestion::BbrProfile::Aggressive)
+        );
+        assert!(CongestionControl::parse_with_profile("cubic", Some("aggressive")).is_err());
+        assert!(CongestionControl::parse_with_profile("bbr", Some("turbo")).is_err());
         assert_eq!(CongestionControl::default(), CongestionControl::Cubic);
-        assert_eq!(CongestionControl::Bbr.as_str(), "bbr");
+        assert_eq!(
+            CongestionControl::Bbr(quinn_proto::congestion::BbrProfile::Standard).as_str(),
+            "bbr"
+        );
         for invalid in ["", "reno", "BBR", "cubic "] {
             assert!(CongestionControl::parse(invalid).is_err(), "{invalid:?}");
         }
@@ -174,12 +219,19 @@ mod tests {
 
     #[test]
     fn all_congestion_controllers_apply_to_transport_config() {
-        // quinn 0.11.19 同时提供 Cubic/NewReno/BBR；这里验证三种工厂都能写入
-        // TransportConfig，而不是伪造算法或静默回退。
+        // quinn 0.11.19 同时提供 Cubic/NewReno/BBR；这里验证所有算法与 BBR 档位都能写入
+        // TransportConfig，且三个 BBR 档位具备区分化的增益参数。
+        use quinn_proto::congestion::BbrProfile;
+        assert!(BbrProfile::Conservative.probe_bw_cwnd_gain() < BbrProfile::Standard.probe_bw_cwnd_gain());
+        assert!(BbrProfile::Standard.probe_bw_cwnd_gain() < BbrProfile::Aggressive.probe_bw_cwnd_gain());
+        assert!(BbrProfile::Conservative.pacing_gains()[0] < BbrProfile::Standard.pacing_gains()[0]);
+        assert!(BbrProfile::Standard.pacing_gains()[0] < BbrProfile::Aggressive.pacing_gains()[0]);
         for algorithm in [
             CongestionControl::Cubic,
             CongestionControl::NewReno,
-            CongestionControl::Bbr,
+            CongestionControl::Bbr(BbrProfile::Conservative),
+            CongestionControl::Bbr(BbrProfile::Standard),
+            CongestionControl::Bbr(BbrProfile::Aggressive),
         ] {
             let mut transport = TransportConfig::default();
             algorithm.apply(&mut transport);
@@ -272,9 +324,14 @@ mod tests {
     #[tokio::test]
     async fn zero_rtt_loopback_delivers_early_streams() {
         let (tls, certificate) = server_tls();
-        let prepared =
-            super::super::prepare(test_options(ZeroRtt::Enabled, CongestionControl::Bbr), tls)
-                .unwrap();
+        let prepared = super::super::prepare(
+            test_options(
+                ZeroRtt::Enabled,
+                CongestionControl::Bbr(quinn_proto::congestion::BbrProfile::Standard),
+            ),
+            tls,
+        )
+        .unwrap();
         let server = Endpoint::server(
             prepared.server.clone(),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

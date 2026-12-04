@@ -41,23 +41,70 @@ fn is_default_tuic_udp_mode(value: &TuicUdpRelayMode) -> bool {
 
 /// 到上游代理的 TLS 参数。
 ///
-/// 本内核不内置公网根证书：`ca_file` 必须是 PEM 证书链，避免把系统信任库
-/// 的存在当成隐式安全默认。
+/// 本内核不内置公网根证书：`ca_file`（PEM 证书链）与 `certificate_sha256`（服务端叶证书
+/// DER 的 SHA-256 指纹锁定）至少配置其一，避免把系统信任库的存在当成隐式安全默认。
+/// 同时配置两者时，服务端证书必须既通过 CA 链与主机名校验，又匹配固定指纹。
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundTls {
-    /// 信任锚 PEM 文件路径。
-    pub ca_file: String,
+    /// 信任锚 PEM 文件路径；未配置 `certificate_sha256` 时必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// 服务端叶证书 DER 的 SHA-256 指纹列表（64 位十六进制或冒号分隔字节对，命中任一即信任）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate_sha256: Vec<String>,
     /// 证书校验名/SNI；省略时使用 `endpoint` 的主机名（IP 端点按 IP 校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
+}
+
+impl OutboundTls {
+    /// 校验出站 TLS 信任参数（fail-closed：绝不隐式信任系统根证书或跳过校验）。
+    pub fn validate(&self, path: &str) -> Result<()> {
+        ensure!(
+            self.ca_file.is_some() || !self.certificate_sha256.is_empty(),
+            "{path} 缺少必填字段 ca_file 或 certificate_sha256"
+        );
+        if let Some(ca_file) = &self.ca_file {
+            ensure!(
+                !ca_file.trim().is_empty()
+                    && ca_file.is_ascii()
+                    && !ca_file.chars().any(|ch| ch.is_control()),
+                "{path}.ca_file 必须是非空 ASCII 路径且不含控制字符"
+            );
+        }
+        if !self.certificate_sha256.is_empty() {
+            ensure!(
+                self.certificate_sha256.len() <= dubhe_tls::MAX_CERTIFICATE_SHA256_PINS,
+                "{path}.certificate_sha256 数量不得超过 {}",
+                dubhe_tls::MAX_CERTIFICATE_SHA256_PINS
+            );
+            for (pin_idx, pin) in self.certificate_sha256.iter().enumerate() {
+                dubhe_tls::parse_certificate_sha256(pin).map_err(|err| {
+                    anyhow::anyhow!("{path}.certificate_sha256[{pin_idx}] 无效: {err}")
+                })?;
+            }
+        }
+        if let Some(name) = &self.server_name {
+            ensure!(
+                (1..=253).contains(&name.len())
+                    && name.is_ascii()
+                    && !name
+                        .chars()
+                        .any(|ch| ch.is_ascii_whitespace() || ch.is_control()),
+                "{path}.server_name 无效"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for OutboundTls {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("OutboundTls")
-            .field("ca_file", &"[REDACTED]")
+            .field("ca_file", &self.ca_file.as_ref().map(|_| "[REDACTED]"))
+            .field("certificate_sha256_count", &self.certificate_sha256.len())
             .field("server_name", &self.server_name)
             .finish()
     }
@@ -363,21 +410,9 @@ impl OutboundTransport {
                     }
                     let dl_has_tls = match &dl.security {
                         Some(OutboundSecurity::Tls(tls)) => {
-                            ensure!(
-                                !tls.ca_file.trim().is_empty()
-                                    && !tls.ca_file.chars().any(|ch| ch.is_control()),
-                                "outbounds[{index}].transport.download_settings.security.ca_file 无效"
-                            );
-                            if let Some(name) = &tls.server_name {
-                                ensure!(
-                                    (1..=253).contains(&name.len())
-                                        && name.is_ascii()
-                                        && !name
-                                            .chars()
-                                            .any(|ch| ch.is_ascii_whitespace() || ch.is_control()),
-                                    "outbounds[{index}].transport.download_settings.security.server_name 无效"
-                                );
-                            }
+                            tls.validate(&format!(
+                                "outbounds[{index}].transport.download_settings.security"
+                            ))?;
                             true
                         }
                         Some(OutboundSecurity::Reality(reality)) => {
@@ -492,7 +527,7 @@ pub struct Outbound {
 
 #[derive(Clone, Debug)]
 pub enum OutboundSpec {
-    Direct,
+    Direct(DirectOutbound),
     Reject,
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
@@ -511,6 +546,19 @@ pub enum OutboundSpec {
     Reverse(ReverseOutbound),
     Selector(SelectorOutbound),
     Urltest(UrltestOutbound),
+}
+
+/// 直连出站参数；所有字段均可省略，与既有 `{"type":"direct","tag":"direct"}` 完全兼容。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectOutbound {
+    /// 可选出口源 IP（IPv4 或 IPv6）；仅在目标地址族匹配时生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<std::net::IpAddr>,
+    /// Linux 专用：在 `bind(bind_address:0)` 前启用 `IP_BIND_ADDRESS_NO_PORT`，
+    /// 让内核在 `connect()` 时按四元组延迟分配临时端口，防止多出口高并发端口枯竭。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bind_address_no_port: bool,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -836,6 +884,9 @@ pub struct Hysteria2Outbound {
     /// 非 Brutal 模式的回退拥塞控制：`cubic`（缺省）、`new_reno` 或 `bbr`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
+    /// BBR 增益档位：`conservative`、`standard`（缺省）或 `aggressive`（仅 `congestion_control = "bbr"` 时有效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
     /// 禁用 Brutal 丢包补偿（默认 false）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub disable_loss_compensation: bool,
@@ -851,6 +902,7 @@ impl fmt::Debug for Hysteria2Outbound {
             .field("up_mbps", &self.up_mbps)
             .field("down_mbps", &self.down_mbps)
             .field("congestion_control", &self.congestion_control)
+            .field("bbr_profile", &self.bbr_profile)
             .field("disable_loss_compensation", &self.disable_loss_compensation)
             .finish()
     }
@@ -866,6 +918,9 @@ pub struct TuicOutbound {
     pub udp_relay_mode: TuicUdpRelayMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
+    /// BBR 增益档位：`conservative`、`standard`（缺省）或 `aggressive`（仅 `congestion_control = "bbr"` 时有效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub zero_rtt_handshake: bool,
 }
@@ -876,6 +931,7 @@ impl TuicOutbound {
         TuicClientOptions {
             udp_relay_mode: self.udp_relay_mode,
             congestion_control: self.congestion_control.clone(),
+            bbr_profile: self.bbr_profile.clone(),
             zero_rtt_handshake: self.zero_rtt_handshake,
         }
     }
@@ -890,6 +946,7 @@ impl fmt::Debug for TuicOutbound {
             .field("password", &"[REDACTED]")
             .field("udp_relay_mode", &self.udp_relay_mode)
             .field("congestion_control", &self.congestion_control)
+            .field("bbr_profile", &self.bbr_profile)
             .field("zero_rtt_handshake", &self.zero_rtt_handshake)
             .finish()
     }
@@ -1049,10 +1106,7 @@ impl<'de> Deserialize<'de> for Outbound {
         let security: Option<OutboundSecurity> = take_optional_non_null(&mut map, "security")?;
 
         let spec = match kind.as_str() {
-            "direct" => {
-                let _: EmptyOutbound = parse_spec(map)?;
-                OutboundSpec::Direct
-            }
+            "direct" => OutboundSpec::Direct(parse_spec(map)?),
             "reject" => {
                 let _: EmptyOutbound = parse_spec(map)?;
                 OutboundSpec::Reject
@@ -1100,7 +1154,8 @@ impl Serialize for Outbound {
         use serde::ser::Error as _;
 
         let body = match &self.spec {
-            OutboundSpec::Direct | OutboundSpec::Reject => Ok(serde_json::json!({})),
+            OutboundSpec::Direct(value) => serde_json::to_value(value),
+            OutboundSpec::Reject => Ok(serde_json::json!({})),
             OutboundSpec::Socks5(value) => serde_json::to_value(value),
             OutboundSpec::Http(value) => serde_json::to_value(value),
             OutboundSpec::Vless(value) => serde_json::to_value(value),
@@ -1256,7 +1311,7 @@ impl OutboundKind {
 impl Outbound {
     pub fn kind(&self) -> OutboundKind {
         match &self.spec {
-            OutboundSpec::Direct => OutboundKind::Direct,
+            OutboundSpec::Direct(_) => OutboundKind::Direct,
             OutboundSpec::Reject => OutboundKind::Reject,
             OutboundSpec::Socks5(_) => OutboundKind::Socks5,
             OutboundSpec::Http(_) => OutboundKind::Http,
@@ -1310,7 +1365,7 @@ impl Outbound {
                 .endpoint
                 .as_deref()
                 .or_else(|| s.peers.first().map(|peer| peer.endpoint.as_str())),
-            OutboundSpec::Direct
+            OutboundSpec::Direct(_)
             | OutboundSpec::Reject
             | OutboundSpec::Nw3Vector(_)
             | OutboundSpec::Reverse(_)

@@ -599,12 +599,14 @@ impl Server {
                         .map_err(|error| {
                         anyhow::anyhow!("入口 {} Hysteria2 带宽配置无效: {error}", inbound.tag())
                     })?;
-                let congestion_control = crate::transport::hysteria2::FallbackCongestion::parse(
-                    hy2.congestion_control.as_deref(),
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!("入口 {} Hysteria2 拥塞控制无效: {error}", inbound.tag())
-                })?;
+                let congestion_control =
+                    crate::transport::hysteria2::FallbackCongestion::parse_with_profile(
+                        hy2.congestion_control.as_deref(),
+                        hy2.bbr_profile.as_deref(),
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("入口 {} Hysteria2 拥塞控制无效: {error}", inbound.tag())
+                    })?;
                 let options = crate::transport::hysteria2::Options::with_bandwidth(
                     tag.clone(),
                     &hy2.users,
@@ -668,9 +670,11 @@ impl Server {
                     options.max_streams = value;
                 }
                 if let Some(value) = &tuic.congestion_control {
-                    options.set_congestion_control(value).map_err(|error| {
-                        anyhow::anyhow!("入口 {} TUIC 拥塞控制配置无效: {error}", inbound.tag())
-                    })?;
+                    options
+                        .set_congestion_control_with_profile(value, tuic.bbr_profile.as_deref())
+                        .map_err(|error| {
+                            anyhow::anyhow!("入口 {} TUIC 拥塞控制配置无效: {error}", inbound.tag())
+                        })?;
                 }
                 options.set_zero_rtt(tuic.zero_rtt_handshake.unwrap_or(false));
                 options.alpn = tuic
@@ -827,7 +831,9 @@ impl Server {
                 }));
                 continue;
             }
-            let tls = if let Some((certificate, private_key)) = inbound.tls_paths() {
+            let tls = if let Some(tls_cfg) = inbound.tls_server() {
+                let (certificate, private_key) =
+                    (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
                 let alpn = match (&inbound.spec, &inbound.transport) {
                     (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_))) => {
                         vec![b"http/1.1".to_vec()]
@@ -839,7 +845,12 @@ impl Server {
                     }
                     _ => Vec::new(),
                 };
-                let server_tls = tls::ServerTls::new(tls::load(certificate, private_key)?, alpn);
+                let ktls = tls::KtlsOptions {
+                    kernel_tx: tls_cfg.kernel_tx,
+                    kernel_rx: tls_cfg.kernel_rx,
+                };
+                let server_tls =
+                    tls::ServerTls::new_with_ktls(tls::load(certificate, private_key)?, alpn, ktls);
                 cert_reloads.push((
                     certificate.to_path_buf(),
                     private_key.to_path_buf(),

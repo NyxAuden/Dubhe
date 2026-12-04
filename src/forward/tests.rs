@@ -197,4 +197,28 @@ mod lease_tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn dial_addresses_with_bind_uses_requested_source_ip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (_stream, peer) = listener.accept().await.unwrap();
+            peer
+        });
+        let bind = crate::route::DirectBind {
+            address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            no_port: true,
+        };
+        let stream = super::dial_addresses_with_bind(
+            &[target_addr],
+            Duration::from_secs(2),
+            Some(bind),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), bind.address);
+        let peer = accept.await.unwrap();
+        assert_eq!(peer.ip(), bind.address);
+    }
 }

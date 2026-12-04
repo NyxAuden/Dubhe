@@ -50,10 +50,10 @@ pub(crate) async fn serve(
     stream.set_nodelay(true)?;
     match tls {
         Some(acceptor) => {
-            let accepted = timeout_at(deadline, acceptor.accept(stream))
+            let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "V2Ray HTTP TLS握手超时"))??;
-            match accepted.get_ref().1.alpn_protocol() {
+            match accepted.alpn_protocol() {
                 Some(b"h2") => {
                     serve_h2(
                         accepted, inbound, http, vmess, ctx, handshake, stop, force, deadline,

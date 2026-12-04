@@ -37,10 +37,10 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let acceptor = tls.ok_or_else(|| io::Error::other("Naive 入口需要 TLS"))?;
-    let accepted = timeout_at(deadline, acceptor.accept(stream))
+    let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive TLS握手超时"))??;
-    let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    let alpn = accepted.alpn_protocol().map(<[u8]>::to_vec);
     let crate::config::InboundSpec::Naive(naive) = &config.spec else {
         return Err(io::Error::other("入口不是 Naive"));
     };

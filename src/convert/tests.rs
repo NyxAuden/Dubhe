@@ -241,11 +241,47 @@ mod core_tests {
         assert_eq!(outbounds[1]["username"], serde_json::Value::Null);
     }
 
-    /// Xray v26 的证书固定（pinnedPeerCertSha256）无法迁移：丢掉等于把
-    /// 「只信任这张证书」放宽成「信任任一 CA 签发的证书」。
+    /// Xray v26 的证书固定（pinnedPeerCertSha256）：合法 SHA-256 指纹可无损迁移到
+    /// dubhe 的 `security.certificate_sha256`；非法格式必须 fail-closed。
     #[test]
-    fn tls_pinned_certificate_fails_closed() {
+    fn tls_pinned_certificate_migrates_valid_and_rejects_malformed() {
+        let pin1 = "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef";
+        let pin1_norm = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pin2 = "ff".repeat(32);
         let value = serde_json::json!({
+            "inbounds": [{"listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [{
+                "tag": "pin",
+                "protocol": "http",
+                "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]},
+                "streamSettings": {
+                    "network": "tcp", "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "proxy.example.com",
+                        "pinnedPeerCertSha256": format!("{pin1},{pin2}")
+                    }
+                }
+            }]
+        });
+        let report = from_xray(&value.to_string(), None).unwrap();
+        let pin_outbound = report.json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "pin")
+            .unwrap();
+        let security = &pin_outbound["security"];
+        assert_eq!(security["type"], "tls");
+        assert!(security.get("ca_file").is_none());
+        assert_eq!(
+            security["certificate_sha256"],
+            serde_json::json!([pin1_norm, pin2])
+        );
+        // 转换产物必须能通过 dubhe 配置校验
+        let config: crate::config::Config = serde_json::from_value(report.json).unwrap();
+        config.validate().unwrap();
+
+        let bad = serde_json::json!({
             "inbounds": [{"listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
             "outbounds": [{
                 "tag": "pin",
@@ -260,7 +296,7 @@ mod core_tests {
                 }
             }]
         });
-        let error = from_xray(&value.to_string(), Some("/etc/ssl/cert.pem")).unwrap_err();
+        let error = from_xray(&bad.to_string(), Some("/etc/ssl/cert.pem")).unwrap_err();
         assert!(
             error.to_string().contains("pinnedPeerCertSha256"),
             "{error}"

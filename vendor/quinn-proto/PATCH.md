@@ -10,3 +10,5 @@ Cubic / BBR / NewReno behavior:
    pacing rate in bytes/sec. When `Some(rate)` (`rate > 0`), `Pacer::delay_with_rate` refills its
    token bucket directly at `rate` bytes/sec instead of deriving pacing from `window * 1.25 / srtt`.
    When `None`, original `Pacer` behavior is completely unchanged.
+3. `BbrProfile` (`Conservative`, `Standard`, `Aggressive`) and `BbrConfig::profile(&mut self, BbrProfile)`:
+   optional BBR gain profile selection (`Standard` preserves exact upstream gains).

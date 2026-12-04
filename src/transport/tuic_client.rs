@@ -140,8 +140,10 @@ impl ClientPrepared {
         password: String,
         options: TuicClientOptions,
     ) -> io::Result<Self> {
-        let algorithm =
-            CongestionControl::parse(options.congestion_control.as_deref().unwrap_or("cubic"))?;
+        let algorithm = CongestionControl::parse_with_profile(
+            options.congestion_control.as_deref().unwrap_or("cubic"),
+            options.bbr_profile.as_deref(),
+        )?;
         let mut tls = (*tls).clone();
         tls.enable_early_data = options.zero_rtt_handshake;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))

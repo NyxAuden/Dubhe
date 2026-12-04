@@ -134,13 +134,11 @@ pub(crate) async fn serve(
     let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
     let acceptor = tls.ok_or_else(|| io::Error::other("AnyTLS 入口需要 TLS"))?;
-    let accepted = timeout_at(deadline, acceptor.accept(stream))
+    let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS TLS握手超时"))??;
-    let sni = accepted.get_ref().1.server_name().map(str::to_owned);
+    let sni = accepted.server_name().map(str::to_owned);
     let alpn = accepted
-        .get_ref()
-        .1
         .alpn_protocol()
         .map(<[u8]>::to_vec)
         .and_then(|value| String::from_utf8(value).ok());
@@ -392,14 +390,17 @@ impl AsyncWrite for PshWriter {
 /// 把排队中的帧写到下游。
 ///
 /// 只合并**已经在队列里**的帧，绝不为凑批等待下一帧：队列空时立即写出。
+/// 单帧时直接写出避免二次拷贝；多帧时复用持久化暂存区合并写入，
 /// 帧按入队顺序拼接，所以 FIN / SYNACK 等控制帧不会被它前面的数据帧越过。
 async fn write_frames<W>(write: &mut W, frames: &mut mpsc::Receiver<Outgoing>) -> io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt as _;
+    const MAX_RETAINED_CAP: usize = 256 * 1024;
+    let mut batch: Vec<u8> = Vec::new();
     while let Some(first) = frames.recv().await {
-        let mut batch = match first {
+        let first_frame = match first {
             Outgoing::Frame(frame) => frame,
             Outgoing::Flush(ack) => {
                 // 每批末尾已经 flush；即使前面没有数据也要传播底层错误。
@@ -409,9 +410,17 @@ where
             }
         };
         let mut barrier = None;
+        let mut batched = false;
         for _ in 1..MAX_WRITE_BATCH {
             match frames.try_recv() {
-                Ok(Outgoing::Frame(frame)) => batch.extend_from_slice(&frame),
+                Ok(Outgoing::Frame(frame)) => {
+                    if !batched {
+                        batch.clear();
+                        batch.extend_from_slice(&first_frame);
+                        batched = true;
+                    }
+                    batch.extend_from_slice(&frame);
+                }
                 Ok(Outgoing::Flush(ack)) => {
                     barrier = Some(ack);
                     break;
@@ -419,7 +428,16 @@ where
                 Err(_) => break,
             }
         }
-        write.write_all(&batch).await?;
+        if batched {
+            write.write_all(&batch).await?;
+            if batch.capacity() > MAX_RETAINED_CAP {
+                batch = Vec::new();
+            } else {
+                batch.clear();
+            }
+        } else {
+            write.write_all(&first_frame).await?;
+        }
         write.flush().await?;
         if let Some(ack) = barrier {
             let _ = ack.send(());
@@ -747,9 +765,6 @@ async fn serve_stream(
         let _ = frames.send(control(COMMAND_SYNACK, id, &[])).await;
     }
 
-    let (read, write) = tokio::io::simplex(BRIDGE_BUFFER);
-    let uplink =
-        tokio_util::task::AbortOnDropHandle::new(ctx.children.spawn(copy_uplink(incoming, write)));
     let stream_closed = CancellationToken::new();
     let mut down = PshWriter::new(id, frames, stream_closed.clone());
     tokio::select! {
@@ -757,14 +772,14 @@ async fn serve_stream(
         _ = peer_closed.cancelled() => {}
         _ = stream_closed.cancelled() => {}
         _ = async {
-            let relay = ctx.stats.count_user(&tag, Some(user.as_str()), tokio::io::join(read, &mut down));
+            // `Incoming` 直接实现 `AsyncRead`，省去每条流 64 KiB `simplex` 缓冲、
+            // 额外 `copy_uplink` 任务派生以及一次上行内存拷贝。
+            let relay = ctx.stats.count_user(&tag, Some(user.as_str()), tokio::io::join(incoming, &mut down));
             let _ = forward::relay(relay, upstream, ctx.stats.clone()).await;
             // relay 出错也关闭流；正常 EOF 已由 relay 的 shutdown 发过 FIN。
             let _ = down.shutdown().await;
         } => {}
     }
-    uplink.abort();
-    let _ = uplink.await;
 }
 
 async fn copy_uplink(mut incoming: Incoming, mut write: impl AsyncWrite + Unpin) {
@@ -1021,6 +1036,46 @@ impl Incoming {
 
     async fn recv(&mut self) -> Option<Vec<u8>> {
         self.rx.recv().await
+    }
+}
+
+impl AsyncRead for Incoming {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.offset < self.buffer.len() {
+                let count = out.remaining().min(self.buffer.len() - self.offset);
+                out.put_slice(&self.buffer[self.offset..self.offset + count]);
+                self.offset += count;
+                if self.offset == self.buffer.len() {
+                    self.buffer.clear();
+                    self.offset = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let count = out.remaining().min(chunk.len());
+                    out.put_slice(&chunk[..count]);
+                    if count < chunk.len() {
+                        self.buffer = chunk;
+                        self.offset = count;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
     }
 }
 

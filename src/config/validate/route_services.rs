@@ -69,6 +69,16 @@ impl Config {
                     "dns.server_name 必须是合法的主机名或 IP 字面量"
                 );
             }
+            if let Some(timeout) = dns.optimistic_timeout_secs {
+                ensure!(
+                    dns.optimistic,
+                    "dns.optimistic_timeout_secs 仅在 dns.optimistic=true 时生效"
+                );
+                ensure!(
+                    (1..=86_400).contains(&timeout),
+                    "dns.optimistic_timeout_secs 必须在 1..=86400 秒之间"
+                );
+            }
             ensure!(dns.hosts.len() <= 4096, "dns.hosts 条目过多");
             for (domain, values) in &dns.hosts {
                 let parsed = crate::session::Host::parse(domain);

@@ -58,6 +58,10 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -254,6 +258,13 @@ pub struct DnsConfig {
     /// 按域名选择服务器；首条命中后只使用该条目的服务器列表。
     #[serde(default)]
     pub rules: Vec<DnsRule>,
+    /// 启用乐观缓存（stale-while-revalidate）：记录 TTL 到期后在宽限窗口内
+    /// 先行返回旧地址，并在后台去重触发一次异步刷新，消除热域名 DNS 尾延迟。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optimistic: bool,
+    /// 乐观缓存过期后的最大宽限秒数（仅 `optimistic: true` 时有效，缺省 3600 秒，范围 1..=86400）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimistic_timeout_secs: Option<u64>,
 }
 
 /// DNS 分流规则：字段间 AND、同字段多值 OR，与路由规则一致。
@@ -904,6 +915,9 @@ pub struct TuicClientOptions {
     /// 真实QUIC控制器：cubic（默认）、new_reno、bbr。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
+    /// BBR 增益档位：`conservative`、`standard`（缺省）或 `aggressive`（仅 `congestion_control = "bbr"` 时生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
     /// 默认关闭；只提前发送标准Connect元数据/Heartbeat，业务仍等待握手与认证写入。
     #[serde(default)]
     pub zero_rtt_handshake: bool,

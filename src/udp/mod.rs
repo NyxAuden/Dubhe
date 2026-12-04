@@ -564,6 +564,8 @@ struct Association {
     /// 避免高包率 UDP 逐包重跑全表选路，同时在上下文替换或 TTL 到期时立即失效。
     route_cache: HashMap<Target, (Selected, Instant, usize)>,
     last_expire: Instant,
+    /// 流式 UDP 上行存在尚未冲刷的合批写入。
+    dirty_uplink: bool,
 }
 /// AEAD-2022 UDP 的客户端会话标识：非零随机值，服务端按它隔离关联。
 #[cfg(feature = "shadowsocks")]
@@ -615,6 +617,7 @@ impl Association {
             traffic: None,
             route_cache: HashMap::new(),
             last_expire: Instant::now(),
+            dirty_uplink: false,
         }
     }
     fn failure_guard(&self) -> Option<DropGuard> {
@@ -685,6 +688,15 @@ impl Association {
         while self.tasks.try_join_next().is_some() {}
     }
     async fn send(&mut self, target: Target, payload: &[u8]) -> io::Result<()> {
+        self.send_with_flush(target, payload, true).await
+    }
+
+    async fn send_with_flush(
+        &mut self,
+        target: Target,
+        payload: &[u8],
+        flush: bool,
+    ) -> io::Result<()> {
         if payload.len() > self.ctx.limits.max_udp_payload {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP 载荷过长"));
         }
@@ -748,7 +760,9 @@ impl Association {
         // 直接传递 `Arc`：此前每包都深拷贝一份出站配置，高包率下等于给
         // 每个数据报额外做若干次字符串/结构分配。
         if let Some(proxy) = selected.proxy.clone() {
-            return self.send_proxy(&selected, proxy, &target, payload).await;
+            return self
+                .send_proxy(&selected, proxy, &target, payload, flush)
+                .await;
         }
         self.prepare_direct(&selected, &target).await?;
         let mapping = self
@@ -801,10 +815,12 @@ impl Association {
         if !self.mappings.contains_key(target) {
             self.ensure_target_capacity(target)?;
             let address = self.ctx.direct_udp_address(selected, target).await?;
-            let bind = if address.is_ipv4() {
-                SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
-            } else {
-                SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+            let bind = match selected.direct_bind {
+                Some(direct_bind) if direct_bind.address.is_ipv4() == address.is_ipv4() => {
+                    SocketAddr::new(direct_bind.address, 0)
+                }
+                _ if address.is_ipv4() => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+                _ => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
             };
             let socket = Arc::new(UdpSocket::bind(bind).await?);
             // 公共关联同样可发送配置允许的最大UDP包；macOS默认发送缓冲
@@ -1021,6 +1037,7 @@ impl Association {
         proxy: Arc<ProxyOutbound>,
         target: &Target,
         payload: &[u8],
+        flush: bool,
     ) -> io::Result<()> {
         self.prepare_proxy(proxy, target).await?;
         #[cfg(feature = "vmess")]
@@ -1031,6 +1048,17 @@ impl Association {
             .relay
             .as_mut()
             .ok_or_else(|| io::Error::other("UDP 中继未建立"))?;
+        #[cfg_attr(
+            not(any(
+                feature = "trojan",
+                feature = "vless",
+                feature = "vmess",
+                feature = "shadowsocks",
+                feature = "anytls",
+            )),
+            allow(unused_mut)
+        )]
+        let mut stream_written = false;
         match &mut relay.uplink {
             Uplink::Socks5 { socket, .. } => {
                 let datagram = crate::outbound::socks5_udp_encode(target, payload)?;
@@ -1063,7 +1091,11 @@ impl Association {
             Uplink::Trojan(write) => {
                 let datagram = crate::protocol::trojan::encode_datagram(target, payload)?;
                 write.write_all(&datagram).await?;
-                write.flush().await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "vless")]
             Uplink::Vless(tunnels) => {
@@ -1084,7 +1116,11 @@ impl Association {
                     frame.extend_from_slice(payload);
                     write.write_all(&frame).await?;
                 }
-                write.flush().await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "vmess")]
             Uplink::Vmess(tunnels) => {
@@ -1092,7 +1128,11 @@ impl Association {
                     .get_mut(target)
                     .ok_or_else(|| io::Error::other("VMess UDP 隧道缺失"))?;
                 write.packet(payload).await?;
-                write.flush().await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "vmess")]
             Uplink::VmessPacketAddr(writer) => {
@@ -1126,7 +1166,11 @@ impl Association {
                 };
                 let encoded = vmess::encode_packetaddr(&resolved_target, payload)?;
                 writer.packet(&encoded).await?;
-                writer.flush().await?;
+                if flush {
+                    writer.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "vmess")]
             Uplink::VmessXudp { writer, started } => {
@@ -1139,7 +1183,11 @@ impl Association {
                     dubhe_mux::encode_data(1, Some(target), payload)?
                 };
                 writer.write_all(&frame).await?;
-                writer.flush().await?;
+                if flush {
+                    writer.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "shadowsocks")]
             Uplink::ShadowsocksUot(write) => {
@@ -1149,7 +1197,11 @@ impl Association {
                 };
                 let frame = framing.encode(target, payload)?;
                 write.write_all(&frame).await?;
-                write.flush().await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "anytls")]
             Uplink::AnytlsUot(write) => {
@@ -1159,7 +1211,11 @@ impl Association {
                 };
                 let frame = framing.encode(target, payload)?;
                 write.write_all(&frame).await?;
-                write.flush().await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
             }
             #[cfg(feature = "hysteria2")]
             Uplink::Hysteria2 { sender, .. } => sender.send(target, payload).await?,
@@ -1201,7 +1257,49 @@ impl Association {
             .last_used
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+        if stream_written {
+            self.dirty_uplink = true;
+        } else if flush {
+            self.dirty_uplink = false;
+        }
         self.count_uplink(payload.len());
+        Ok(())
+    }
+
+    /// 冲刷合批积压的流式代理上行（低包率时无额外等待，高突发时合并为整条 TLS 记录）。
+    async fn flush_uplink(&mut self) -> io::Result<()> {
+        if !self.dirty_uplink {
+            return Ok(());
+        }
+        self.dirty_uplink = false;
+        let Some(relay) = self.relay.as_mut() else {
+            return Ok(());
+        };
+        match &mut relay.uplink {
+            #[cfg(feature = "trojan")]
+            Uplink::Trojan(write) => write.flush().await?,
+            #[cfg(feature = "vless")]
+            Uplink::Vless(tunnels) => {
+                for write in tunnels.values_mut() {
+                    write.flush().await?;
+                }
+            }
+            #[cfg(feature = "vmess")]
+            Uplink::Vmess(tunnels) => {
+                for write in tunnels.values_mut() {
+                    write.flush().await?;
+                }
+            }
+            #[cfg(feature = "vmess")]
+            Uplink::VmessPacketAddr(writer) => writer.flush().await?,
+            #[cfg(feature = "vmess")]
+            Uplink::VmessXudp { writer, .. } => writer.flush().await?,
+            #[cfg(feature = "shadowsocks")]
+            Uplink::ShadowsocksUot(write) => write.flush().await?,
+            #[cfg(feature = "anytls")]
+            Uplink::AnytlsUot(write) => write.flush().await?,
+            _ => {}
+        }
         Ok(())
     }
 
@@ -2075,18 +2173,50 @@ pub async fn socks(
                 _ = tokio::time::sleep_until(deadline) => break,
                 _ = control.read(&mut control_buffer) => break,
                 received = socket.recv_from(&mut buffer) => {
-                    let (n, source) = received?;
-                    if source.ip() != requested_ip || expected.is_some_and(|p| p != source) {
-                        ctx.stats.drop_packet(); continue;
+                    const MAX_UDP_BURST: usize = 16;
+                    let dial_timeout = Duration::from_millis(ctx.limits.dial_timeout_ms);
+                    let mut first = Some(received?);
+                    let mut burst = 0usize;
+                    while burst < MAX_UDP_BURST {
+                        let (n, source) = match first.take() {
+                            Some(item) => item,
+                            None => match socket.try_recv_from(&mut buffer) {
+                                Ok(item) => item,
+                                Err(_) => break,
+                            },
+                        };
+                        burst += 1;
+                        if source.ip() != requested_ip || expected.is_some_and(|p| p != source) {
+                            ctx.stats.drop_packet();
+                            continue;
+                        }
+                        let (target, payload) = match socks5::decode_datagram(&buffer[..n]) {
+                            Ok(packet) => packet,
+                            Err(_) => {
+                                ctx.stats.drop_packet();
+                                continue;
+                            }
+                        };
+                        expected = Some(source);
+                        let Some(packet) = Packet::reserve(&ctx, target, payload) else {
+                            ctx.stats.drop_packet();
+                            continue;
+                        };
+                        if timeout(dial_timeout, assoc.send_with_flush(packet.target, &packet.payload, false))
+                            .await
+                            .is_ok_and(|r| r.is_ok())
+                        {
+                            deadline = Instant::now() + idle;
+                        } else {
+                            ctx.stats.drop_packet();
+                        }
                     }
-                    let (target, payload) = match socks5::decode_datagram(&buffer[..n]) {
-                        Ok(packet) => packet, Err(_) => { ctx.stats.drop_packet(); continue; }
-                    };
-                    expected = Some(source);
-                    let Some(packet) = Packet::reserve(&ctx, target, payload) else { ctx.stats.drop_packet(); continue; };
-                    if timeout(Duration::from_millis(ctx.limits.dial_timeout_ms), assoc.send(packet.target, &packet.payload)).await.is_ok_and(|r| r.is_ok()) {
-                        deadline = Instant::now() + idle;
-                    } else { ctx.stats.drop_packet(); }
+                    if !timeout(dial_timeout, assoc.flush_uplink())
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        ctx.stats.drop_packet();
+                    }
                 }
                 Some(packet) = replies.recv() => {
                     if let Some(peer) = expected {

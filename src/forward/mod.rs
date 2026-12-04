@@ -407,6 +407,7 @@ impl Context {
                     kind: OutboundKind::Direct,
                     proxy: None,
                     reverse: None,
+                    direct_bind: None,
                     matched: false,
                     resolved: None,
                     permitted: None,
@@ -664,7 +665,8 @@ impl Context {
             None if selected.proxy.is_none() => {
                 let addresses = self.direct_addresses(&selected, dial).await?;
                 let attempt = Duration::from_millis(self.limits.dial_attempt_timeout_ms);
-                let stream = dial_addresses(&addresses, attempt).await?;
+                let stream =
+                    dial_addresses_with_bind(&addresses, attempt, selected.direct_bind).await?;
                 let local = stream.local_addr().ok();
                 Upstream::new(Box::new(stream), local)
             }
@@ -1525,18 +1527,98 @@ pub async fn dial_addresses(
     addresses: &[std::net::SocketAddr],
     attempt: Duration,
 ) -> io::Result<TcpStream> {
+    dial_addresses_with_bind(addresses, attempt, None).await
+}
+
+/// 逐地址拨号 TCP，并在配置了 `DirectBind` 且地址族匹配时绑定出口源 IP。
+///
+/// 在 Linux 上若同时启用 `no_port`，会在 `bind(ip:0)` 之前设置 `IP_BIND_ADDRESS_NO_PORT`，
+/// 由内核在 `connect()` 阶段按四元组分配临时端口，避免多出口/高并发场景端口枯竭。
+pub async fn dial_addresses_with_bind(
+    addresses: &[std::net::SocketAddr],
+    attempt: Duration,
+    bind: Option<crate::route::DirectBind>,
+) -> io::Result<TcpStream> {
     let mut error = io::Error::new(io::ErrorKind::NotFound, "无可用地址");
-    for address in addresses {
-        match timeout(attempt, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                stream.set_nodelay(true)?;
-                return Ok(stream);
+    // 当配置了指定地址族的源 IP 时，优先尝试同地址族的目标地址，再按原顺序回退其余地址。
+    let matching_first = bind.is_some_and(|b| {
+        addresses
+            .iter()
+            .any(|addr| addr.is_ipv4() == b.address.is_ipv4())
+    });
+    for pass in 0..if matching_first { 2 } else { 1 } {
+        for address in addresses {
+            if let Some(direct_bind) = bind {
+                let same_family = address.is_ipv4() == direct_bind.address.is_ipv4();
+                if matching_first && ((pass == 0 && !same_family) || (pass == 1 && same_family)) {
+                    continue;
+                }
+                if same_family {
+                    match connect_bound(*address, attempt, direct_bind).await {
+                        Ok(stream) => {
+                            stream.set_nodelay(true)?;
+                            return Ok(stream);
+                        }
+                        Err(err) => {
+                            error = err;
+                            continue;
+                        }
+                    }
+                }
             }
-            Ok(Err(err)) => error = err,
-            Err(_) => error = io::Error::new(io::ErrorKind::TimedOut, "地址拨号超时"),
+            match timeout(attempt, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => {
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Ok(Err(err)) => error = err,
+                Err(_) => error = io::Error::new(io::ErrorKind::TimedOut, "地址拨号超时"),
+            }
         }
     }
     Err(error)
+}
+
+async fn connect_bound(
+    address: std::net::SocketAddr,
+    attempt: Duration,
+    bind: crate::route::DirectBind,
+) -> io::Result<TcpStream> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(target_os = "linux")]
+    if bind.no_port {
+        use std::os::fd::AsRawFd;
+        let enable: libc::c_int = 1;
+        // Linux 4.2+ 支持在 SOL_IP 上设置 IP_BIND_ADDRESS_NO_PORT（适用于 IPv4/IPv6）
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_BIND_ADDRESS_NO_PORT,
+                (&enable as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOPROTOOPT)
+                && err.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bind.no_port;
+    socket.bind(std::net::SocketAddr::new(bind.address, 0))?;
+    match timeout(attempt, socket.connect(address)).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "地址拨号超时")),
+    }
 }
 
 /// 已建立的 SOCKS5 UDP 中继。
