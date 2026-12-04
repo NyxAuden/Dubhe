@@ -254,7 +254,7 @@ where
     S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (read, mut write) = tokio::io::split(io);
-    let mut read = BufReader::new(read);
+    let mut read = BufReader::with_capacity(32 * 1024, read);
     let (frames, mut outgoing) = mpsc::channel(64);
     let writer = ctx.children.spawn(async move {
         let _ = write_frames(&mut write, &mut outgoing).await;
@@ -289,7 +289,7 @@ where
 ///
 /// 不设上限时一个快消费者会把所有排队帧合成一次巨大的写；`MAX_BATCH` 保证
 /// 公平性，并让控制帧在有限个数据帧之后就能出队。
-const MAX_WRITE_BATCH: usize = 4;
+const MAX_WRITE_BATCH: usize = 16;
 
 enum Outgoing {
     Frame(Vec<u8>),
@@ -301,6 +301,7 @@ struct PshWriter {
     id: u32,
     tx: PollSender<Outgoing>,
     ack: Option<oneshot::Receiver<()>>,
+    on_fin: Option<CancellationToken>,
     fin: bool,
     dirty: bool,
 }
@@ -310,11 +311,12 @@ fn writer_closed() -> io::Error {
 }
 
 impl PshWriter {
-    fn new(id: u32, tx: mpsc::Sender<Outgoing>) -> Self {
+    fn new(id: u32, tx: mpsc::Sender<Outgoing>, on_fin: CancellationToken) -> Self {
         Self {
             id,
             tx: PollSender::new(tx),
             ack: None,
+            on_fin: Some(on_fin),
             fin: false,
             dirty: false,
         }
@@ -377,7 +379,13 @@ impl AsyncWrite for PshWriter {
             self.fin = true;
             self.dirty = true;
         }
-        self.poll_flush(cx)
+        let result = ready!(self.as_mut().poll_flush(cx));
+        // AnyTLS 线协议没有半关闭帧：服务端发出并刷出 COMMAND_FIN 后，对端立即整条关闭流且不再回送 FIN。
+        // 立刻触发取消令牌，避免 `forward::relay` 无限等待客户端上行 EOF 导致上游 FD、缓冲与 streams 槽位泄漏。
+        if let Some(done) = self.on_fin.take() {
+            done.cancel();
+        }
+        Poll::Ready(result)
     }
 }
 
@@ -742,10 +750,12 @@ async fn serve_stream(
     let (read, write) = tokio::io::simplex(BRIDGE_BUFFER);
     let uplink =
         tokio_util::task::AbortOnDropHandle::new(ctx.children.spawn(copy_uplink(incoming, write)));
-    let mut down = PshWriter::new(id, frames);
+    let stream_closed = CancellationToken::new();
+    let mut down = PshWriter::new(id, frames, stream_closed.clone());
     tokio::select! {
         biased;
         _ = peer_closed.cancelled() => {}
+        _ = stream_closed.cancelled() => {}
         _ = async {
             let relay = ctx.stats.count_user(&tag, Some(user.as_str()), tokio::io::join(read, &mut down));
             let _ = forward::relay(relay, upstream, ctx.stats.clone()).await;
@@ -1047,7 +1057,7 @@ mod tests {
             }
         }
         let (tx, mut rx) = mpsc::channel(2);
-        let mut stream = PshWriter::new(9, tx.clone());
+        let mut stream = PshWriter::new(9, tx.clone(), CancellationToken::new());
         let go = Arc::new(AtomicBool::new(false));
         let mut sink = Gate(vec![], go.clone());
         let mut cx = TaskContext::from_waker(std::task::Waker::noop());

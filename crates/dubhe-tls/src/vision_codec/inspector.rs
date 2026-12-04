@@ -130,6 +130,14 @@ impl Inspector {
         self.tls_seen
     }
 
+    /// 该方向已完成识别（已提交 End 或 Direct），后续字节无需再喂给 Inspector。
+    pub fn is_done(&self, direction: Direction) -> bool {
+        matches!(
+            self.states[direction.index()],
+            SendState::Direct | SendState::End
+        ) || self.rejected
+    }
+
     fn end(&mut self, index: usize, consumed: usize) -> Decision {
         self.rejected = true;
         self.states[index] = SendState::End;

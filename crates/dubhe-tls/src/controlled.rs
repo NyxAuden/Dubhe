@@ -103,6 +103,10 @@ pub struct Controlled<S> {
     filled: usize,
     needed: usize,
     read_raw: bool,
+    read_ahead: bool,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
     write_raw: bool,
     switching_write: bool,
     read_closed: bool,
@@ -141,6 +145,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Controlled<S> {
             filled: 0,
             needed: 5,
             read_raw: false,
+            read_ahead: false,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_len: 0,
             write_raw: false,
             switching_write: false,
             read_closed: false,
@@ -163,11 +171,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Controlled<S> {
     /// 先排出本条记录里尚未消费的明文，之后才直接读取原始 IO。
     pub fn read_direct(&mut self) -> io::Result<()> {
         self.check()?;
-        if self.filled != 0 || self.session.is_handshaking() {
+        if self.filled != 0 || self.read_ahead || self.session.is_handshaking() {
             return self.fail(io::Error::other("TLS 读切换不在记录边界"));
         }
         self.read_raw = true;
         Ok(())
+    }
+
+    /// 永久停留在外层 TLS（例如 Vision 进入 `End` 后不再可能切换到 `read_direct`）时，
+    /// 启用批量预读缓冲，用单次大块 `read` 替代每条记录的「5 字节头 + 载荷」两次系统调用。
+    pub fn enable_read_ahead(&mut self) {
+        if !self.read_raw
+            && !self.read_ahead
+            && self.filled == 0
+            && !self.session.is_handshaking()
+            && self.failure.is_none()
+        {
+            self.read_ahead = true;
+        }
     }
 
     /// 在两个方向都已切换到原始记录、握手结束且没有未消费记录时取回底层流。
@@ -272,8 +293,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Controlled<S> {
         Poll::Pending
     }
 
-    /// 此函数一次最多处理一条 TLS 记录，从不预读下条记录的头。
+    /// 此函数一次最多处理一条 TLS 记录，从不预读下条记录的头；
+    /// 当上层永久放弃 `read_direct` 并调用 `enable_read_ahead()` 后，走批量预读快路径。
     fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.read_ahead {
+            return self.poll_buffered(cx);
+        }
         for _ in 0..POLL_BUDGET {
             if self.filled == self.needed {
                 if self.needed == 5 {
@@ -348,6 +373,73 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Controlled<S> {
                         return Poll::Ready(Ok(false));
                     }
                     self.filled += n;
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// 批量预读快路径：一次系统调用读取至多 32 KiB 密文并连续喂给 rustls，消除每记录双系统调用。
+    fn poll_buffered(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        const READ_AHEAD_CAP: usize = 32 * 1024;
+        for _ in 0..POLL_BUDGET {
+            if self.read_pos < self.read_len {
+                let slice = &self.read_buf[self.read_pos..self.read_len];
+                let mut input = slice;
+                let consumed = match self.session.read_tls(&mut input) {
+                    Ok(0) => {
+                        return Poll::Ready(self.fail(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS 记录未被消费",
+                        )));
+                    }
+                    Ok(n) => n,
+                    Err(error) => return Poll::Ready(self.fail(error)),
+                };
+                self.read_pos += consumed;
+                let state = match self.session.process_new_packets() {
+                    Ok(state) => state,
+                    Err(_) => return Poll::Ready(self.fail(tls_error(()))),
+                };
+                self.read_closed |= state.peer_has_closed();
+                if state.tls_bytes_to_write() > 65536 + MAX_RECORD {
+                    return Poll::Ready(self.fail(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS 待写输出超过预算",
+                    )));
+                }
+                if let Err(error) = self.session.write_plaintext(&[]) {
+                    return Poll::Ready(self.fail(error));
+                }
+                if self.write_raw && self.session.wants_write() {
+                    return Poll::Ready(self.fail(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "原始写方向不能插入 TLS 控制记录",
+                    )));
+                }
+                if state.plaintext_bytes_to_read() > 0 || self.read_closed {
+                    return Poll::Ready(Ok(!self.read_closed));
+                }
+                continue;
+            }
+            if self.read_buf.len() < READ_AHEAD_CAP {
+                self.read_buf.resize(READ_AHEAD_CAP, 0);
+            }
+            self.read_pos = 0;
+            self.read_len = 0;
+            let mut buffer = ReadBuf::new(&mut self.read_buf);
+            match Pin::new(&mut self.io).poll_read(cx, &mut buffer) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(self.fail(error)),
+                Poll::Ready(Ok(())) => {
+                    let n = buffer.filled().len();
+                    if n == 0 {
+                        self.session.read_tls(&mut io::empty())?;
+                        self.read_closed = true;
+                        return Poll::Ready(Ok(false));
+                    }
+                    self.read_len = n;
                 }
             }
         }

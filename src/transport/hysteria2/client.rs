@@ -26,7 +26,9 @@ use super::wire;
 
 const AUTH_STATUS: u16 = 233;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
-const DATAGRAM_BUFFER: usize = 1 << 20;
+const DATAGRAM_BUFFER: usize = 2 << 20;
+const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 
 pub(crate) struct ClientPrepared {
     endpoint: Target,
@@ -137,7 +139,7 @@ impl ClientPrepared {
 
     /// 为一条 UDP 关联建立专用 QUIC 连接并拆分数据报会话。
     pub(crate) async fn open_udp(&self, context: &Context) -> io::Result<UdpParts> {
-        let state = Arc::new(self.start(context, false).await?);
+        let state = Arc::new(self.start(context, true).await?);
         if !state.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -189,6 +191,8 @@ impl ClientPrepared {
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(KEEP_ALIVE));
+        transport.stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW));
+        transport.receive_window(quinn::VarInt::from_u32(CONNECTION_RECEIVE_WINDOW));
         transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
         transport.datagram_send_buffer_size(DATAGRAM_BUFFER);
         let brutal = (self.bandwidth.tx_bytes_per_sec() > 0).then(BrutalControl::new);

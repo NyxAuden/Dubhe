@@ -1072,8 +1072,18 @@ impl Association {
                     .ok_or_else(|| io::Error::other("VLESS UDP 隧道缺失"))?;
                 let length = u16::try_from(payload.len())
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UDP 载荷过长"))?;
-                write.write_all(&length.to_be_bytes()).await?;
-                write.write_all(payload).await?;
+                // 合并 2 字节长度前缀与载荷为单次写入，避免拆成两条独立 TLS 记录。
+                if payload.len() <= 2046 {
+                    let mut frame = [0u8; 2048];
+                    frame[..2].copy_from_slice(&length.to_be_bytes());
+                    frame[2..2 + payload.len()].copy_from_slice(payload);
+                    write.write_all(&frame[..2 + payload.len()]).await?;
+                } else {
+                    let mut frame = Vec::with_capacity(2 + payload.len());
+                    frame.extend_from_slice(&length.to_be_bytes());
+                    frame.extend_from_slice(payload);
+                    write.write_all(&frame).await?;
+                }
                 write.flush().await?;
             }
             #[cfg(feature = "vmess")]

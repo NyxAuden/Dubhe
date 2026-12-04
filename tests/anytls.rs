@@ -771,3 +771,64 @@ async fn idle_session_timeout_closes_idle_session() {
     );
     running.shutdown().await;
 }
+
+#[tokio::test]
+async fn upstream_eof_reclaims_stream_slots_and_sockets_without_client_fin() {
+    // 复现真实 VPS 压测暴露的泄漏：单条复用会话连续处理超过 MAX_STREAMS(64) 条
+    // 由上游主动关闭（类似 HTTP Connection: close）的短流；客户端遵循 AnyTLS 规范不回显 FIN。
+    // 修复后每条流在服务端发出 COMMAND_FIN 后立即回收上游 socket 与 streams 槽位，第 65..72 条仍正常通过。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        for _ in 0..72u32 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(b"OK").await.unwrap();
+            let _ = sock.shutdown().await;
+            drop(sock);
+        }
+    });
+
+    let cert = Certificate::new();
+    let running = Running::start(config(&cert)).await;
+    let mut stream = cert.connect(running.address).await;
+    prologue(&mut stream, PASSWORD, true).await;
+    let (command, _, _) = timeout(Duration::from_secs(3), next_frame(&mut stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command, 10);
+
+    for stream_id in 1..=72u32 {
+        let mut request = address(backend_addr);
+        request.extend_from_slice(b"PING");
+        stream.write_all(&frame(1, stream_id, &[])).await.unwrap();
+        stream
+            .write_all(&frame(2, stream_id, &request))
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+
+        let mut payload = Vec::new();
+        let mut got_fin = false;
+        while !got_fin {
+            let (cmd, id, body) = timeout(Duration::from_secs(3), next_frame(&mut stream))
+                .await
+                .unwrap_or_else(|_| panic!("第 {stream_id} 条流超时"))
+                .unwrap();
+            assert_eq!(id, stream_id);
+            match cmd {
+                2 => payload.extend_from_slice(&body),
+                3 => got_fin = true,
+                7 => {} // SYNACK
+                other => panic!("第 {stream_id} 条流收到意外帧: {other}"),
+            }
+        }
+        assert_eq!(payload, b"OK", "第 {stream_id} 条流载荷不匹配（可能被 MAX_STREAMS 拒流）");
+        // 注意：客户端刻意不回送 COMMAND_FIN，模拟 sing-box 与 Dubhe 客户端的真实线协议行为。
+    }
+
+    backend.await.unwrap();
+    running.shutdown().await;
+}

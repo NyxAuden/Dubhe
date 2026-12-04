@@ -40,6 +40,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStream<S> {
             Self::Plain(_) => Ok(()),
         }
     }
+
+    fn enable_read_ahead(&mut self) {
+        match self {
+            Self::Controlled(stream) => stream.enable_read_ahead(),
+            Self::LazyControlled(stream) => stream.enable_read_ahead(),
+            Self::Plain(_) => {}
+        }
+    }
 }
 
 /// 在首次读取时消费 VLESS `[版本, addons]` 应答；写方向立即可用。
@@ -71,6 +79,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LazyVless<Controlled<S>> {
 
     fn write_direct(&mut self) -> io::Result<()> {
         self.inner.write_direct()
+    }
+
+    fn enable_read_ahead(&mut self) {
+        if self.header_done {
+            self.inner.enable_read_ahead();
+        }
     }
 }
 
@@ -337,6 +351,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Vision<S> {
             }
             this.input.clear();
             this.input_offset = 0;
+            // 进入 Direct 或 Plain 终态且内部余量排空后，直接向调用方缓冲读取，
+            // 避免每轮 16 KiB 栈清零与 `bytes -> this.input -> out` 两次多余拷贝。
+            if this.read_raw || this.decoder.is_plain() {
+                if !this.read_raw {
+                    this.stream.enable_read_ahead();
+                }
+                let direction = this.read_direction();
+                let before = out.filled().len();
+                match Pin::new(&mut this.stream).poll_read(cx, out) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(this.fail(error)),
+                    Poll::Ready(Ok(())) => {
+                        let filled = &out.filled()[before..];
+                        if !filled.is_empty() && !this.inspector.is_done(direction) {
+                            this.observe(direction, filled);
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
             let mut bytes = [0; 16384];
             let mut buf = ReadBuf::new(&mut bytes);
             match Pin::new(&mut this.stream).poll_read(cx, &mut buf) {

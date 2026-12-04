@@ -58,8 +58,10 @@ const UDP_BUFFER: usize = 64 * 1024;
 /// NAT 临时端口范围。
 const NAT_PORT_START: u16 = 49_152;
 const NAT_PORT_END: u16 = 61_000;
-/// 驱动循环的最小节拍：定时器、重传、keepalive 与协议栈推进。
-const TICK: Duration = Duration::from_millis(20);
+/// 活跃连接/对端存在时的常规定时器节拍（对齐 BoringTun 250ms 定时器周期）。
+const ACTIVE_TICK: Duration = Duration::from_millis(250);
+/// 完全空闲（无已连接 peer 且无活跃流）时的退避节拍，消除空载 CPU 占用。
+const IDLE_TICK: Duration = Duration::from_secs(1);
 /// 定期清理空闲 NAT 关联 / 过期 peer 的周期。
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const TCP_IDLE: Duration = Duration::from_secs(120);
@@ -676,15 +678,30 @@ impl WireguardServer {
         result
     }
 
+    fn next_tick_delay(&self) -> Duration {
+        let mut inner = self.inner.lock().unwrap_or_else(poisoned);
+        let Inner {
+            interface,
+            sockets,
+            peers,
+            flows,
+            ..
+        } = &mut *inner;
+        if let Some(delay) = interface.poll_delay(SmolInstant::now(), sockets) {
+            return Duration::from_millis(delay.total_millis().clamp(1, 250));
+        }
+        let has_active = !flows.is_empty() || peers.iter().any(|peer| peer.endpoint.is_some());
+        if has_active { ACTIVE_TICK } else { IDLE_TICK }
+    }
+
     async fn drive(self: &Arc<Self>) -> io::Result<()> {
         let mut buffer = vec![0u8; DATAGRAM];
-        let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if self.is_closed() {
                 return Ok(());
             }
             self.flush_outgoing().await?;
+            let delay = self.next_tick_delay();
             tokio::select! {
                 biased;
                 _ = self.shutdown.notified() => return Ok(()),
@@ -710,7 +727,7 @@ impl WireguardServer {
                         }
                     }
                 }
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep(delay) => {
                     self.tick();
                 }
             }

@@ -957,8 +957,8 @@ impl Stack {
         } = &mut *inner;
         let smol_delay = interface
             .poll_delay(SmolInstant::now(), sockets)
-            .map(|delay| Duration::from_millis(delay.total_millis().clamp(5, 100)));
-        smol_delay.unwrap_or(Duration::from_millis(100))
+            .map(|delay| Duration::from_millis(delay.total_millis().clamp(1, 250)));
+        smol_delay.unwrap_or(Duration::from_millis(250))
     }
 
     /// 驱动循环：持有弱引用，出站被丢弃或停机取消后自动退出。

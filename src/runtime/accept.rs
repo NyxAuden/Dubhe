@@ -64,7 +64,7 @@ pub(super) async fn accept_loop(
             biased;
             _ = stop.cancelled() => break,
             accepted = socket.accept() => {
-                let (stream, _) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(value) => value,
                     Err(error) if recoverable_accept_error(&error) => {
                         if let Some(ctx) = shared.current() {
@@ -75,19 +75,19 @@ pub(super) async fn accept_loop(
                     }
                     Err(error) => { failure = Some(error); break; }
                 };
+                // 统一对所有 TCP 入站禁用 Nagle 算法，避免小控制帧（AnyTLS SYNACK/PSH、
+                // HTTP/2 SETTINGS/WINDOW_UPDATE、WS/gRPC 帧头等）触发 Linux 40ms Delayed ACK 停顿。
+                let _ = stream.set_nodelay(true);
                 let Some(ctx) = shared.current() else {
                     failure = Some(io::Error::other("共享 Context 未初始化"));
                     break;
                 };
-                let peer_ip = stream
-                    .peer_addr()
-                    .map(|address| address.ip().to_string())
-                    .unwrap_or_else(|_| "-".to_owned());
+                let peer_ip = peer.ip().to_string();
                 let Ok(connection_permit) = slots.clone().try_acquire_owned() else {
                     ctx.stats.reject();
                     continue;
                 };
-                let ip_guard = match stream.peer_addr().ok().and_then(|peer| per_ip.admit(peer.ip())) {
+                let ip_guard = match per_ip.admit(peer.ip()) {
                     Some(guard) => guard,
                     None => { ctx.stats.reject(); continue; }
                 };

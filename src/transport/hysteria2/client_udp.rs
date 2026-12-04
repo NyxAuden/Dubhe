@@ -148,12 +148,17 @@ impl UdpSessionSender {
         // 先占用并推进 packetID，避免失败后复用 ID。
         let packet_id = self.packet_id;
         self.packet_id = self.packet_id.wrapping_add(1);
+        let mtu = self
+            .connection
+            .max_datagram_size()
+            .unwrap_or(wire::UDP_MTU)
+            .min(wire::UDP_MTU);
         let fragments = wire::fragment_udp_message(
             self.session_id,
             packet_id,
             &endpoint,
             payload,
-            wire::UDP_MTU,
+            mtu,
         )?;
         for fragment in fragments {
             self.connection

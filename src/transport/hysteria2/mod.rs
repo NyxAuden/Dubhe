@@ -107,7 +107,10 @@ const MAX_STREAMS: usize = 512;
 /// 单连接活跃 UDP 会话上限（全局额度仍由 `limits.max_udp_associations` 限制）。
 const MAX_UDP_SESSIONS: usize = 64;
 /// QUIC 每连接 DATAGRAM 接收/发送缓冲上限。
-const MAX_DATAGRAM_BUFFER: usize = 1024 * 1024;
+const MAX_DATAGRAM_BUFFER: usize = 2 * 1024 * 1024;
+/// Hysteria2 QUIC 单流接收窗口（2 MiB）与整连接接收窗口（8 MiB）。
+const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 /// UDP 分片重组条目上限（每项最多 4 KiB，故总内存上界为 256 KiB）。
 const MAX_REASSEMBLY_ENTRIES: usize = 64;
 const REASSEMBLY_TTL: Duration = Duration::from_secs(8);
@@ -371,6 +374,8 @@ fn transport_config(options: &Options) -> io::Result<TransportConfig> {
     // h3 需要客户端/服务端控制流与 QPACK 流；认证完成后不再使用，
     // 但仍给出有界额度避免对端无限开单向流。
     transport.max_concurrent_uni_streams(VarInt::from_u32(16));
+    transport.stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW));
+    transport.receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW));
     transport.datagram_receive_buffer_size(Some(MAX_DATAGRAM_BUFFER));
     transport.datagram_send_buffer_size(MAX_DATAGRAM_BUFFER);
     transport.max_idle_timeout(Some(
@@ -1045,12 +1050,16 @@ async fn forward_to(
                             let Ok(datagram) = datagram else { break };
                             let length = datagram.payload.len();
                             let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
+                            let mtu = reader_connection
+                                .max_datagram_size()
+                                .unwrap_or(wire::UDP_MTU)
+                                .min(wire::UDP_MTU);
                             let fragments = match wire::fragment_udp_message(
                                 session_id,
                                 id,
                                 &destination,
                                 &datagram.payload,
-                                wire::UDP_MTU,
+                                mtu,
                             ) {
                                 Ok(fragments) => fragments,
                                 Err(_) => {
@@ -1058,15 +1067,17 @@ async fn forward_to(
                                     continue;
                                 }
                             };
-                            let mut failed = false;
+                            let mut conn_lost = false;
                             for fragment in fragments {
-                                if reader_connection.send_datagram(fragment.into()).is_err() {
+                                if let Err(error) = reader_connection.send_datagram(fragment.into()) {
                                     reader_ctx.stats.drop_packet();
-                                    failed = true;
+                                    if matches!(error, quinn::SendDatagramError::ConnectionLost(_)) {
+                                        conn_lost = true;
+                                    }
                                     break;
                                 }
                             }
-                            if failed {
+                            if conn_lost {
                                 break;
                             }
                             *lock(&reader_activity) = Instant::now();
@@ -1140,12 +1151,16 @@ async fn forward_to(
                     continue;
                 }
                 let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
+                let mtu = reader_connection
+                    .max_datagram_size()
+                    .unwrap_or(wire::UDP_MTU)
+                    .min(wire::UDP_MTU);
                 let fragments = match wire::fragment_udp_message(
                     session_id,
                     id,
                     &destination,
                     &buffer[..length],
-                    wire::UDP_MTU,
+                    mtu,
                 ) {
                     Ok(fragments) => fragments,
                     Err(_) => {
@@ -1153,11 +1168,18 @@ async fn forward_to(
                         continue;
                     }
                 };
+                let mut conn_lost = false;
                 for fragment in fragments {
-                    if reader_connection.send_datagram(fragment.into()).is_err() {
+                    if let Err(error) = reader_connection.send_datagram(fragment.into()) {
                         reader_ctx.stats.drop_packet();
+                        if matches!(error, quinn::SendDatagramError::ConnectionLost(_)) {
+                            conn_lost = true;
+                        }
                         break;
                     }
+                }
+                if conn_lost {
+                    break;
                 }
                 *lock(&reader_activity) = Instant::now();
                 reader_ctx

@@ -481,3 +481,31 @@ async fn malformed_truncated_records_and_handshake_cancellation_are_finite() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn read_ahead_fast_path_transfers_large_payload_and_forbids_read_direct() {
+    let (sc, cc) = configs(&rustls::version::TLS13);
+    let (client, server) = tokio::io::duplex(65536);
+    let payload: Vec<u8> = (0..262_144usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let expected = payload.clone();
+    timeout(Duration::from_secs(5), async {
+        let s = async {
+            let mut s = Controlled::accept(server, sc).await.unwrap();
+            s.enable_read_ahead();
+            let mut received = vec![0u8; expected.len()];
+            s.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            // 启用批量预读后禁止再切原始流，防止破坏记录边界契约。
+            assert!(s.read_direct().is_err());
+        };
+        let c = async {
+            let mut p = Peer::connect(client, cc).await;
+            for chunk in payload.chunks(16384) {
+                p.send(chunk).await;
+            }
+        };
+        tokio::join!(s, c);
+    })
+    .await
+    .unwrap();
+}
