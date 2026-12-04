@@ -205,10 +205,8 @@ pub(super) async fn serve_controlled_vless<
 }
 
 #[cfg(feature = "vless")]
-pub(super) async fn serve_plain_vision_vless_impl<
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
->(
-    mut stream: S,
+pub(super) async fn serve_plain_vision_vless_impl(
+    mut stream: Box<dyn tls::Io>,
     accepted: vless::FlowAccepted,
     tag: &str,
     ctx: Arc<Context>,
@@ -362,6 +360,7 @@ pub(super) fn serve_plain_vision_vless<
     allow_udp: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'static>> {
     let tag = tag.to_owned();
+    let stream: Box<dyn tls::Io> = Box::new(stream);
     Box::pin(async move {
         serve_plain_vision_vless_impl(stream, accepted, &tag, ctx, deadline, allow_udp).await
     })
@@ -437,15 +436,11 @@ pub(super) async fn handle_vmess(
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncRead, AsyncWrite};
-    // 一次有限分派抹除仅用于直承载/标准TLS两种类型，不引入永久worker。
-    trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-    impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
     stream.set_nodelay(true)?;
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let (stream, accepted) = timeout(deadline, async {
         let tls_enabled = tls.is_some();
-        let mut stream: Box<dyn Io> = match tls {
+        let mut stream: Box<dyn tls::Io> = match tls {
             Some(tls) => Box::new(tls.accept_tcp(stream).await?),
             None => Box::new(stream),
         };
@@ -478,6 +473,28 @@ pub(crate) async fn serve_vmess_scoped<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 >(
     stream: S,
+    accepted: vmess::Accepted,
+    tag: &str,
+    ctx: Arc<Context>,
+    deadline: Duration,
+    allow_udp: bool,
+    lease: Option<Lease>,
+) -> io::Result<()> {
+    serve_vmess_scoped_boxed(
+        Box::new(stream),
+        accepted,
+        tag,
+        ctx,
+        deadline,
+        allow_udp,
+        lease,
+    )
+    .await
+}
+
+#[cfg(feature = "vmess")]
+async fn serve_vmess_scoped_boxed(
+    stream: Box<dyn tls::Io>,
     mut accepted: vmess::Accepted,
     tag: &str,
     ctx: Arc<Context>,
@@ -663,6 +680,28 @@ pub(crate) async fn serve_plain_vless_scoped<
     allow_udp: bool,
     lease: Option<Lease>,
 ) -> io::Result<()> {
+    serve_plain_vless_scoped_boxed(
+        Box::new(stream),
+        accepted,
+        tag,
+        ctx,
+        deadline,
+        allow_udp,
+        lease,
+    )
+    .await
+}
+
+#[cfg(feature = "vless")]
+async fn serve_plain_vless_scoped_boxed(
+    stream: Box<dyn tls::Io>,
+    accepted: vless::Accepted,
+    tag: &str,
+    ctx: Arc<Context>,
+    deadline: Duration,
+    allow_udp: bool,
+    lease: Option<Lease>,
+) -> io::Result<()> {
     // 认证已完成：之后所有客户端字节都归到该用户；Mux 子流共用同一承载。
     let user = match &accepted {
         vless::Accepted::Single(request) => request.user.clone(),
@@ -802,8 +841,18 @@ pub(crate) async fn serve_trojan_connect<S>(
     request: &crate::session::Request,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_trojan_connect_boxed(Box::new(stream), tag, ctx, request).await
+}
+
+#[cfg(feature = "trojan")]
+async fn serve_trojan_connect_boxed(
+    stream: Box<dyn tls::Io>,
+    tag: &str,
+    ctx: Arc<Context>,
+    request: &crate::session::Request,
+) -> io::Result<()> {
     let target = &request.target;
     let stream = ctx
         .stats
@@ -1108,7 +1157,7 @@ where
 }
 
 pub(super) async fn serve_http_h1<S>(
-    mut stream: S,
+    stream: S,
     tag: &str,
     users: &[crate::config::User],
     ctx: Arc<Context>,
@@ -1116,8 +1165,19 @@ pub(super) async fn serve_http_h1<S>(
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_http_h1_boxed(Box::new(stream), tag, users, ctx, deadline, handshake).await
+}
+
+async fn serve_http_h1_boxed(
+    mut stream: Box<dyn tls::Io>,
+    tag: &str,
+    users: &[crate::config::User],
+    ctx: Arc<Context>,
+    deadline: Duration,
+    handshake: crate::admission::HandshakePermits,
+) -> io::Result<()> {
     let accepted = timeout(deadline, http::handshake(&mut stream, users))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP 代理握手超时"))??;
@@ -1164,6 +1224,30 @@ pub(super) async fn serve_http_h2<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_http_h2_boxed(
+        Box::new(io),
+        tag,
+        users,
+        ctx,
+        deadline,
+        handshake,
+        stop,
+        force,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_h2_boxed(
+    io: Box<dyn tls::Io>,
+    tag: &str,
+    users: &[crate::config::User],
+    ctx: Arc<Context>,
+    deadline: Duration,
+    handshake: crate::admission::HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
+) -> io::Result<()> {
     use ::http::{Method, Response, StatusCode};
     let mut builder = h2::server::Builder::new();
     builder

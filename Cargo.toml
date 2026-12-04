@@ -123,7 +123,7 @@ libc = "0.2"
 [dev-dependencies]
 aes = "0.9"
 prost = { workspace = true }
-rcgen = "0.13"
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = { workspace = true }
 yasna = "=0.5.2"
 
@@ -451,7 +451,7 @@ ctr = { version = "=0.10.1", default-features = false }
 md-5 = { version = "=0.11.0", default-features = false }
 maxminddb = "=0.33.0"
 prost = { version = "=0.14.4", default-features = false, features = ["derive", "std"] }
-quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 # 与 quinn 0.11.11 已解析的 quinn-proto 版本相同；仅直接命名
 # `RttEstimator` 与委托 `Cubic`，不引入新包或新版本。
 quinn-proto = { version = "=0.11.19", default-features = false }
@@ -472,7 +472,7 @@ rcgen = { version = "=0.13.2", default-features = false }
 # unicode-perl 是必需的：真实 geosite.dat 里有 `\d` 这类 Perl 字符类
 # （例如 ^cdn\d-epicgames-\d+\.file\.myqcloud\.com$），缺了它整条规则会被拒。
 regex = { version = "=1.13.1", default-features = false, features = ["std", "perf", "unicode-perl"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12", "reality"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "reality"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -483,7 +483,7 @@ subtle = "2"
 socket2 = "0.6"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
@@ -495,10 +495,51 @@ x509-parser = { version = "=0.18.1", default-features = false }
 yasna = "=0.5.2"
 
 [profile.release]
-lto = "thin"
+# 全仓无 `catch_unwind`，启用 `panic = "abort"` 直接消除 ~3.4 MiB `.eh_frame`/`.gcc_except_table`
+# 展开表与 unwind 分支，同时配合 `lto = "fat"` + `strip = "symbols"` 彻底清除跨 crate 死代码与符号表。
+lto = "fat"
 codegen-units = 1
-# 发布二进制去掉调试段；符号表保留，backtrace 仍有函数名（无行号）。
-strip = "debuginfo"
+panic = "abort"
+strip = "symbols"
+
+# 仅对始终存在且位于控制面/配置/CLI/DNS 解析链路的非热路径依赖启用体积优先优化（`opt-level = "s"`），
+# 数据面热路径（dubhe / dubhe-tls / quinn-proto / aws-lc-sys / 密码原语）维持默认 `opt-level = 3`。
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.hickory-proto]
+opt-level = "s"
+[profile.release.package.hickory-net]
+opt-level = "s"
+[profile.release.package.hickory-resolver]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.aho-corasick]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+[profile.release.package.tracing-subscriber]
+opt-level = "s"
+[profile.release.package.x509-parser]
+opt-level = "s"
+[profile.release.package.der-parser]
+opt-level = "s"
+[profile.release.package.asn1-rs]
+opt-level = "s"
+[profile.release.package.rcgen]
+opt-level = "s"
+[profile.release.package.icu_properties]
+opt-level = "s"
+[profile.release.package.icu_normalizer]
+opt-level = "s"
+[profile.release.package.icu_collections]
+opt-level = "s"
+[profile.release.package.icu_locale_core]
+opt-level = "s"
+[profile.release.package.moka]
+opt-level = "s"
 
 # target/debug 体积的主因是依赖的 debug 符号（曾达 39G 的 .o 文件）。
 # 依赖一律不带 debug 信息，自身代码只保留行号（backtrace 仍有行号，

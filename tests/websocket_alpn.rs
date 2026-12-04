@@ -34,7 +34,7 @@ async fn wss_only_negotiates_http11_or_no_alpn_and_rejects_h2_only() {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.der.clone()).unwrap();
             let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

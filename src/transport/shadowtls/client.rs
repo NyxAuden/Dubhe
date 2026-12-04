@@ -1191,7 +1191,7 @@ mod tests {
     #[test]
     fn client_password_bounds_and_debug_redaction() {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

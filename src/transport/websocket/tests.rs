@@ -479,7 +479,7 @@ async fn local_close_waits_for_peer_and_preserves_complete_input_until_reader_co
 #[tokio::test]
 async fn real_tls_truncation_and_partial_frames_are_errors_not_clean_close() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

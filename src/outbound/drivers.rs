@@ -402,7 +402,7 @@ impl OutboundDriver for AnyTlsDriver {
         _hop: &'a ProxyOutbound,
         target: &'a Target,
         handshake: Duration,
-        tracker: tokio_util::task::TaskTracker,
+        tracker: crate::forward::TaskTracker,
         stop: CancellationToken,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {
@@ -486,7 +486,7 @@ impl OutboundDriver for SnellDriver {
         hop: &'a ProxyOutbound,
         target: &'a Target,
         _handshake: Duration,
-        tracker: tokio_util::task::TaskTracker,
+        tracker: crate::forward::TaskTracker,
         stop: CancellationToken,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {
@@ -577,7 +577,7 @@ impl OutboundDriver for NaiveDriver {
         hop: &'a ProxyOutbound,
         target: &'a Target,
         handshake: Duration,
-        tracker: tokio_util::task::TaskTracker,
+        tracker: crate::forward::TaskTracker,
         stop: CancellationToken,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {
@@ -657,7 +657,7 @@ impl OutboundDriver for ShadowTlsDriver {
         hop: &'a ProxyOutbound,
         target: &'a Target,
         _handshake: Duration,
-        _tracker: tokio_util::task::TaskTracker,
+        _tracker: crate::forward::TaskTracker,
         _stop: CancellationToken,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {

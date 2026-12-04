@@ -824,7 +824,7 @@ fn start_bridge(
     incoming: Incoming,
     frames: mpsc::Sender<Outgoing>,
     peer_closed: CancellationToken,
-    children: &tokio_util::task::TaskTracker,
+    children: &crate::forward::TaskTracker,
 ) -> (tokio::io::DuplexStream, Bridge) {
     let (relay, bridge) = tokio::io::duplex(BRIDGE_BUFFER);
     let (mut bridge_read, bridge_write) = tokio::io::split(bridge);

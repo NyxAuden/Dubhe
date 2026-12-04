@@ -45,11 +45,43 @@ pub(crate) struct DispatchOptions {
 /// `on_auth` 在认证成功瞬间调用，用于释放握手名额或通知上行会话进入转发阶段。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_stream<S>(
+    stream: S,
+    config: &Inbound,
+    #[cfg(feature = "vmess")] vmess: Option<Arc<vmess::Prepared>>,
+    #[cfg(not(feature = "vmess"))] vmess: Option<Arc<()>>,
+    ctx: Arc<Context>,
+    deadline: Instant,
+    options: DispatchOptions,
+    on_auth: impl FnOnce() + Send,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut on_auth = Some(on_auth);
+    let mut invoke = || {
+        if let Some(callback) = on_auth.take() {
+            callback();
+        }
+    };
+    dispatch_stream_boxed(
+        Box::new(stream),
+        config,
+        vmess,
+        ctx,
+        deadline,
+        options,
+        &mut invoke,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_stream_boxed(
     #[cfg_attr(
         not(any(feature = "vless", feature = "vmess", feature = "trojan")),
         allow(unused_mut, unused_variables)
     )]
-    mut stream: S,
+    mut stream: Box<dyn crate::tls::Io>,
     config: &Inbound,
     #[cfg(feature = "vmess")] vmess: Option<Arc<vmess::Prepared>>,
     #[cfg(not(feature = "vmess"))] _vmess: Option<Arc<()>>,
@@ -72,11 +104,8 @@ pub(crate) async fn dispatch_stream<S>(
         not(any(feature = "vless", feature = "vmess", feature = "trojan")),
         allow(unused_variables)
     )]
-    on_auth: impl FnOnce(),
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+    on_auth: &mut (dyn FnMut() + Send),
+) -> io::Result<()> {
     #[cfg(any(feature = "vless", feature = "vmess"))]
     let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     #[cfg(any(feature = "vless", feature = "vmess", feature = "trojan"))]
@@ -97,7 +126,7 @@ where
                             )
                         })??,
                 ),
-                None => Box::new(stream),
+                None => stream,
             };
             let auth_result = match options.vless_mode {
                 VlessAuthMode::Handshake => timeout_at(

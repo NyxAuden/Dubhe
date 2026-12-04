@@ -545,7 +545,7 @@ impl TlsHandshakeTarget {
             padded_target_certificate(cert_padding)?
         };
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("握手目标仅支持 TLS 1.3")?

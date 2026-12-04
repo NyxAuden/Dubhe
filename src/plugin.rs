@@ -147,7 +147,7 @@ pub trait OutboundDriver: fmt::Debug + Send + Sync + Any {
         hop: &'a ProxyOutbound,
         target: &'a Target,
         _handshake: Duration,
-        _tracker: tokio_util::task::TaskTracker,
+        _tracker: crate::forward::TaskTracker,
         _stop: CancellationToken,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {

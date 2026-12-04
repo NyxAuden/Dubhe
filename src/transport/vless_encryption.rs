@@ -184,6 +184,14 @@ enum Secret {
     MlKem(Box<ml_kem::DecapsulationKey<MlKem768>>),
 }
 
+struct AcceptHandshake {
+    united: [u8; 96],
+    out_iv: [u8; IV_LEN],
+    in_iv: [u8; IV_LEN],
+    out_aead: Aead,
+    in_aead: Aead,
+}
+
 struct KeyEntry {
     secret: Secret,
     /// 线路上的公钥字节（X25519 32 字节 / ML-KEM 1184 字节）。
@@ -441,10 +449,33 @@ impl Prepared {
     }
 
     /// 完成 1-RTT/0-RTT 握手并返回记录层。
+    ///
+    /// 握手逻辑统一在 `&mut dyn crate::tls::Io` 上执行，避免 17+ 传输层类型重复单态化握手状态机。
     pub(crate) async fn accept<S>(&self, mut stream: S) -> io::Result<Encrypted<S>>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        let handshake = self.accept_handshake(&mut stream).await?;
+        let inner = self.wrap_inner(
+            stream,
+            &handshake.united,
+            &handshake.out_iv,
+            &handshake.in_iv,
+            0,
+            0,
+        );
+        Ok(Encrypted::new(
+            inner,
+            handshake.out_aead,
+            handshake.in_aead,
+            None,
+        ))
+    }
+
+    async fn accept_handshake(
+        &self,
+        stream: &mut dyn crate::tls::Io,
+    ) -> io::Result<AcceptHandshake> {
         let mut iv_relays = vec![0u8; IV_LEN + self.relays_len];
         stream.read_exact(&mut iv_relays).await?;
         let mut iv = [0u8; IV_LEN];
@@ -502,7 +533,7 @@ impl Prepared {
 
         if length == ENCRYPTED_TICKET_LEN {
             return self
-                .accept_zero_rtt(stream, iv, &nfs, use_aes, nfs_key)
+                .accept_zero_rtt_handshake(stream, iv, &nfs, use_aes, nfs_key)
                 .await;
         }
         if length < PFS_BLOCK_LEN {
@@ -617,26 +648,23 @@ impl Prepared {
         stream.read_exact(&mut padding).await?;
         open_message(&nfs, &counter_nonce(4), &[], &padding)?;
 
-        let inner = self.wrap_inner(stream, &united, &ticket, &iv, 0, 0);
-        Ok(Encrypted::new(
-            inner,
-            Aead::from_cipher(out_cipher, united, use_aes, counter_nonce(3)),
-            Aead::from_cipher(in_cipher, united, use_aes, [0u8; 12]),
-            None,
-        ))
+        Ok(AcceptHandshake {
+            united,
+            out_iv: ticket,
+            in_iv: iv,
+            out_aead: Aead::from_cipher(out_cipher, united, use_aes, counter_nonce(3)),
+            in_aead: Aead::from_cipher(in_cipher, united, use_aes, [0u8; 12]),
+        })
     }
 
-    async fn accept_zero_rtt<S>(
+    async fn accept_zero_rtt_handshake(
         &self,
-        mut stream: S,
+        stream: &mut dyn crate::tls::Io,
         iv: [u8; IV_LEN],
         nfs: &Cipher,
         use_aes: bool,
         nfs_key: [u8; 32],
-    ) -> io::Result<Encrypted<S>>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    ) -> io::Result<AcceptHandshake> {
         if self.seconds_from == 0 && self.seconds_to == 0 {
             return Err(invalid("VLESS Encryption 未启用 0-RTT"));
         }
@@ -699,13 +727,13 @@ impl Prepared {
         // XOR 层，若推迟到首条记录会互相等待。
         stream.write_all(&pre_write).await?;
         stream.flush().await?;
-        let inner = self.wrap_inner(stream, &united, &pre_write, &iv, 0, 0);
-        Ok(Encrypted::new(
-            inner,
-            Aead::from_cipher(out_cipher, united, use_aes, [0u8; 12]),
-            Aead::from_cipher(in_cipher, united, use_aes, [0u8; 12]),
-            None,
-        ))
+        Ok(AcceptHandshake {
+            united,
+            out_iv: pre_write,
+            in_iv: iv,
+            out_aead: Aead::from_cipher(out_cipher, united, use_aes, [0u8; 12]),
+            in_aead: Aead::from_cipher(in_cipher, united, use_aes, [0u8; 12]),
+        })
     }
 
     /// `random` 模式在记录层之下包裹 XOR 流；输出 IV 与跳过长度因握手方式而异。

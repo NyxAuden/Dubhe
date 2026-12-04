@@ -127,7 +127,7 @@ async fn vision_reject_precedes_local_dns_and_target_io() {
         Arc::get_mut(&mut server.context).unwrap().dns=crate::dns::Dns::new(crate::dns::udp_resolver(dns.local_addr().unwrap(),ResolverOpts::default()).unwrap(),1,Duration::from_secs(1));
         let stats=server.stats();let stop=CancellationToken::new();let run=tokio::spawn(server.run(stop.clone()));
         let mut roots=rustls::RootCertStore::empty();roots.add(cert.cert.der().clone()).unwrap();
-        let config=rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let config=rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
         let mut stream=tokio_rustls::TlsConnector::from(Arc::new(config)).connect("localhost".try_into().unwrap(),TcpStream::connect(address).await.unwrap()).await.unwrap();
         let mut request=vec![0];request.extend([0x11;16]);request.extend([18,10,16]);request.extend(b"xtls-rprx-vision");request.extend([1,0,80,2,11]);request.extend(b"denied.test");
         stream.write_all(&request).await.unwrap();stream.flush().await.unwrap();

@@ -263,7 +263,7 @@ mod tests {
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -278,12 +278,13 @@ mod tests {
     fn client_config(certificate: CertificateDer<'static>) -> QuinnClientConfig {
         let mut roots = RootCertStore::empty();
         roots.add(certificate).unwrap();
-        let mut tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let mut tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         // QUIC 客户端必须显式开启早期数据；默认 Resumption 是内存缓存。
         tls.enable_early_data = true;
         tls.alpn_protocols.clear();

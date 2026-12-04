@@ -155,7 +155,7 @@ impl Fixture {
             udp_bytes: Arc::new(Semaphore::new(1)),
             budgets: crate::extensions::BudgetPool::new(),
             extensions: crate::extensions::Extensions::new(),
-            children: tokio_util::task::TaskTracker::new(),
+            children: crate::forward::TaskTracker::new(),
             outbound_stop: tokio_util::sync::CancellationToken::new(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             sniff: None,

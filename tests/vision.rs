@@ -19,7 +19,7 @@ impl Outer {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der.clone()).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -167,7 +167,7 @@ async fn connect(cert: &Certificate, addr: SocketAddr, tls13: bool) -> TlsStream
         &rustls::version::TLS12
     };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[version])
     .unwrap()
@@ -375,7 +375,7 @@ async fn real_inner_tls12_end_and_tls13_direct_both_directions() {
         .unwrap())
         .clone();
         // 强制目标协商版本，不靠测试字节伪造ServerHello。
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(inner_cert.der.clone()).unwrap();
         let version = if tls13 {

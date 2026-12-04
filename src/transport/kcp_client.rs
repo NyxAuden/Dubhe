@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use crate::forward::TaskTracker;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UdpSocket,
@@ -23,7 +24,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 use super::kcp::{
     Prepared,

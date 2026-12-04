@@ -5,6 +5,7 @@ use super::{
     naive_padding::{self, PaddedStream},
     xhttp::H2Reader,
 };
+use crate::forward::TaskTracker;
 use crate::{
     config::{NaiveClientOptions, NaiveHttpVersion},
     forward::{Context, Upstream},
@@ -30,10 +31,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use tokio_util::{
-    sync::{CancellationToken, PollSender},
-    task::TaskTracker,
-};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 mod connect_h1;
 mod connect_h3;

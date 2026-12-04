@@ -4,6 +4,7 @@ use super::{
     naive_padding::{self, PaddedStream},
     xhttp::{H3Reader, Tunnel},
 };
+use crate::forward::TaskTracker;
 use crate::{config::Inbound, forward::Context, protocol::http as proxy_http, telemetry::Gauge};
 use bytes::Bytes;
 use http::{HeaderValue, Response, StatusCode};
@@ -21,10 +22,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_util::{
-    sync::{CancellationToken, PollSender},
-    task::TaskTracker,
-};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type SendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;

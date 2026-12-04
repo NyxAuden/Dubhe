@@ -629,7 +629,7 @@ async fn shadowsocks_protocol_library_identity_logs_are_not_published() {
 async fn shadowsocks_examples_check_after_replacing_every_secret_with_random_material() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use rustls::crypto::SecureRandom;
-    let random = rustls::crypto::ring::default_provider().secure_random;
+    let random = rustls::crypto::aws_lc_rs::default_provider().secure_random;
     fn fresh(random: &dyn SecureRandom, length: usize) -> String {
         let mut bytes = vec![0; length];
         random.fill(&mut bytes).unwrap();
@@ -1091,7 +1091,7 @@ mod unix {
         roots.add(der).unwrap();
         Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

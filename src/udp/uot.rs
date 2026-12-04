@@ -71,7 +71,27 @@ pub(crate) fn uot_version(target: &Target) -> Option<UotVersion> {
     allow(dead_code)
 )]
 pub(crate) async fn uot<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: S,
+    stream: S,
+    ctx: Arc<Context>,
+    inbound: String,
+    version: UotVersion,
+    user: Option<&str>,
+) -> io::Result<()> {
+    uot_boxed(Box::new(stream), ctx, inbound, version, user).await
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "vless",
+        feature = "vmess",
+        feature = "shadowsocks",
+        feature = "anytls",
+        feature = "naive"
+    )),
+    allow(dead_code)
+)]
+async fn uot_boxed(
+    mut stream: Box<dyn crate::tls::Io>,
     ctx: Arc<Context>,
     inbound: String,
     version: UotVersion,
@@ -95,7 +115,7 @@ pub(crate) async fn uot<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             },
         }),
     };
-    framed(stream, ctx, inbound, framing, None, user).await
+    framed_boxed(stream, ctx, inbound, framing, None, user).await
 }
 
 #[cfg_attr(
@@ -387,7 +407,29 @@ impl Framing {
     allow(dead_code)
 )]
 pub(super) async fn framed<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    #[cfg_attr(not(feature = "vless"), allow(unused_mut))] mut stream: S,
+    stream: S,
+    ctx: Arc<Context>,
+    inbound: String,
+    framing: Framing,
+    lease: Option<Lease>,
+    user: Option<&str>,
+) -> io::Result<()> {
+    framed_boxed(Box::new(stream), ctx, inbound, framing, lease, user).await
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "vless",
+        feature = "vmess",
+        feature = "trojan",
+        feature = "shadowsocks",
+        feature = "anytls",
+        feature = "naive"
+    )),
+    allow(dead_code)
+)]
+async fn framed_boxed(
+    #[cfg_attr(not(feature = "vless"), allow(unused_mut))] mut stream: Box<dyn crate::tls::Io>,
     ctx: Arc<Context>,
     inbound: String,
     framing: Framing,

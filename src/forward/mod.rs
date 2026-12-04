@@ -93,6 +93,62 @@ impl SharedContext {
     }
 }
 
+/// 对 `tokio_util::task::TaskTracker` 的类型擦除封装。
+///
+/// 统一在 `spawn` / `track_future` 处把异步闭包擦除为 `BoxFuture`，避免全仓 600+ 个
+/// 不同匿名 `Future` 各自单态化一套 `TrackedFuture<F>` 与 Tokio 任务状态机桩。
+#[derive(Clone, Debug, Default)]
+pub struct TaskTracker(tokio_util::task::TaskTracker);
+
+impl TaskTracker {
+    pub fn new() -> Self {
+        Self(tokio_util::task::TaskTracker::new())
+    }
+
+    pub fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let boxed: dubhe_core::stream::BoxFuture<'static, F::Output> = Box::pin(future);
+        self.0.spawn(boxed)
+    }
+
+    pub fn track_future<'a, F>(
+        &self,
+        future: F,
+    ) -> tokio_util::task::task_tracker::TrackedFuture<dubhe_core::stream::BoxFuture<'a, F::Output>>
+    where
+        F: std::future::Future + Send + 'a,
+    {
+        let boxed: dubhe_core::stream::BoxFuture<'a, F::Output> = Box::pin(future);
+        self.0.track_future(boxed)
+    }
+
+    pub fn close(&self) -> bool {
+        self.0.close()
+    }
+
+    pub async fn wait(&self) {
+        self.0.wait().await
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
 pub struct Context {
     pub limits: Limits,
     pub router: Router,
@@ -104,7 +160,7 @@ pub struct Context {
     pub budgets: BudgetPool,
     /// 类型安全的协议/服务运行时扩展槽（如 reverse portal、VLESS Encryption 状态）。
     pub extensions: Extensions,
-    pub children: tokio_util::task::TaskTracker,
+    pub children: TaskTracker,
     /// 跨热重载共享的出站后台资源停机信号，先取消再等children。
     pub(crate) outbound_stop: CancellationToken,
     /// 本实例的停机信号：反向 Portal 的载体任务必须能在这里被唤醒，
@@ -240,7 +296,7 @@ impl Context {
             udp_bytes: Arc::new(Semaphore::new(config.limits.udp_queue_bytes)),
             budgets,
             extensions,
-            children: tokio_util::task::TaskTracker::new(),
+            children: TaskTracker::new(),
             outbound_stop: CancellationToken::new(),
             shutdown: CancellationToken::new(),
             sniff: config.sniffing.as_ref().and_then(SniffPolicy::new),
@@ -823,7 +879,7 @@ fn base_transport_factory(
         )),
         allow(unused_variables)
     )]
-    tracker: tokio_util::task::TaskTracker,
+    tracker: TaskTracker,
 ) -> OpenStream {
     let proxy = proxy.clone();
     Arc::new(move || {
@@ -883,7 +939,7 @@ fn tunnel_factory(
     hop: Arc<ProxyOutbound>,
     target: Target,
     handshake: Duration,
-    tracker: tokio_util::task::TaskTracker,
+    tracker: TaskTracker,
     stop: CancellationToken,
 ) -> OpenStream {
     Arc::new(move || {
@@ -911,7 +967,7 @@ fn proxy_transport_factory(
     #[cfg_attr(not(feature = "transport-http"), allow(unused_variables))] dns: Dns,
     #[cfg_attr(not(feature = "transport-http"), allow(unused_variables))] attempt: Duration,
     handshake: Duration,
-    tracker: tokio_util::task::TaskTracker,
+    tracker: TaskTracker,
 ) -> OpenStream {
     // ShadowTLS 客户端自行完成外层真实 TLS；这里返回裸流，避免重复套 TLS。
     if proxy.driver.manages_own_tls() {
@@ -1032,7 +1088,7 @@ fn xhttp_downlink_starter(
     dns: Dns,
     attempt: Duration,
     handshake: Duration,
-    tracker: tokio_util::task::TaskTracker,
+    tracker: TaskTracker,
 ) -> Option<crate::transport::xhttp_client::DownlinkStarter> {
     let dl = proxy.xhttp_download.clone()?;
     if proxy.via.is_some() {

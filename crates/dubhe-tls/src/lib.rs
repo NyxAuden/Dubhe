@@ -141,7 +141,7 @@ pub fn client_config_with_options(
             "上游 TLS certificate_sha256 数量不得超过 {MAX_CERTIFICATE_SHA256_PINS}"
         ));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = if certificate_sha256.is_empty() {
         let roots = load_root_cert_store(ca_file.expect("checked non-none"))?;
         ClientConfig::builder_with_provider(provider)
@@ -264,7 +264,7 @@ pub fn client_config_with_alpn(ca_file: &Path, alpn: &[&[u8]]) -> Result<Arc<Cli
 
 /// 构建跳过证书链校验的上游 TLS 客户端配置（仅在用户显式开启 `insecure: true` 时使用）。
 pub fn client_config_insecure_with_alpn(alpn: &[&[u8]]) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let algorithms = provider.signature_verification_algorithms;
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::DEFAULT_VERSIONS)
@@ -652,7 +652,7 @@ fn load_certified_key(
     }
     let key =
         PrivateKeyDer::from_pem_reader(private_key).map_err(|_| anyhow!("无法解析 TLS 私钥"))?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let certified = rustls::sign::CertifiedKey::from_der(certificates, key, &provider)
         .map_err(|_| anyhow!("TLS 证书或私钥无效，或两者不匹配"))?;
     certified
@@ -670,12 +670,13 @@ pub fn load_reloadable(
     let resolver = Arc::new(DynamicCertResolver {
         current: RwLock::new(certified),
     });
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|_| anyhow!("无法配置 TLS 版本"))?
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone());
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .map_err(|_| anyhow!("无法配置 TLS 版本"))?
+    .with_no_client_auth()
+    .with_cert_resolver(resolver.clone());
     Ok((Arc::new(config), CertSlot { resolver }))
 }
 
@@ -713,14 +714,15 @@ pub fn load(certificate: &Path, private_key: &Path) -> Result<Arc<ServerConfig>>
         PrivateKeyDer::from_pem_reader(private_key).map_err(|_| anyhow!("无法解析 TLS 私钥"))?;
 
     // 显式选择局部 provider，不修改嵌入程序的全局密码学配置。
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|_| anyhow!("无法配置 TLS 版本"))?
-            .with_no_client_auth()
-            // rustls 的 ring provider 在构造阶段检查证书公钥与私钥是否匹配。
-            .with_single_cert(certificates, key)
-            .map_err(|_| anyhow!("TLS 证书或私钥无效，或两者不匹配"))?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .map_err(|_| anyhow!("无法配置 TLS 版本"))?
+    .with_no_client_auth()
+    // rustls 的 ring provider 在构造阶段检查证书公钥与私钥是否匹配。
+    .with_single_cert(certificates, key)
+    .map_err(|_| anyhow!("TLS 证书或私钥无效，或两者不匹配"))?;
     Ok(Arc::new(config))
 }
 
@@ -764,7 +766,7 @@ mod tests {
             let mut roots = RootCertStore::empty();
             roots.add(certified.cert.der().clone()).unwrap();
             let client_config = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_protocol_versions(&[version])
             .unwrap()

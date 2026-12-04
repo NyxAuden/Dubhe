@@ -455,7 +455,7 @@ async fn real_inner_tls12_end_and_tls13_direct_both_directions_on_reality() {
             &rustls::version::TLS12
         };
         let inner_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[version])
         .unwrap()

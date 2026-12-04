@@ -61,10 +61,10 @@ impl TlsTarget {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(certificate.dir.path().join("key.pem")).unwrap();
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         if force_hrr {
             // 只保留 P-256，客户端默认 key share 不会命中，从而触发真实 HRR。
-            provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
         }
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

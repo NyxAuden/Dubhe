@@ -471,7 +471,7 @@ impl Stack {
         peer_endpoints: Vec<Option<SocketAddr>>,
         bind: Option<SocketAddr>,
         shutdown: CancellationToken,
-        children: Option<&tokio_util::task::TaskTracker>,
+        children: Option<&crate::forward::TaskTracker>,
     ) -> io::Result<Arc<Self>> {
         if config.peers.len() != peer_endpoints.len() || config.peers.is_empty() {
             return Err(io::Error::new(

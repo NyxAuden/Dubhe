@@ -12,7 +12,7 @@ pub(crate) struct Pool {
     /// 会话数 × 条数 × 单条上限累积到 GiB 级。
     pub(super) buffer_bytes: Arc<Semaphore>,
     pub(super) shutdown: CancellationToken,
-    pub(super) children: Option<tokio_util::task::TaskTracker>,
+    pub(super) children: Option<crate::forward::TaskTracker>,
 }
 
 impl Pool {
@@ -40,7 +40,7 @@ impl Pool {
         buffer_bytes: Arc<Semaphore>,
         stats: Arc<crate::telemetry::Stats>,
         shutdown: CancellationToken,
-        children: Option<tokio_util::task::TaskTracker>,
+        children: Option<crate::forward::TaskTracker>,
     ) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),

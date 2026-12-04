@@ -1,5 +1,6 @@
 //! 固定上游的空闲会话池与正式ID分派，不把忙会话选择改成新的并发调度策略。
 use super::*;
+use crate::forward::TaskTracker;
 use crate::sync::poisoned;
 use crate::{config::AnyTlsClientOptions, forward::Upstream};
 use futures_util::task::AtomicWaker;
@@ -16,10 +17,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Duration, Instant, timeout},
 };
-use tokio_util::{
-    sync::{CancellationToken, PollSender},
-    task::TaskTracker,
-};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 const CACHE: usize = 64;
 const STREAMS: usize = 64;

@@ -1,7 +1,8 @@
 //! 为专属QUIC端点拥有成熟Quinn驱动的生命周期，不修改其协议实现或定时器。
 //! 关闭先正常排空，超过本地期限再取消驱动并等待future析构，不能只丢wait_idle。
+use crate::forward::TaskTracker;
 use std::{future::Future, io, pin::Pin, sync::Arc};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub(super) struct Runtime {

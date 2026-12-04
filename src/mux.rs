@@ -99,6 +99,17 @@ pub(crate) async fn serve_scoped<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_scoped_boxed(Box::new(stream), ctx, inbound, allow_udp, lease, user).await
+}
+
+async fn serve_scoped_boxed(
+    stream: Box<dyn crate::tls::Io>,
+    ctx: Arc<Context>,
+    inbound: String,
+    allow_udp: bool,
+    lease: Option<Lease>,
+    user: Option<&str>,
+) -> io::Result<()> {
     let _lease = lease;
     // Mux 的子流在上层握手时已完成认证，这里只需把用户身份带给每条子流，
     // 否则客户开 mux 后该用户的流量完全不计入 `/stats/users`。
