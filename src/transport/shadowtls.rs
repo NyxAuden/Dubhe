@@ -232,9 +232,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Verified<S> {
             }
             this.payload_filled += count;
         }
-        let mut check = this.read_hmac.clone();
-        check.update(&this.payload[HMAC_SIZE..]);
-        let tag = check.sign();
+        this.read_hmac.update(&this.payload[HMAC_SIZE..]);
+        let tag = this.read_hmac.clone().sign();
         if !constant_time_eq(&tag.as_ref()[..HMAC_SIZE], &this.payload[..HMAC_SIZE]) {
             send_alert(&mut this.inner, cx);
             return Poll::Ready(Err(io::Error::new(
@@ -248,7 +247,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Verified<S> {
             this.payload[2],
             this.payload[3],
         ];
-        this.read_hmac.update(&this.payload[HMAC_SIZE..]);
         this.read_hmac.update(&mac);
         this.buffer.clear();
         this.buffer.extend_from_slice(&this.payload[HMAC_SIZE..]);
@@ -565,17 +563,23 @@ fn verify_client_hello(frame: &[u8], users: &[User]) -> Option<usize> {
     {
         return None;
     }
-    users.iter().position(|user| {
+    let mut matched = 0u8;
+    let mut found = 0usize;
+    for (position, user) in users.iter().enumerate() {
         let mut context = HmacContext::with_key(&user.key);
         context.update(&frame[TLS_HEADER_SIZE..CLIENT_HELLO_HMAC_INDEX]);
         context.update(&[0, 0, 0, 0]);
         context.update(&frame[CLIENT_HELLO_HMAC_INDEX + HMAC_SIZE..]);
         let tag = context.sign();
-        constant_time_eq(
-            &tag.as_ref()[..HMAC_SIZE],
-            &frame[CLIENT_HELLO_HMAC_INDEX..CLIENT_HELLO_HMAC_INDEX + HMAC_SIZE],
-        )
-    })
+        let hit = tag.as_ref()[..HMAC_SIZE]
+            .ct_eq(&frame[CLIENT_HELLO_HMAC_INDEX..CLIENT_HELLO_HMAC_INDEX + HMAC_SIZE])
+            .unwrap_u8();
+        let take = (hit & (matched ^ 1)) as usize;
+        let mask = 0usize.wrapping_sub(take);
+        found = (found & !mask) | (position & mask);
+        matched |= hit;
+    }
+    (matched == 1).then_some(found)
 }
 
 fn extract_server_random(frame: &[u8]) -> Option<[u8; TLS_RANDOM_SIZE]> {

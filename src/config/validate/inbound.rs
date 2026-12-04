@@ -56,7 +56,12 @@ impl Config {
                     require_tls(inbound, index)?;
                     ensure!(!anytls.users.is_empty(), "inbounds[{index}].users 不得为空");
                     validate_users(&anytls.users, false, index)?;
-                    fallback::validate(&anytls.fallbacks, index)?;
+                    fallback::validate(
+                        &anytls.fallbacks,
+                        index,
+                        inbound.listen,
+                        self.api.as_ref().map(|api| api.listen),
+                    )?;
                     if let Some(idle_ms) = anytls.idle_session_timeout_ms {
                         ensure!(
                             (100..=86_400_000).contains(&idle_ms),
@@ -91,7 +96,12 @@ impl Config {
                         }
                     }
                     validate_users(&trojan.users, false, index)?;
-                    fallback::validate(&trojan.fallbacks, index)?;
+                    fallback::validate(
+                        &trojan.fallbacks,
+                        index,
+                        inbound.listen,
+                        self.api.as_ref().map(|api| api.listen),
+                    )?;
                     validate_v2ray_transport_and_security(
                         inbound,
                         index,
@@ -107,7 +117,12 @@ impl Config {
                         websocket::validate_user_count(vless.users.len(), index)?;
                     }
                     validate_vless_users(&vless.users, index)?;
-                    fallback::validate(&vless.fallbacks, index)?;
+                    fallback::validate(
+                        &vless.fallbacks,
+                        index,
+                        inbound.listen,
+                        self.api.as_ref().map(|api| api.listen),
+                    )?;
                     if inbound.transport.is_some() {
                         ensure!(
                             vless.users.iter().all(|user| user.flow == VlessFlow::None),
@@ -311,6 +326,13 @@ impl Config {
                                         && !masquerade.rewrite_host
                                         && !masquerade.insecure,
                                     "inbounds[{index}].masquerade 的 string 类型只接受 content 与 status_code"
+                                );
+                                ensure!(
+                                    masquerade
+                                        .content
+                                        .as_deref()
+                                        .is_some_and(|c| c.len() <= 4 * 1024 * 1024),
+                                    "inbounds[{index}].masquerade.content 不得超过 4 MiB"
                                 );
                                 ensure!(
                                     masquerade
@@ -606,18 +628,18 @@ fn overlapping(left: std::net::IpAddr, right: std::net::IpAddr) -> bool {
 }
 
 fn shadowtls_detour_allowed(inbound: &Inbound) -> bool {
-    if inbound.transport.is_some() {
+    if inbound.transport.is_some() || inbound.security.is_some() {
         return false;
     }
-    match &inbound.spec {
+    matches!(
+        &inbound.spec,
         InboundSpec::Shadowsocks(_)
-        | InboundSpec::Snell(_)
-        | InboundSpec::Socks5(_)
-        | InboundSpec::Http(_)
-        | InboundSpec::Mixed(_) => true,
-        InboundSpec::Vmess(_) => inbound.security.is_none(),
-        _ => false,
-    }
+            | InboundSpec::Snell(_)
+            | InboundSpec::Socks5(_)
+            | InboundSpec::Http(_)
+            | InboundSpec::Mixed(_)
+            | InboundSpec::Vmess(_)
+    )
 }
 
 fn reject_transport(inbound: &Inbound, index: usize) -> Result<()> {

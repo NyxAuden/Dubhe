@@ -29,7 +29,10 @@ use futures_util::task::AtomicWaker;
 use h3::client::RequestStream;
 use h3_quinn::{OpenStreams, RecvStream as H3RecvStream, SendStream as H3SendStream};
 use http::{Method, Request, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
@@ -123,9 +126,7 @@ impl Shared {
     }
 
     fn error(&self) -> Option<io::Error> {
-        self.error
-            .lock()
-            .expect("XHTTP错误锁未中毒")
+        crate::sync::locked(&self.error)
             .as_ref()
             .map(Failure::error)
     }
@@ -253,7 +254,7 @@ where
     }
     let shared = Shared::new();
     let lifetime = Lifetime::new(&shared);
-    let (mut read, mut write) = tokio::io::split(stream);
+    let (read, mut write) = tokio::io::split(stream);
     let head = h1_request(Method::POST, options, None, None, None)?;
     bounded(async {
         write.write_all(head.as_bytes()).await?;
@@ -265,6 +266,7 @@ where
     let (out, out_rx) = mpsc::channel(READ_QUEUE);
     spawn_io(tracker, &shared, h1_upload_pump(write, rx, None));
     spawn_io(tracker, &shared, async move {
+        let mut read = BufReader::with_capacity(4096, read);
         let response = bounded(read_h1_response_head(&mut read)).await?;
         ensure_ok("XHTTP/1.1", response.status)?;
         require_chunked(&response)?;
@@ -597,28 +599,54 @@ struct H1ResponseHead {
     length: Option<usize>,
 }
 
-/// 逐字节读取响应头，避免越过 `\r\n\r\n` 吞掉后续业务字节。
-async fn read_h1_response_head<R: AsyncRead + Unpin>(read: &mut R) -> io::Result<H1ResponseHead> {
+/// 经 `BufReader` 批量读取响应头并精确停在 `\r\n\r\n`，避免逐字节 syscall 且不吞掉后续正文。
+async fn read_h1_response_head<R: AsyncBufRead + Unpin>(
+    read: &mut R,
+) -> io::Result<H1ResponseHead> {
     // 允许少量 1xx 临时响应；其余状态原样返回给调用方判断。
     for _ in 0..4 {
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(256);
         loop {
-            let byte = read.read_u8().await.map_err(|error| {
+            let available = read.fill_buf().await.map_err(|error| {
                 if error.kind() == io::ErrorKind::UnexpectedEof {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "XHTTP 响应头被截断")
                 } else {
                     error
                 }
             })?;
-            raw.push(byte);
+            if available.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "XHTTP 响应头被截断",
+                ));
+            }
+            let old_len = raw.len();
+            let budget = (MAX_HEAD + 1).saturating_sub(old_len);
+            let take = available.len().min(budget);
+            raw.extend_from_slice(&available[..take]);
+            let search_from = old_len.saturating_sub(3);
+            if let Some(pos) = raw[search_from..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let end = search_from + pos + 4;
+                let consumed = end - old_len;
+                raw.truncate(end);
+                read.consume(consumed);
+                if raw.len() > MAX_HEAD {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "XHTTP 响应头过长",
+                    ));
+                }
+                break;
+            }
+            read.consume(take);
             if raw.len() > MAX_HEAD {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "XHTTP 响应头过长",
                 ));
-            }
-            if raw.ends_with(b"\r\n\r\n") {
-                break;
             }
         }
         let text = std::str::from_utf8(&raw)
@@ -817,6 +845,7 @@ async fn h1_downlink_get(
             stream.flush().await
         })
         .await?;
+        let mut stream = BufReader::with_capacity(4096, stream);
         let response = bounded(read_h1_response_head(&mut stream)).await?;
         if retry && response.status == StatusCode::NOT_FOUND && attempt < 7 {
             drop(stream);
@@ -875,10 +904,11 @@ async fn h1_start_upload(
         stream.flush().await
     })
     .await?;
-    let (mut read, write) = tokio::io::split(stream);
+    let (read, write) = tokio::io::split(stream);
     let finished = CancellationToken::new();
     let response_finished = finished.clone();
     let response = spawn_response(tracker, shared, async move {
+        let mut read = BufReader::with_capacity(4096, read);
         let response = {
             let response = read_h1_response_head(&mut read);
             tokio::pin!(response);
@@ -944,9 +974,10 @@ async fn h1_packet_up_manager(
                     stream.flush().await
                 })
                 .await?;
-                let response = bounded(read_h1_response_head(&mut stream)).await?;
+                let mut reader = BufReader::with_capacity(4096, stream);
+                let response = bounded(read_h1_response_head(&mut reader)).await?;
                 ensure_ok("XHTTP/1.1上行", response.status)?;
-                drain_h1_response(stream, response).await?;
+                drain_h1_response(reader, response).await?;
                 seq = seq.checked_add(1).ok_or_else(|| invalid("XHTTP序号溢出"))?;
                 if let Some(started) = started.take() {
                     let _ = started.send(());
@@ -2413,6 +2444,29 @@ fn ensure_ok(protocol: &str, status: StatusCode) -> io::Result<()> {
     } else {
         Err(status_error(protocol, status))
     }
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_h1(bytes: &[u8]) {
+    use std::task::{Context, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut reader = BufReader::with_capacity(4096, std::io::Cursor::new(bytes));
+    let _ = std::pin::pin!(async {
+        if let Ok(head) = read_h1_response_head(&mut reader).await
+            && head.chunked
+        {
+            let mut body = H1BodyReader::new(reader);
+            let mut out = [0u8; 4096];
+            let mut total = 0usize;
+            while total < 64 * 1024 {
+                match body.read(&mut out).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
+            }
+        }
+    })
+    .poll(&mut cx);
 }
 
 fn status_error(protocol: &str, status: StatusCode) -> io::Error {

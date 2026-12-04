@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "inbounds": [
+    {
+      "type": "anytls",
+      "tag": "anytls-fallback-in",
+      "listen": "127.0.0.1:10457",
+      "users": [
+        {
+          "name": "example-user",
+          "password": "REPLACE_WITH_A_RANDOM_ANYTLS_PASSWORD"
+        }
+      ],
+      "idle_session_timeout_ms": 60000,
+      "fallbacks": [
+        {
+          "dest": "127.0.0.1:8080",
+          "xver": 0
+        }
+      ],
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
+  ],
+  "route": {
+    "default": "direct"
+  }
+}

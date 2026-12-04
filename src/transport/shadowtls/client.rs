@@ -270,12 +270,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowTlsStream<S> {
                 this.authorized = false;
                 // 与上游 `len(buffer) > tlsHmacHeaderSize` 一致：完整记录
                 // （5 字节记录头 + payload）必须严格大于 9 字节才校验。
-                let has_chain = this.read_hmac.is_some()
-                    && this.read_hmac_key.is_some()
-                    && this.payload.len() > HMAC_SIZE;
-                if has_chain {
+                if let (Some(read_hmac), Some(read_hmac_key)) =
+                    (this.read_hmac.as_mut(), this.read_hmac_key.as_ref())
+                    && this.payload.len() > HMAC_SIZE
+                {
                     let tag_ok = {
-                        let mut check = this.read_hmac.as_ref().unwrap().clone();
+                        let mut check = read_hmac.clone();
                         check.update(&this.payload[HMAC_SIZE..]);
                         let tag = check.sign();
                         constant_time_eq(&tag.as_ref()[..HMAC_SIZE], &this.payload[..HMAC_SIZE])
@@ -291,12 +291,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowTlsStream<S> {
                         )));
                     }
                     // 与上游 streamWrapper 一致：读取链只推进 payload。
-                    this.read_hmac
-                        .as_mut()
-                        .unwrap()
-                        .update(&this.payload[HMAC_SIZE..]);
+                    read_hmac.update(&this.payload[HMAC_SIZE..]);
                     let mut plain = this.payload[HMAC_SIZE..].to_vec();
-                    xor(&mut plain, this.read_hmac_key.as_ref().unwrap());
+                    xor(&mut plain, read_hmac_key);
                     this.output.clear();
                     this.output.push(TLS_RECORD_APPLICATION_DATA);
                     this.output.extend_from_slice(&[3, 3]);

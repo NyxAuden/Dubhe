@@ -87,7 +87,12 @@ impl Dest {
     }
 }
 
-pub(super) fn validate(fallbacks: &[Fallback], inbound_index: usize) -> Result<()> {
+pub(super) fn validate(
+    fallbacks: &[Fallback],
+    inbound_index: usize,
+    inbound_listen: std::net::SocketAddr,
+    api_listen: Option<std::net::SocketAddr>,
+) -> Result<()> {
     ensure!(
         fallbacks.len() <= 16,
         "inbounds[{inbound_index}].fallbacks 最多16项"
@@ -100,11 +105,36 @@ pub(super) fn validate(fallbacks: &[Fallback], inbound_index: usize) -> Result<(
         let endpoint = fallback.dest.endpoint().map_err(|error| {
             anyhow::anyhow!("inbounds[{inbound_index}].fallbacks[{index}]: {error}")
         })?;
-        if let Endpoint::Tcp { port, .. } = endpoint {
+        if let Endpoint::Tcp { host, port } = &endpoint {
             ensure!(
-                port != 0,
+                *port != 0,
                 "inbounds[{inbound_index}].fallbacks[{index}] 端口不得为0"
             );
+            let parsed_ip = host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical());
+            let is_local_target = host.eq_ignore_ascii_case("localhost")
+                || parsed_ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+            if inbound_listen.port() != 0 && *port == inbound_listen.port() {
+                let same_self = parsed_ip == Some(inbound_listen.ip().to_canonical())
+                    || (inbound_listen.ip().is_unspecified() && is_local_target)
+                    || (inbound_listen.ip().is_loopback() && is_local_target);
+                ensure!(
+                    !same_self,
+                    "inbounds[{inbound_index}].fallbacks[{index}] 不得回指自身监听端口（防自环）"
+                );
+            }
+            if let Some(api) = api_listen
+                && api.port() != 0
+                && *port == api.port()
+            {
+                let hits_api = parsed_ip == Some(api.ip().to_canonical()) || is_local_target;
+                ensure!(
+                    !hits_api,
+                    "inbounds[{inbound_index}].fallbacks[{index}] 不得指向管理 api.listen 端口"
+                );
+            }
         }
         for (field, value) in [
             ("name", &fallback.name),
@@ -113,7 +143,9 @@ pub(super) fn validate(fallbacks: &[Fallback], inbound_index: usize) -> Result<(
         ] {
             if let Some(value) = value {
                 ensure!(
-                    value.len() <= 255 && value.bytes().all(|byte| byte.is_ascii_graphic()),
+                    !value.is_empty()
+                        && value.len() <= 255
+                        && value.bytes().all(|byte| byte.is_ascii_graphic()),
                     "inbounds[{inbound_index}].fallbacks[{index}].{field} 必须是1到255字节的ASCII"
                 );
             }

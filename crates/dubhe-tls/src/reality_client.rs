@@ -7,7 +7,7 @@
 
 use std::{
     fmt, io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -539,9 +539,13 @@ impl RealityClient {
             state: state.clone(),
         });
         let hook = Arc::new(rustls::client::reality::Config::new(builder));
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![&REALITY_HYBRID, &REALITY_KX];
-        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        static CLIENT_PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        let provider = Arc::clone(CLIENT_PROVIDER.get_or_init(|| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = vec![&REALITY_HYBRID, &REALITY_KX];
+            Arc::new(provider)
+        }));
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .map_err(|_| io::Error::other("REALITY TLS 配置无效"))?
             .dangerous()

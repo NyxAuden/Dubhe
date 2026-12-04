@@ -411,11 +411,16 @@ where
                 )
                 .await?;
 
-                if !reuse {
+                if !reuse || ctx.shutdown.is_cancelled() {
                     return Ok(());
                 }
 
-                match read_next_request(reader, prepared.version).await {
+                let next_request = tokio::select! {
+                    biased;
+                    _ = ctx.shutdown.cancelled() => return Ok(()),
+                    result = read_next_request(reader, prepared.version) => result,
+                };
+                match next_request {
                     Ok((next, next_early)) => {
                         request = next;
                         early = next_early;
@@ -778,6 +783,8 @@ impl Mapping {
 
 struct UdpAssociation {
     mappings: HashMap<Target, Mapping>,
+    route_cache: HashMap<Target, (crate::route::Selected, Instant)>,
+    last_expire: Instant,
     tasks: JoinSet<()>,
 }
 
@@ -785,13 +792,21 @@ impl UdpAssociation {
     fn new() -> Self {
         Self {
             mappings: HashMap::new(),
+            route_cache: HashMap::new(),
+            last_expire: Instant::now(),
             tasks: JoinSet::new(),
         }
     }
 
     fn expire(&mut self, ctx: &forward::Context) {
-        let ttl = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
         let now = Instant::now();
+        let ttl = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
+        if now.duration_since(self.last_expire) < (ttl / 2).min(Duration::from_millis(500)) {
+            return;
+        }
+        self.last_expire = now;
+        self.route_cache
+            .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
         self.mappings.retain(|_, mapping| {
             let expired = mapping.task().is_finished()
                 || mapping
@@ -817,9 +832,24 @@ impl UdpAssociation {
         inbound: &str,
         replies: &mpsc::Sender<UdpReply>,
     ) -> io::Result<()> {
-        // 先选路：`udp_selected` 允许代理出站，`allowed` 只允许直连。
-        // reject 规则、HTTP 出站与链式出站都会在这里被拒绝。
-        let selected = ctx.udp_selected(inbound, &target).await?;
+        // 短周期路由缓存（1 秒），避免高包率 UDP 逐包重跑全表选路。
+        let now = Instant::now();
+        let selected = if let Some((cached, cached_at)) = self.route_cache.get(&target)
+            && now.duration_since(*cached_at) < Duration::from_secs(1)
+        {
+            cached.clone()
+        } else {
+            let selected = ctx.udp_selected(inbound, &target).await?;
+            if self.route_cache.len() >= ctx.limits.max_udp_targets.max(64) {
+                self.route_cache
+                    .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+            }
+            if self.route_cache.len() < ctx.limits.max_udp_targets.max(64) {
+                self.route_cache
+                    .insert(target.clone(), (selected.clone(), now));
+            }
+            selected
+        };
         let proxied = selected.udp_proxied()?;
         if payload.len() > ctx.limits.max_udp_payload {
             return Err(invalid("Snell UDP 载荷超过上限"));
@@ -862,7 +892,7 @@ impl UdpAssociation {
                 let reader_replies = replies.clone();
                 let reader_last = last_used.clone();
                 let tracker = ctx.children.clone();
-                let handle = tokio::spawn(tracker.track_future(async move {
+                let task = self.tasks.spawn(tracker.track_future(async move {
                     let mut outlet = outlet;
                     let mut rx = rx;
                     loop {
@@ -911,7 +941,7 @@ impl UdpAssociation {
                     Mapping::Proxied {
                         outgoing,
                         last_used,
-                        task: handle.abort_handle(),
+                        task,
                     },
                 );
             }
@@ -1774,10 +1804,7 @@ fn derive_key(psk: &[u8], salt: &[u8; SALT_LEN]) -> io::Result<[u8; AES_KEY_LEN]
 }
 
 fn secure_random(bytes: &mut [u8]) -> io::Result<()> {
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(bytes)
-        .map_err(|_| io::Error::other("Snell 安全随机源失败"))
+    aws_lc_rs::rand::fill(bytes).map_err(|_| io::Error::other("Snell 安全随机源失败"))
 }
 
 // ---------------------------------------------------------------------------

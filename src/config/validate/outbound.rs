@@ -42,6 +42,12 @@ impl Config {
                     outbound.via.is_none() || !transport.uses_udp_socket(),
                     "outbounds[{index}] UDP 底层承载不能嵌入仅提供 TCP 的 via"
                 );
+                if let OutboundTransport::Xhttp(xhttp) = transport {
+                    ensure!(
+                        outbound.via.is_none() || xhttp.download_settings.is_none(),
+                        "outbounds[{index}] XHTTP download_settings 不能与 via 链式出站组合"
+                    );
+                }
                 ensure!(
                     outbound.reality().is_none() || !transport.uses_udp_socket(),
                     "outbounds[{index}] REALITY 不能与 QUIC/UDP 底层承载组合"

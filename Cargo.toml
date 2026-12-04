@@ -38,6 +38,7 @@ vmess = [
     "dep:dubhe-mux",
     "dep:chacha20poly1305",
     "dep:crc32fast",
+    "dep:cryptoxide",
     "dep:ctr",
     "dep:md-5",
     "dep:shake",
@@ -60,7 +61,7 @@ geo = ["dep:dubhe-geo"]
 tools = []
 
 # 仅用于独立 fuzz 包暴露公开解析入口；生产构建不启用。
-fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "transport-http"]
+fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "hysteria2", "wireguard", "transport-http"]
 
 [dependencies]
 dubhe-core = { path = "crates/dubhe-core" }
@@ -79,7 +80,7 @@ bytes = { workspace = true }
 chacha20poly1305 = { workspace = true, optional = true }
 clap = { workspace = true }
 crc32fast = { workspace = true, optional = true }
-cryptoxide = { workspace = true }
+cryptoxide = { workspace = true, optional = true }
 ctr = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
@@ -96,7 +97,6 @@ h2 = { workspace = true }
 h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
 ipnet = { workspace = true }
-rcgen = { workspace = true }
 regex = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
@@ -116,7 +116,6 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
-x509-parser = { workspace = true }
 
 [dev-dependencies]
 aes = "0.9"

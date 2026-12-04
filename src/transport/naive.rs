@@ -60,18 +60,21 @@ pub(crate) async fn serve(
             .await
         }
         Some(b"http/1.1") | None => {
-            // H1 每承载一条连接只跑一次 relay，不需要共享快照。
+            // H1 直接借用 `Arc<Inbound>` 中的用户表，避免每连接深拷贝全部账户。
             let (tag, users) = match &config.spec {
                 crate::config::InboundSpec::Naive(naive) => {
-                    (config.tag.clone(), naive.users.clone())
+                    (config.tag.as_str(), naive.users.as_slice())
                 }
                 _ => return Err(io::Error::other("入口不是 Naive")),
             };
             if h1_padding {
-                return h1::serve(accepted, &tag, &users, ctx, deadline, handshake).await;
+                return h1::serve(accepted, tag, users, ctx, deadline, handshake).await;
             }
             let timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
-            crate::runtime::serve_http(accepted, &tag, &users, None, ctx, timeout, handshake).await
+            crate::runtime::serve_http(
+                accepted, tag, users, None, ctx, timeout, handshake, stop, force,
+            )
+            .await
         }
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,

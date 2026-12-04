@@ -44,7 +44,7 @@ pub(super) fn sing_box_outbound(node: &Node) -> std::result::Result<Value, Strin
     out.insert("server".into(), json!(node.host));
     out.insert("server_port".into(), json!(node.port));
     match (&node.protocol, &node.credential) {
-        (Protocol::Vless, Credential::Uuid { uuid, flow }) => {
+        (Protocol::Vless, Credential::Uuid { uuid, flow, .. }) => {
             out.insert("type".into(), json!("vless"));
             out.insert("uuid".into(), json!(uuid));
             if let Some(flow) = flow {
@@ -54,10 +54,20 @@ pub(super) fn sing_box_outbound(node: &Node) -> std::result::Result<Value, Strin
                 out.insert("encryption".into(), json!(encryption));
             }
         }
-        (Protocol::Vmess, Credential::Uuid { uuid, .. }) => {
+        (
+            Protocol::Vmess,
+            Credential::Uuid {
+                uuid,
+                packet_encoding,
+                ..
+            },
+        ) => {
             out.insert("type".into(), json!("vmess"));
             out.insert("uuid".into(), json!(uuid));
             out.insert("security".into(), json!("auto"));
+            if let Some(encoding) = packet_encoding {
+                out.insert("packet_encoding".into(), json!(encoding));
+            }
         }
         (Protocol::Trojan, Credential::Password { password }) => {
             out.insert("type".into(), json!("trojan"));

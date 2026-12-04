@@ -152,7 +152,7 @@ Xray 输出按 v26 结构生成：
 
 - 转换结果会再走一遍本项目校验，**不可能输出无法启动的配置**。
 - `geosite:`/`geoip:` 引用会保留在 `domains`/`ip_cidrs` 并提示配置数据文件；
-  `ext:` 规则集、`fallback`、`balancerTag`、XHTTP 的 `downloadSettings`、
+  `ext:` 规则集、`fallback`、`balancerTag`、入站 XHTTP `extra.downloadSettings`（出站 `downloadSettings` 已支持转换）、
   `sockopt.dialerProxy` 链式代理、TCP header 伪装、证书固定与客户端证书
   直接报错，不会静默丢弃（完整清单见 `docs/migration.md`）。
 - 默认出口跟随 Xray：**配置里第一个出站**。按 tag 名猜 `proxy`/`direct` 会让
@@ -185,7 +185,7 @@ Xray 输出按 v26 结构生成：
 
 Trojan 使用 `examples/trojan.json` 作为模板，必须替换证书链、私钥的绝对路径及随机密码，再执行 check/run。VLESS 模板为 `examples/vless.json`，用户字段使用 `uuid`，须替换为随机标准 UUID，TLS 路径同样必填；命令 3 与目标 `v1.mux.cool` 进入完整 Mux.Cool（TCP 会话始终允许；UDP New/GlobalID 默认准入，`xudp:false` 可关闭），边界见 [Mux 说明](mux.md)。新增开发实现的Vision模板为 `examples/vless-vision.json`，仅用户级 `flow:"xtls-rprx-vision"` 开启，真正Vision请求要求TLS1.3；尚待官方/三平台集中验收，详见[Vision说明](vision.md)。VMess模板为`examples/vmess.json`（直承载）和`examples/vmess-tls.json`（成对可选TLS），四项扩展/弱化开关均默认false，须替换UUID，TLS模板另替换证书路径；详见[VMess边界及UDP大小公式](vmess.md)。REALITY采用独立`examples/vless-reality.json`及`vless-reality`入口，已实现待集中验收（21/29）；固定自持回环target、两层身份及有限模板边界见[REALITY说明](reality.md)，旧vless不能混入REALITY选项。REALITY 还可作为三协议 gRPC、XHTTP 的安全层：入口内配置 `reality` 后不得再配置 `certificate`/`private_key` 或 `allow_insecure_transport`，XHTTP/3 除外；gRPC 使用 h2。与上游一致，WebSocket/HTTPUpgrade 不组合 REALITY，配置阶段拒绝。WS/WSS另有`vless-ws`/`vmess-ws`/`trojan-ws`及六份独立回环占位模板（如`examples/vless-wss.json`），显式header/path early-data、严格路径/Host及关闭限制见[WebSocket说明](websocket.md)；新入口不会放松旧类型TLS契约。gRPC另有`vless-grpc`/`vmess-grpc`/`trojan-grpc`及六份独立回环占位模板（如`examples/vless-grpc.json`），`grpc.path`必填完整RPC路径，可选`multi_path`；VMess gRPC 必须真实TLS或REALITY，VLESS/Trojan明文须显式`allow_insecure_transport`。single/multiMode消息framing、1MiB上限、半关闭与资源边界见[gRPC说明](grpc.md)。TCP 复用由协议命令 3/`v1.mux.cool` 触发，不提供独立配置开关。仓库不附带生产证书和私钥。模板仅有明确占位值，不可直接作为公网部署配置。测试会用临时证书和凭据替换占位项后验证真实启动与转发。
 
-按 Ctrl+C 或发送 SIGTERM：先停止新连接，最多等待 `shutdown_timeout_ms`，随后取消仍活跃的流，等待 UDP 子任务退出并释放套接字。Unix 下发送 SIGHUP：重新读取同一配置文件并完整校验，校验失败保持旧实例运行。若配置文件内容未变，只重新加载 TCP/TLS 入口的证书与私钥并原子替换，不重启监听：新连接使用新证书，已建立的连接继续使用握手时的证书，不中断业务。**单纯轮换证书不推进配置代数**（`GET /status` 的 `active_revision` 不变，`last_apply.mode` 为 `tls`）。若配置内容变化，先尝试零停机热重载：入口、`limits`、API 与 NW3 Egress 均未变化且没有 UDP 监听器时，只原子替换路由、DNS、嗅探与出站配置（含重启 urltest 探测），不重启监听，已建立连接继续使用旧快照，新连接立即使用新配置。需要改监听器/limits、存在反向 portal 或 UDP 入口时，仍按旧流程停止旧实例后重新绑定新配置（含证书与 CA 文件），因此会有短暂停机；新实例绑定失败时重新绑定旧配置。QUIC、mKCP、REALITY 与 ShadowTLS 的证书轮换仍需完整重启。库用户使用 `Server::bind(config)`、`Server::run(CancellationToken)`；通过取消 token 请求有序停止，不能将直接 abort 顶层任务当作同样的停止完成保证。库调用不经过 CLI 的重载协调器，因此 `GET /status` 返回 `503 apply_status_unavailable`——不会编一个「永远第 1 代」的假版本号；需要生效确认请用 CLI，或自行记录业务结果。
+按 Ctrl+C 或发送 SIGTERM：先停止新连接，最多等待 `shutdown_timeout_ms`，随后取消仍活跃的流，等待 UDP 子任务退出并释放套接字。Unix 下发送 SIGHUP：在阻塞线程池重新读取同一配置文件并完整校验，校验失败保持旧实例运行。若配置文件内容未变，重新加载所有 TCP/TLS、QUIC/H3（Hysteria2/TUIC/XHTTP H3/V2Ray QUIC/Naive H3）与 mKCP TLS 入口的证书与私钥并原子替换，不重启监听：新连接使用新证书，已建立的连接继续使用握手时的证书，不中断业务。**单纯轮换证书不推进配置代数**（`GET /status` 的 `active_revision` 不变，`last_apply.mode` 为 `tls`）。若配置内容变化，先尝试零停机热重载（同时触发证书槽位轮换）：入口、`limits`、API 与 NW3 Egress 均未变化且没有 UDP 监听器时，只原子替换路由、DNS、嗅探与出站配置（含重启 urltest 探测），不重启监听，已建立连接继续使用旧快照，新连接立即使用新配置。需要改监听器/limits、存在反向 portal 或 UDP 入口时，仍按旧流程停止旧实例后重新绑定新配置（含证书与 CA 文件），因此会有短暂停机；新实例绑定失败时重新绑定旧配置。REALITY 与 ShadowTLS 的凭据变更仍需完整重启。库用户使用 `Server::bind(config)`、`Server::run(CancellationToken)`；通过取消 token 请求有序停止，不能将直接 abort 顶层任务当作同样的停止完成保证。库调用不经过 CLI 的重载协调器，因此 `GET /status` 返回 `503 apply_status_unavailable`——不会编一个「永远第 1 代」的假版本号；需要生效确认请用 CLI，或自行记录业务结果。
 
 配置应用的机器可读结果见[管理 API 与配置应用契约](api.md)。上述 SIGHUP 路径只在 Unix 可用；非 Unix 构建没有这条分支。
 

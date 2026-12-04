@@ -118,6 +118,7 @@ mod reality_tests;
     feature = "vless",
     feature = "vmess",
     feature = "trojan",
+    feature = "shadowsocks",
     feature = "transport-http"
 ))]
 #[path = "runtime_websocket_tests.rs"]
@@ -180,15 +181,22 @@ fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
 
 impl Server {
     pub fn check(config: &Config) -> Result<()> {
+        Self::check_without_router(config)?;
+        // 地理数据集引用（`geosite:` 等）在路由编译期展开；`check` 必须
+        // 走到这里，否则配置写错要等到真正启动才暴露。
+        crate::route::Router::new(config)?;
+        Ok(())
+    }
+
+    /// 除 `Router::new` 外的所有启动前静态/资源校验；用于 `bind` 与热重载，
+    /// 避免同一份配置连续编译 2–3 遍路由表与地理数据库。
+    pub fn check_without_router(config: &Config) -> Result<()> {
         config.validate()?;
         if let Some(api) = &config.api {
             // 在绑定管理端口前读取并校验 token 文件，避免带错误权限启动。
             api.load_token()?;
         }
         crate::route::check_outbounds(config)?;
-        // 地理数据集引用（`geosite:` 等）在路由编译期展开；`check` 必须
-        // 走到这里，否则配置写错要等到真正启动才暴露。
-        crate::route::Router::new(config)?;
         for inbound in &config.inbounds {
             #[cfg(not(feature = "vless"))]
             if matches!(inbound.spec, InboundSpec::Vless(_)) {
@@ -325,7 +333,7 @@ impl Server {
             UdpSocket,
         >,
     ) -> Result<Self> {
-        Self::check(&config)?;
+        Self::check_without_router(&config)?;
         let context = Arc::new(Context::new(&config)?);
         // 共享槽在 run 启动时初始化；bind 到 run 之间库调用方仍可通过
         // `Arc::get_mut` 注入 DNS 等测试依赖。
@@ -389,6 +397,11 @@ impl Server {
         let mut instances: Vec<Box<dyn crate::plugin::InboundInstance>> = Vec::new();
         let mut detours: HashMap<String, Arc<dyn crate::plugin::StreamHandler>> = HashMap::new();
         let mut cert_reloads = Vec::new();
+        #[cfg_attr(
+            not(any(feature = "quic", feature = "transport-kcp")),
+            allow(unused_mut)
+        )]
+        let mut cert_slots = Vec::new();
         let mut addresses = HashMap::new();
         // 所有监听准备成功后才会进入 run；失败时局部对象析构关闭套接字。
         // NW3 的 `out` 为 `direct`（默认）时，注入一个**仅供本进程使用**的
@@ -501,8 +514,9 @@ impl Server {
                 let (certificate, private_key) = inbound
                     .tls_paths()
                     .ok_or_else(|| anyhow::anyhow!("入口 {} Hysteria2 缺少 TLS 证书", tag))?;
-                let mut loaded = tls::load(certificate, private_key)?;
+                let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
                 Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+                cert_slots.push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
                 let obfs_mode = hy2.obfs.as_ref().map(|obfs| {
                     let password = obfs.password.0.clone().into_bytes();
                     match obfs.kind {
@@ -524,11 +538,9 @@ impl Server {
                         crate::config::Hysteria2MasqueradeType::String => {
                             crate::transport::hysteria2::Masquerade::String {
                                 status: masquerade.status_code.unwrap_or(200),
-                                content: masquerade
-                                    .content
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .into_bytes(),
+                                content: bytes::Bytes::from(
+                                    masquerade.content.clone().unwrap_or_default().into_bytes(),
+                                ),
                             }
                         }
                         crate::config::Hysteria2MasqueradeType::File => {
@@ -564,7 +576,7 @@ impl Server {
                                     )?
                                 };
                                 let server_name = crate::tls::parse_server_name(&parsed.host)?;
-                                Some((client_config, server_name))
+                                Some((tokio_rustls::TlsConnector::from(client_config), server_name))
                             } else {
                                 None
                             };
@@ -573,6 +585,10 @@ impl Server {
                                     url: parsed,
                                     rewrite_host: masquerade.rewrite_host,
                                     tls,
+                                    permits: Arc::new(tokio::sync::Semaphore::new(
+                                        crate::transport::hysteria2::MAX_MASQUERADE_UPSTREAM_CONCURRENCY,
+                                    )),
+                                    api_listen: config.api.as_ref().map(|api| api.listen),
                                 },
                             ))
                         }
@@ -662,8 +678,9 @@ impl Server {
                     .iter()
                     .map(|value| value.as_bytes().to_vec())
                     .collect();
-                let prepared =
-                    crate::transport::tuic::prepare(options, tls::load(certificate, private_key)?)?;
+                let (loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+                cert_slots.push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
+                let prepared = crate::transport::tuic::prepare(options, loaded)?;
                 let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
                 })?;
@@ -703,10 +720,11 @@ impl Server {
                 let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
                     anyhow::anyhow!("入口 {} XHTTP/3 缺少 TLS 证书", inbound.tag())
                 })?;
-                let mut loaded = tls::load(certificate, private_key)?;
+                let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
                 Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+                cert_slots.push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
                 let vmess = prepare_vmess(inbound, vmess_replay.clone())?;
-                let pool = transport::xhttp::Pool::new(
+                let pool = transport::xhttp::Pool::new_with_lifecycle(
                     xhttp,
                     &config.limits,
                     context.budget(
@@ -714,6 +732,8 @@ impl Server {
                         config.limits.xhttp_buffer_bytes,
                     ),
                     context.stats.clone(),
+                    context.shutdown.clone(),
+                    Some(context.children.clone()),
                 );
                 let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
@@ -755,8 +775,9 @@ impl Server {
                 let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
                     anyhow::anyhow!("入口 {} V2Ray QUIC 缺少 TLS 证书", inbound.tag())
                 })?;
-                let mut loaded = tls::load(certificate, private_key)?;
+                let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
                 Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+                cert_slots.push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
                 let vmess = prepare_vmess(inbound, vmess_replay.clone())?;
                 let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
                     anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
@@ -779,7 +800,13 @@ impl Server {
                 let prepared = transport::kcp::prepare(kcp)?;
                 let tls = match inbound.tls_paths() {
                     Some((certificate, private_key)) => {
-                        Some(TlsAcceptor::from(tls::load(certificate, private_key)?))
+                        let (loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+                        cert_slots.push((
+                            certificate.to_path_buf(),
+                            private_key.to_path_buf(),
+                            slot,
+                        ));
+                        Some(TlsAcceptor::from(loaded))
                     }
                     None => None,
                 };
@@ -857,6 +884,8 @@ impl Server {
                 let (certificate, private_key) = inbound.tls_paths().ok_or_else(|| {
                     anyhow::anyhow!("入口 {} Naive H3 缺少 TLS 证书", inbound.tag)
                 })?;
+                let (loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
+                cert_slots.push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
                 let udp = bound_udp
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("Naive H3 UDP未联合准备"))?;
@@ -864,7 +893,7 @@ impl Server {
                     tag: inbound.tag.clone(),
                     address,
                     socket: udp,
-                    tls: tls::load(certificate, private_key)?,
+                    tls: loaded_h3,
                     config: Arc::new(inbound.clone()),
                     handshakes: handshakes.clone(),
                 }));
@@ -912,15 +941,19 @@ impl Server {
             let vmess = prepare_vmess(inbound, vmess_replay.clone())?;
             #[cfg(feature = "transport-http")]
             let xhttp = match &inbound.transport {
-                Some(InboundTransport::Xhttp(xhttp)) => Some(crate::transport::xhttp::Pool::new(
-                    xhttp,
-                    &config.limits,
-                    context.budget(
-                        forward::XHTTP_BYTES_BUDGET,
-                        config.limits.xhttp_buffer_bytes,
-                    ),
-                    context.stats.clone(),
-                )),
+                Some(InboundTransport::Xhttp(xhttp)) => {
+                    Some(crate::transport::xhttp::Pool::new_with_lifecycle(
+                        xhttp,
+                        &config.limits,
+                        context.budget(
+                            forward::XHTTP_BYTES_BUDGET,
+                            config.limits.xhttp_buffer_bytes,
+                        ),
+                        context.stats.clone(),
+                        context.shutdown.clone(),
+                        Some(context.children.clone()),
+                    ))
+                }
                 _ => None,
             };
             #[cfg(feature = "vless")]
@@ -1113,7 +1146,15 @@ impl Server {
                     }),
                     #[cfg(feature = "anytls")]
                     (InboundSpec::AnyTls(_), _) => Arc::new(AnyTlsTcpHandler {
-                        config: inbound_arc.clone(),
+                        prepared: Arc::new(
+                            crate::transport::anytls::Prepared::from_inbound(&inbound_arc)
+                                .map_err(|error| {
+                                    anyhow::anyhow!(
+                                        "AnyTLS 入站 {} 初始化失败: {error}",
+                                        inbound.tag()
+                                    )
+                                })?,
+                        ),
                         tls,
                     }),
                     #[cfg(feature = "transport-http")]
@@ -1180,14 +1221,14 @@ impl Server {
                     #[cfg(feature = "trojan")]
                     (InboundSpec::Trojan(t), None) => Arc::new(TrojanTcpHandler {
                         tag: inbound.tag.clone(),
-                        users: t.users.clone(),
+                        users: Arc::new(crate::protocol::trojan::PreparedUsers::new(&t.users)),
                         fallbacks: t.fallbacks.clone(),
                         tls: tls.ok_or_else(|| anyhow::anyhow!("Trojan 缺少 TLS 配置"))?,
                     }),
                     #[cfg(feature = "vless")]
                     (InboundSpec::Vless(v), None) => Arc::new(VlessTcpHandler {
                         tag: inbound.tag.clone(),
-                        users: v.users.clone(),
+                        users: Arc::new(crate::protocol::vless::PreparedUsers::new(&v.users)),
                         xudp: v.xudp,
                         fallbacks: v.fallbacks.clone(),
                         tls,
@@ -1287,13 +1328,13 @@ impl Server {
                         #[cfg(feature = "trojan")]
                         (InboundSpec::Trojan(t), None) => Arc::new(TrojanRealityTcpHandler {
                             tag: pending.config.tag.clone(),
-                            users: t.users.clone(),
+                            users: Arc::new(crate::protocol::trojan::PreparedUsers::new(&t.users)),
                             reality: prepared,
                         }),
                         #[cfg(feature = "vless")]
                         (InboundSpec::Vless(v), None) => Arc::new(VlessRealityTcpHandler {
                             tag: pending.config.tag.clone(),
-                            users: v.users.clone(),
+                            users: Arc::new(crate::protocol::vless::PreparedUsers::new(&v.users)),
                             xudp: v.xudp,
                             reality: prepared,
                         }),
@@ -1364,7 +1405,7 @@ impl Server {
             probe_stop,
             probe_root,
             addresses,
-            cert_reloads: tls::ReloadHandle::new(cert_reloads),
+            cert_reloads: tls::ReloadHandle::with_slots(cert_reloads, cert_slots),
             reload_fingerprint: reload_fingerprint(&config),
             has_udp_listeners,
             apply: None,
@@ -1522,7 +1563,13 @@ impl Server {
         // 任务会阻塞下面的子任务等待，最长可达宽限期。
         #[cfg(any(feature = "vless", feature = "vmess"))]
         crate::mux::release_instance(&self.context);
-        // 关闭出站池的等待/空闲资源，不能让children屏障等到协议空闲期限。
+        // 关闭当前及热重载后的出站池与驱动（WireGuard/QUIC/Hysteria2/TUIC 等），
+        // 并清空 `self.shared`，避免热重载引用悬挂导致停机后出站驱动无法退出。
+        if let Some(current) = self.shared.take() {
+            current.router.close_outbound_pools();
+            current.outbound_stop.cancel();
+        }
+        self.context.router.close_outbound_pools();
         self.context.outbound_stop.cancel();
         // 反向 Portal 的载体任务不依赖出站池：单独唤醒它们，否则 Bridge
         // 仍在线时读任务会一直等下一帧，停机挂在这里。

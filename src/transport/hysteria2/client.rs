@@ -98,6 +98,21 @@ impl ClientPrepared {
         }
     }
 
+    pub(crate) fn close(self: &Arc<Self>) {
+        if let Ok(mut guard) = self.state.try_lock() {
+            if let Some(state) = guard.take() {
+                state.connection.close(quinn::VarInt::from_u32(0), b"");
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let me = Arc::clone(self);
+            handle.spawn(async move {
+                if let Some(state) = me.state.lock().await.take() {
+                    state.connection.close(quinn::VarInt::from_u32(0), b"");
+                }
+            });
+        }
+    }
+
     pub(crate) async fn connect(&self, context: &Context, target: &Target) -> io::Result<Upstream> {
         let state = self.state(context).await?;
         let (send, recv) = state
@@ -122,7 +137,7 @@ impl ClientPrepared {
 
     /// 为一条 UDP 关联建立专用 QUIC 连接并拆分数据报会话。
     pub(crate) async fn open_udp(&self, context: &Context) -> io::Result<UdpParts> {
-        let state = Arc::new(self.start(context).await?);
+        let state = Arc::new(self.start(context, false).await?);
         if !state.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -150,12 +165,12 @@ impl ClientPrepared {
         {
             return Ok(state.clone());
         }
-        let state = Arc::new(self.start(context).await?);
+        let state = Arc::new(self.start(context, true).await?);
         *guard = Some(state.clone());
         Ok(state)
     }
 
-    async fn start(&self, context: &Context) -> io::Result<State> {
+    async fn start(&self, context: &Context, prefer_gso: bool) -> io::Result<State> {
         let addresses = context.dns.resolve(&self.endpoint).await?;
         let peer = addresses.first().copied().ok_or_else(|| {
             io::Error::new(
@@ -169,7 +184,6 @@ impl ClientPrepared {
             "[::]:0".parse().expect("IPv6 通配地址")
         };
         let socket = UdpSocket::bind(bind).await?;
-        let abstract_socket = ObfsUdpSocket::new(socket, self.obfs.clone())?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())
             .map_err(|error| io::Error::other(format!("Hysteria2 TLS 配置无效: {error}")))?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
@@ -188,12 +202,19 @@ impl ClientPrepared {
             transport.congestion_controller_factory(self.congestion_control.build_factory());
         }
         client.transport_config(Arc::new(transport));
-        let mut endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            abstract_socket,
-            Arc::new(quinn::TokioRuntime),
-        )?;
+        // 共享 TCP 连接按出站单例摊薄内存，无混淆时使用原生 quinn socket 恢复 Linux 发送端 GSO；
+        // 每 UDP 关联独立 endpoint 继续使用轻量 ObfsUdpSocket（无混淆时不分配 65 KiB 暂存区）。
+        let mut endpoint = if prefer_gso {
+            ObfsUdpSocket::endpoint(socket, self.obfs.clone(), None)?
+        } else {
+            let abstract_socket = ObfsUdpSocket::new(socket, self.obfs.clone())?;
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                abstract_socket,
+                Arc::new(quinn::TokioRuntime),
+            )?
+        };
         endpoint.set_default_client_config(client);
         let connection = endpoint
             .connect(peer, &self.server_name)

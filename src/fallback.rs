@@ -39,6 +39,7 @@ impl<S> Recording<S> {
         (self.recorded, self.io, self.overflow)
     }
 
+    #[cfg_attr(not(feature = "anytls"), allow(dead_code))]
     pub(crate) fn into_inner(self) -> S {
         self.io
     }
@@ -99,17 +100,20 @@ pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
             "fallback 回放字节超限",
         ));
     }
-    // path 匹配需要首个请求行；只做一次有界补读，失败则视为无 path。
+    // path 匹配需要首个请求行；设总截止时间并严格截断至 MAX_RECORDED，防慢速拖延与缓冲超限。
     if fallbacks.iter().any(|fallback| fallback.path.is_some())
         && !recorded.windows(2).any(|window| window == b"\r\n")
     {
         let mut buffer = [0u8; 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         loop {
-            if recorded.len() >= MAX_RECORDED {
+            let remaining = MAX_RECORDED.saturating_sub(recorded.len());
+            if remaining == 0 {
                 overflow = true;
                 break;
             }
-            let read = tokio::time::timeout(Duration::from_millis(250), io.read(&mut buffer)).await;
+            let take = remaining.min(buffer.len());
+            let read = tokio::time::timeout_at(deadline, io.read(&mut buffer[..take])).await;
             match read {
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(read)) => {

@@ -73,9 +73,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// 默认并发流上限（双向与单向分别应用）。
 const DEFAULT_MAX_STREAMS: u32 = 512;
 /// 默认每流接收窗口。
-const DEFAULT_STREAM_WINDOW: u64 = 64 * 1024;
+const DEFAULT_STREAM_WINDOW: u64 = 2 * 1024 * 1024;
 /// 默认连接接收窗口，限制一条 QUIC 连接的总缓冲。
-const DEFAULT_CONNECTION_WINDOW: u64 = 4 * 1024 * 1024;
+const DEFAULT_CONNECTION_WINDOW: u64 = 8 * 1024 * 1024;
 /// 默认数据报接收缓冲。
 const DEFAULT_DATAGRAM_BUFFER: usize = 1024 * 1024;
 /// 认证成功/失败/未决状态。
@@ -227,7 +227,7 @@ impl Options {
 
 /// 预构造的 QUIC 服务配置；可在多次监听间复用。
 pub(crate) struct Prepared {
-    options: Options,
+    options: Arc<Options>,
     server: quinn::ServerConfig,
 }
 
@@ -286,7 +286,10 @@ pub(crate) fn prepare(options: Options, tls: Arc<RustlsServerConfig>) -> io::Res
     transport.max_idle_timeout(Some(idle));
     server.transport_config(Arc::new(transport));
 
-    Ok(Prepared { options, server })
+    Ok(Prepared {
+        options: Arc::new(options),
+        server,
+    })
 }
 
 fn varint(value: u64) -> VarInt {
@@ -304,13 +307,12 @@ pub(crate) async fn serve(
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
-    let runtime =
-        quinn::default_runtime().ok_or_else(|| io::Error::other("TUIC 需要已启动的异步运行时"))?;
+    let runtime = crate::transport::tracked_quic_runtime::Runtime::new(ctx.children.clone());
     let endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(prepared.server.clone()),
         socket,
-        runtime,
+        runtime.clone(),
     )
     .map_err(|_| io::Error::other("TUIC QUIC 端点创建失败"))?;
     let prepared = Arc::new(prepared);
@@ -394,14 +396,33 @@ pub(crate) async fn serve(
         }
     }
 
+    let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+    if !force.is_cancelled() {
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = timeout(shutdown, async {
+                while let Some(result) = connections.join_next().await {
+                    if let Err(error) = result
+                        && error.is_panic()
+                    {
+                        failure = Some(io::Error::other("TUIC 连接任务异常"));
+                    }
+                }
+            }) => {}
+        }
+    }
     endpoint.close(VarInt::from_u32(0), b"");
-    let _ = timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
     connections.abort_all();
     while let Some(result) = connections.join_next().await {
-        if result.is_err() {
+        if let Err(error) = result
+            && error.is_panic()
+        {
             failure = Some(io::Error::other("TUIC 连接任务异常"));
         }
     }
+    let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+    runtime.shutdown().await;
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
@@ -430,7 +451,7 @@ async fn handle_connection(
         connection: connection.clone(),
         tag: prepared.options.tag.clone(),
         ctx: ctx.clone(),
-        options: prepared.options.clone(),
+        options: Arc::clone(&prepared.options),
         auth: auth_tx,
         handshake: handshake_tx,
         auth_claimed: AtomicU8::new(0),
@@ -489,10 +510,12 @@ async fn handle_connection(
         Err(_) => HashMap::new(),
     };
     let mut handles = Vec::with_capacity(sessions.len());
-    for (_, session) in sessions {
+    for (_, mut session) in sessions {
         session.cancel.cancel();
-        session.task.abort();
-        handles.push(session.task);
+        if let Some(task) = session.task.take() {
+            task.abort();
+            handles.push(task);
+        }
     }
     let _ = timeout(SHUTDOWN_GRACE, async {
         for handle in handles {
@@ -508,7 +531,7 @@ struct SessionShared {
     connection: Connection,
     tag: String,
     ctx: Arc<Context>,
-    options: Options,
+    options: Arc<Options>,
     auth: watch::Sender<AuthState>,
     /// 服务端握手完成通知：`true` 表示等待握手的 future 已结束（服务端的
     /// `ZeroRttAccepted` 布尔值本身无意义），`false` 表示握手看门狗超时。认证
@@ -617,14 +640,14 @@ impl SessionShared {
             last_used: last_used.clone(),
             packet_id,
         });
-        let task = tokio::spawn(udp_session_loop(receiver, info));
+        let task = self.ctx.children.spawn(udp_session_loop(receiver, info));
         guard.insert(
             session_id,
             UdpSession {
                 sender: sender.clone(),
                 last_used,
                 cancel: session_cancel,
-                task,
+                task: Some(task),
                 _slot: slot,
             },
         );
@@ -638,9 +661,11 @@ impl SessionShared {
             let mut guard = self.udp.lock().await;
             guard.remove(&session_id)
         };
-        if let Some(session) = session {
+        if let Some(mut session) = session {
             session.cancel.cancel();
-            session.task.abort();
+            if let Some(task) = session.task.take() {
+                task.abort();
+            }
         }
     }
 }
@@ -649,8 +674,17 @@ struct UdpSession {
     sender: mpsc::Sender<UdpPacket>,
     last_used: Arc<AtomicU64>,
     cancel: CancellationToken,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
     _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for UdpSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl UdpSession {
@@ -1045,7 +1079,7 @@ async fn udp_sweeper(shared: Arc<SessionShared>) {
                     let ids: Vec<u16> = guard
                         .iter()
                         .filter(|(_, session)| {
-                            session.task.is_finished()
+                            session.task.as_ref().is_none_or(JoinHandle::is_finished)
                                 || now.saturating_sub(session.last_used.load(Ordering::Relaxed))
                                     >= timeout_ms
                         })
@@ -1055,9 +1089,11 @@ async fn udp_sweeper(shared: Arc<SessionShared>) {
                         .filter_map(|id| guard.remove(&id))
                         .collect::<Vec<_>>()
                 };
-                for session in stale {
+                for mut session in stale {
                     session.cancel.cancel();
-                    session.task.abort();
+                    if let Some(task) = session.task.take() {
+                        task.abort();
+                    }
                 }
             }
         }
@@ -1071,6 +1107,7 @@ async fn udp_session_loop(mut receiver: mpsc::Receiver<UdpPacket>, info: Arc<Udp
     let mut sockets: [Option<Arc<UdpSocket>>; 2] = [None, None];
     let mut readers: Vec<JoinHandle<()>> = Vec::new();
     let mut targets: HashMap<Target, UdpTarget> = HashMap::new();
+    let mut route_cache: HashMap<Target, (crate::route::Selected, Instant)> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -1103,11 +1140,24 @@ async fn udp_session_loop(mut receiver: mpsc::Receiver<UdpPacket>, info: Arc<Udp
                         continue;
                     }
                 };
-                // 先选路：`udp_selected` 会拒绝 reject 规则、HTTP 出站与链式出站，
-                // 并允许代理出站；`allowed` 只允许直连，会让 TUIC 的 UDP 在
-                // 链式部署下直接失败。
-                let Ok(selected) = info.shared.udp_selected(&info.tag, &target).await else {
-                    continue;
+                // 短周期路由缓存（1 秒），避免高包率 UDP 逐包重跑全表选路。
+                let now = Instant::now();
+                let selected = if let Some((cached, cached_at)) = route_cache.get(&target)
+                    && now.duration_since(*cached_at) < Duration::from_secs(1)
+                {
+                    cached.clone()
+                } else {
+                    let Ok(selected) = info.shared.udp_selected(&info.tag, &target).await else {
+                        continue;
+                    };
+                    if route_cache.len() >= info.max_udp_targets.max(64) {
+                        route_cache
+                            .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+                    }
+                    if route_cache.len() < info.max_udp_targets.max(64) {
+                        route_cache.insert(target.clone(), (selected.clone(), now));
+                    }
+                    selected
                 };
                 let Ok(proxied) = selected.udp_proxied() else {
                     continue;
@@ -1321,7 +1371,8 @@ fn spawn_proxied_reply_reader(
     mut outgoing: mpsc::Receiver<crate::udp::QueuedUplink>,
     info: Arc<UdpSessionInfo>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let children = info.shared.children.clone();
+    children.spawn(async move {
         let destination = wire_address_of(&target);
         loop {
             tokio::select! {
@@ -1374,7 +1425,8 @@ fn spawn_proxied_reply_reader(
 }
 
 fn spawn_reply_reader(socket: Arc<UdpSocket>, info: Arc<UdpSessionInfo>) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let children = info.shared.children.clone();
+    children.spawn(async move {
         let mut buffer = vec![0u8; 65536];
         loop {
             tokio::select! {

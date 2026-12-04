@@ -165,6 +165,34 @@ impl ClientPrepared {
         })
     }
 
+    pub(crate) fn close(self: &Arc<Self>) {
+        let mut need_async = false;
+        if let Ok(mut guard) = self.state.try_lock() {
+            if let Some(state) = guard.take() {
+                state.connection.close(quinn::VarInt::from_u32(0), b"");
+            }
+        } else {
+            need_async = true;
+        }
+        if let Ok(mut endpoints) = self.endpoints.try_lock() {
+            endpoints.v4 = None;
+            endpoints.v6 = None;
+        } else {
+            need_async = true;
+        }
+        if need_async && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let me = Arc::clone(self);
+            handle.spawn(async move {
+                if let Some(state) = me.state.lock().await.take() {
+                    state.connection.close(quinn::VarInt::from_u32(0), b"");
+                }
+                let mut endpoints = me.endpoints.lock().await;
+                endpoints.v4 = None;
+                endpoints.v6 = None;
+            });
+        }
+    }
+
     pub(crate) async fn connect(&self, context: &Context, target: &Target) -> io::Result<Upstream> {
         let mut outbound = Vec::with_capacity(2 + wire::MAX_ADDRESS_LEN);
         outbound.push(wire::VERSION);

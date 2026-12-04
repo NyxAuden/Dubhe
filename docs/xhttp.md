@@ -88,7 +88,7 @@
 - 任意 CDN 语义推导（例如依据 `X-Forwarded-*` 放宽认证或 TLS 事实）。
 - VLESS Vision 与 XHTTP 组合；REALITY 与 XHTTP h1/h2 是上游支持的组合，本仓库已接入（h3 除外）。
 - 跨承载的会话续接、跨进程会话共享。
-- `xPaddingMethod: "tokenish"`；`scStreamUpServerSecs` 的 stream-up 定时响应体保活填充；`downloadSettings` 的独立下行连接；`xmux` 客户端连接复用；`h2Params` 的 HTTP/2 参数覆盖；`sessionIDTable`/`sessionIDLength`/`uplinkChunkSize`/`noGRPCHeader`/`scMinPostsIntervalMs` 等客户端生成/节奏参数；`uplinkHTTPMethod` 尚不支持任意方法（服务端只接受 POST/GET）。
+- `xPaddingMethod: "tokenish"`；`scStreamUpServerSecs` 的 stream-up 定时响应体保活填充；入站 `extra.downloadSettings`（出站已通过 `transport.download_settings` 支持独立下行连接，但禁止与 `via` 链式出站组合）；`xmux` 客户端连接复用；`h2Params` 的 HTTP/2 参数覆盖；`sessionIDTable`/`sessionIDLength`/`uplinkChunkSize`/`noGRPCHeader`/`scMinPostsIntervalMs` 等客户端生成/节奏参数；`uplinkHTTPMethod` 尚不支持任意方法（服务端只接受 POST/GET）。
 - 已执行 Xray v26.10.31 的有限官方组合；新承接的 `extra` 字段仅做本地解析与本地入站运行验证，未与官方 Xray 对应配置做端到端互通；sing-box、完整 XHTTP 设置/CDN 会话放置、三平台、MSRV 与 release 未验收，不得把本地回环或 HTTP 200 当作完整兼容。
 
 ## HTTP/3（QUIC）承载
@@ -104,7 +104,7 @@
 `vless`/`vmess`/`trojan` 出站的 `transport` 可使用 `{"type":"xhttp",...}`，复用同一套请求形状：
 
 - `http_version`: `"1.1"`、`"2"`（默认，明文为 h2c）或 `"3"`；HTTP/3 必须配置真实 TLS，并使用专用 QUIC 连接。
-- `mode`: `auto`、`stream-one`、`stream-up`、`packet-up`。HTTP/1.1 的 `stream-up`/`packet-up` 通过独立的上行与下行连接实现（连接工厂必须保留同一 via/TLS 链）；没有工厂时显式拒绝，绝不改为直连。
+- `mode`: `auto`、`stream-one`、`stream-up`、`packet-up`。HTTP/1.1 的 `stream-up`/`packet-up` 通过独立的上行与下行连接实现（连接工厂必须保留同一 via/TLS 链）；没有工厂时显式拒绝，绝不改为直连。支持可选 `download_settings` 拆分独立下行端点/TLS/REALITY/HTTP 版本（见 `examples/vless-xhttp-download.json`），但禁止与 `via` 链式出站组合（防止下行绕过代理链直连）。
 - `headers` 是请求附加头，不能覆盖 `Host`/`Content-Length`/`Transfer-Encoding`/`Connection`/会话与 padding 头；`x_padding` 与 `max_post_bytes` 有界。
 - H1 分离模式需要重新打开同一 via 链上的连接，使用逐跳连接工厂；没有工厂时显式拒绝，绝不改为直连。
 - stream-up 使用一个持续 POST；POST 正常 EOF 触发上传半关闭，GET 下行继续，不把 POST EOF 当作整个隧道结束。packet-up 的单块仍受 `max_post_bytes` 限制。客户端只把收到并验证过的响应头部视为成功；不把 chunk 提交当作传输层 flush 成功。

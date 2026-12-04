@@ -66,7 +66,7 @@ CI 每次都是全新容器，不需要额外处理；本地连续跑多轮全�
 | 单独删 `.rmeta` | 312 → 161 MiB | 可行但下次 `check`/`clippy` 会重建，只是临时回收 |
 
 `tools/ci.sh` 现在默认在跑完后 `cargo clean -p dubhe`，
-用 `DUHBE_CI_KEEP_TARGET=1` 可保留产物调试。
+用 `DUBHE_CI_KEEP_TARGET=1` 可保留产物调试。
 
 ## 还能再省的地方
 

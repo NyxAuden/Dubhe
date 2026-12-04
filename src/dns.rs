@@ -46,13 +46,42 @@ enum Backend {
     Race(Vec<Backend>),
 }
 
+const DOT_POOL_PER_SERVER: usize = 4;
+
 #[derive(Clone)]
 struct Encrypted {
     servers: Vec<DnsServer>,
-    /// DoT 使用的基础配置；DoH 在克隆后追加 `h2` ALPN。
+    /// DoT 使用的基础配置。
     tls: Arc<ClientConfig>,
+    /// DoH 预构建的 `h2` ALPN TLS 配置，避免每次查询深拷贝整份 `ClientConfig`。
+    tls_h2: Arc<ClientConfig>,
     /// 证书校验名与 SNI；省略时按每个服务器的 IP 地址校验。
     server_name: Option<ServerName<'static>>,
+    /// DoH 持久 HTTP/2 连接池（按服务器地址复用多路复用连接）。
+    doh_pool: Arc<tokio::sync::Mutex<HashMap<SocketAddr, h2::client::SendRequest<bytes::Bytes>>>>,
+    /// DoT 持久 TLS 连接池（每服务器最多保留少量空闲连接）。
+    dot_pool: Arc<
+        tokio::sync::Mutex<HashMap<SocketAddr, Vec<tokio_rustls::client::TlsStream<TcpStream>>>>,
+    >,
+}
+
+impl Encrypted {
+    fn new(
+        servers: Vec<DnsServer>,
+        tls: Arc<ClientConfig>,
+        server_name: Option<ServerName<'static>>,
+    ) -> Self {
+        let mut h2_cfg = (*tls).clone();
+        h2_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        Self {
+            servers,
+            tls,
+            tls_h2: Arc::new(h2_cfg),
+            server_name,
+            doh_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            dot_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 /// 加密 DNS 的本地缓存上限与最短/最长缓存时间。
@@ -100,8 +129,8 @@ pub struct Dns {
     backend: Backend,
     rules: Arc<Vec<Rule>>,
     hosts: Arc<HashMap<String, Vec<IpAddr>>>,
-    /// 键包含后端分组，避免不同服务器列表的缓存互相污染。
-    cache: Arc<Mutex<HashMap<(usize, String), CacheEntry>>>,
+    /// 键按后端分组嵌套，命中缓存时借用 `&str` 零分配查找。
+    cache: Arc<Mutex<HashMap<usize, HashMap<String, CacheEntry>>>>,
     permits: Arc<Semaphore>,
     deadline: Duration,
 }
@@ -179,11 +208,11 @@ fn build_race_backend(endpoints: Vec<DnsServer>, config: &DnsConfig) -> anyhow::
             DnsServer::Udp(address) => {
                 backends.push(Backend::Hickory(udp_resolver(address, default_options())?));
             }
-            endpoint => backends.push(Backend::Encrypted(Encrypted {
-                servers: vec![endpoint],
-                tls: tls.clone().expect("加密服务器共享 TLS 配置"),
-                server_name: server_name.clone(),
-            })),
+            endpoint => backends.push(Backend::Encrypted(Encrypted::new(
+                vec![endpoint],
+                tls.clone().expect("加密服务器共享 TLS 配置"),
+                server_name.clone(),
+            ))),
         }
     }
     Ok(Backend::Race(backends))
@@ -205,11 +234,11 @@ fn build_backend(endpoints: Vec<DnsServer>, config: &DnsConfig) -> anyhow::Resul
             Some(name) => Some(tls::parse_server_name(name)?),
             None => None,
         };
-        return Ok(Backend::Encrypted(Encrypted {
-            servers: endpoints,
-            tls: tls::client_config(ca_file)?,
+        return Ok(Backend::Encrypted(Encrypted::new(
+            endpoints,
+            tls::client_config(ca_file)?,
             server_name,
-        }));
+        )));
     }
     let mut resolver_config = ResolverConfig::default();
     for endpoint in endpoints {
@@ -399,9 +428,10 @@ impl Dns {
 
     fn cache_get(&self, group: usize, key: &str) -> Option<Vec<IpAddr>> {
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let entry = cache.get(&(group, key.to_owned()))?;
+        let bucket = cache.get_mut(&group)?;
+        let entry = bucket.get(key)?;
         if entry.expires <= Instant::now() {
-            cache.remove(&(group, key.to_owned()));
+            bucket.remove(key);
             return None;
         }
         Some(entry.addresses.clone())
@@ -414,14 +444,18 @@ impl Dns {
         let ttl = ttl.clamp(CACHE_MIN_TTL, CACHE_MAX_TTL);
         let now = Instant::now();
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        if cache.len() >= CACHE_ENTRIES {
-            cache.retain(|_, entry| entry.expires > now);
-            if cache.len() >= CACHE_ENTRIES {
+        let total: usize = cache.values().map(HashMap::len).sum();
+        if total >= CACHE_ENTRIES {
+            for bucket in cache.values_mut() {
+                bucket.retain(|_, entry| entry.expires > now);
+            }
+            let remaining: usize = cache.values().map(HashMap::len).sum();
+            if remaining >= CACHE_ENTRIES {
                 return;
             }
         }
-        cache.insert(
-            (group, key),
+        cache.entry(group).or_default().insert(
+            key,
             CacheEntry {
                 expires: now + Duration::from_secs(u64::from(ttl)),
                 addresses: addresses.to_vec(),
@@ -467,8 +501,13 @@ impl Dns {
             let mut addresses = Vec::new();
             let mut errors = Vec::new();
             let mut ttl = u32::MAX;
-            for record_type in [RecordType::A, RecordType::AAAA] {
-                match query_server(encrypted, server, &name, record_type).await {
+            // 并发查询 A 与 AAAA，减半加密 DNS 往返延迟并保持 IPv4 优先顺序。
+            let (a_res, aaaa_res) = tokio::join!(
+                query_server(encrypted, server, &name, RecordType::A),
+                query_server(encrypted, server, &name, RecordType::AAAA),
+            );
+            for result in [a_res, aaaa_res] {
+                match result {
                     Ok((found, found_ttl)) => {
                         addresses.extend(found);
                         ttl = ttl.min(found_ttl);
@@ -523,16 +562,7 @@ async fn query_server(
     };
     let query = build_query(name, record_type)?;
     match server {
-        DnsServer::Tls(_) => {
-            dot_query(
-                address,
-                encrypted.tls.clone(),
-                tls_name,
-                &query,
-                record_type,
-            )
-            .await
-        }
+        DnsServer::Tls(_) => dot_query(address, encrypted, tls_name, &query, record_type).await,
         DnsServer::Https(_, path) => {
             doh_query(address, path, encrypted, tls_name, &query, record_type).await
         }
@@ -557,19 +587,11 @@ fn build_query(name: &Name, record_type: RecordType) -> io::Result<Vec<u8>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS 查询编码失败"))
 }
 
-async fn dot_query(
-    address: SocketAddr,
-    tls_config: Arc<ClientConfig>,
-    tls_name: ServerName<'static>,
+async fn dot_exchange(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
     query: &[u8],
     record_type: RecordType,
 ) -> io::Result<(Vec<IpAddr>, u32)> {
-    let stream = TcpStream::connect(address).await?;
-    stream.set_nodelay(true)?;
-    let mut stream = TlsConnector::from(tls_config)
-        .connect(tls_name, stream)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS TLS 握手失败"))?;
     let length = u16::try_from(query.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS 查询过大"))?;
     stream.write_all(&length.to_be_bytes()).await?;
@@ -589,38 +611,54 @@ async fn dot_query(
     parse_response(&response, record_type)
 }
 
-async fn doh_query(
+async fn dot_query(
     address: SocketAddr,
-    path: &str,
     encrypted: &Encrypted,
     tls_name: ServerName<'static>,
     query: &[u8],
     record_type: RecordType,
 ) -> io::Result<(Vec<IpAddr>, u32)> {
+    // 优先复用连接池中的空闲 TLS 连接；陈旧连接失败时自动回退新建一次。
+    let pooled = {
+        let mut pool = encrypted.dot_pool.lock().await;
+        pool.get_mut(&address).and_then(Vec::pop)
+    };
+    if let Some(mut stream) = pooled
+        && let Ok(answer) = dot_exchange(&mut stream, query, record_type).await
+    {
+        let mut pool = encrypted.dot_pool.lock().await;
+        let bucket = pool.entry(address).or_default();
+        if bucket.len() < DOT_POOL_PER_SERVER {
+            bucket.push(stream);
+        }
+        return Ok(answer);
+    }
     let stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
-    let mut config = (*encrypted.tls).clone();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let stream = TlsConnector::from(Arc::new(config))
+    let mut stream = TlsConnector::from(encrypted.tls.clone())
         .connect(tls_name, stream)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 握手失败"))?;
-    let (mut client, connection) = h2::client::handshake(stream)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS TLS 握手失败"))?;
+    let answer = dot_exchange(&mut stream, query, record_type).await?;
+    let mut pool = encrypted.dot_pool.lock().await;
+    let bucket = pool.entry(address).or_default();
+    if bucket.len() < DOT_POOL_PER_SERVER {
+        bucket.push(stream);
+    }
+    Ok(answer)
+}
+
+async fn doh_exchange(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    uri: &str,
+    query: &[u8],
+    record_type: RecordType,
+) -> io::Result<(Vec<IpAddr>, u32)> {
+    let mut ready = client
+        .clone()
+        .ready()
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTP/2 握手失败"))?;
-    // 连接驱动与请求解耦；查询结束或超时取消时由守卫关闭连接，避免
-    // 后台任务等待对方空闲超时。
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    let driver = cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = driver.cancelled() => {}
-            _ = connection => {}
-        }
-    });
-    let authority = authority(encrypted, address)?;
-    let uri = format!("https://{authority}{path}");
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "DNS HTTP/2 连接不可用"))?;
     let request = http::Request::builder()
         .method(http::Method::POST)
         .uri(uri)
@@ -628,7 +666,7 @@ async fn doh_query(
         .header(http::header::ACCEPT, "application/dns-message")
         .body(())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS HTTPS 请求无效"))?;
-    let (response, mut send) = client
+    let (response, mut send) = ready
         .send_request(request, false)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 请求发送失败"))?;
     send.send_data(bytes::Bytes::copy_from_slice(query), true)
@@ -657,6 +695,7 @@ async fn doh_query(
     while let Some(chunk) = body.data().await {
         let chunk = chunk
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 响应体读取失败"))?;
+        let _ = body.flow_control().release_capacity(chunk.len());
         if bytes.len() + chunk.len() > u16::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -666,6 +705,59 @@ async fn doh_query(
         bytes.extend_from_slice(&chunk);
     }
     parse_response(&bytes, record_type)
+}
+
+async fn doh_connect(
+    address: SocketAddr,
+    encrypted: &Encrypted,
+    tls_name: ServerName<'static>,
+) -> io::Result<h2::client::SendRequest<bytes::Bytes>> {
+    let stream = TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
+    let stream = TlsConnector::from(encrypted.tls_h2.clone())
+        .connect(tls_name, stream)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTPS 握手失败"))?;
+    let (client, connection) = h2::client::handshake(stream)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS HTTP/2 握手失败"))?;
+    // 当所有 `SendRequest` 释放（池被淘汰或 `Dns` 析构）时，`connection` 自动结束退出。
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+async fn doh_query(
+    address: SocketAddr,
+    path: &str,
+    encrypted: &Encrypted,
+    tls_name: ServerName<'static>,
+    query: &[u8],
+    record_type: RecordType,
+) -> io::Result<(Vec<IpAddr>, u32)> {
+    let authority = authority(encrypted, address)?;
+    let uri = format!("https://{authority}{path}");
+    let pooled = { encrypted.doh_pool.lock().await.get(&address).cloned() };
+    if let Some(mut client) = pooled {
+        match doh_exchange(&mut client, &uri, query, record_type).await {
+            Ok(answer) => return Ok(answer),
+            Err(_) => {
+                // 陈旧连接可能已被对端关闭：仅在仍指向失效句柄时淘汰并重建一次。
+                let mut pool = encrypted.doh_pool.lock().await;
+                pool.remove(&address);
+            }
+        }
+    }
+    let mut client = doh_connect(address, encrypted, tls_name).await?;
+    {
+        encrypted
+            .doh_pool
+            .lock()
+            .await
+            .insert(address, client.clone());
+    }
+    doh_exchange(&mut client, &uri, query, record_type).await
 }
 
 /// HTTPS 请求的 `:authority`：优先使用配置的校验名，否则使用服务器地址。

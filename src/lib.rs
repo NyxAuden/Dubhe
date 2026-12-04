@@ -124,4 +124,26 @@ pub mod fuzzing {
         let _ = wire::decode_udp_datagram(bytes);
         let _ = wire::decode_udp_body(bytes);
     }
+
+    pub fn masquerade_h1(bytes: &[u8]) {
+        crate::transport::hysteria2::fuzz_masquerade_h1(bytes);
+    }
+
+    pub fn xhttp_client_h1(bytes: &[u8]) {
+        crate::transport::xhttp_client::fuzz_h1(bytes);
+    }
+
+    pub fn vmess_packetaddr(bytes: &[u8]) {
+        let _ = crate::udp::vmess::decode_packetaddr(bytes.to_vec());
+    }
+
+    pub fn wireguard_lpm(bytes: &[u8]) {
+        crate::transport::wireguard::fuzz_lpm_acl(bytes);
+    }
+
+    pub fn sniff(bytes: &[u8]) {
+        let _ = crate::sniff::tls_server_name(bytes);
+        let _ = crate::sniff::http_host(bytes);
+        let _ = crate::sniff::quic_server_name(bytes);
+    }
 }

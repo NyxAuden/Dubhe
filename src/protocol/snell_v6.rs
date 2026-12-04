@@ -1335,10 +1335,7 @@ impl ShapedReader {
 /// 生成首记录 salt。必须使用 CSPRNG。
 pub(crate) fn random_salt() -> io::Result<[u8; SALT_LEN]> {
     let mut salt = [0u8; SALT_LEN];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut salt)
-        .map_err(|_| io::Error::other("Snell v6 安全随机源失败"))?;
+    aws_lc_rs::rand::fill(&mut salt).map_err(|_| io::Error::other("Snell v6 安全随机源失败"))?;
     Ok(salt)
 }
 

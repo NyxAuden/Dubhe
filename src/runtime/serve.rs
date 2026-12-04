@@ -371,7 +371,7 @@ pub(super) fn serve_plain_vision_vless<
 pub(super) async fn serve_trojan_reality(
     stream: TcpStream,
     tag: &str,
-    users: &[crate::config::User],
+    users: &trojan::PreparedUsers,
     prepared: Arc<tls::reality::Prepared>,
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
@@ -385,7 +385,7 @@ pub(super) async fn serve_trojan_reality(
         }
         tls::reality::Accepted::Local(stream) => *stream,
     };
-    let request = tokio::time::timeout_at(absolute, trojan::handshake(&mut stream, users))
+    let request = tokio::time::timeout_at(absolute, trojan::handshake_prepared(&mut stream, users))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "REALITY/Trojan 认证超时"))??;
     drop(handshake);
@@ -616,7 +616,7 @@ pub(super) async fn handle_websocket(
 pub(super) async fn serve_reality_encrypted(
     prepared: Arc<crate::transport::vless_encryption::Prepared>,
     stream: tls::reality::Stream,
-    users: &[crate::config::VlessUser],
+    users: &vless::PreparedUsers,
     xudp: bool,
     tag: &str,
     ctx: Arc<Context>,
@@ -629,7 +629,7 @@ pub(super) async fn serve_reality_encrypted(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "REALITY/VLESS Encryption 超时"))??;
     let accepted = tokio::time::timeout_at(
         absolute,
-        vless::handshake_with_xudp(&mut stream, users, xudp),
+        vless::handshake_with_xudp_prepared(&mut stream, users, xudp),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "REALITY/VLESS 认证超时"))??;
@@ -1023,6 +1023,7 @@ where
     forward::relay(stream, target, ctx.stats.clone()).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_http<S>(
     stream: S,
     tag: &str,
@@ -1031,6 +1032,8 @@ pub(crate) async fn serve_http<S>(
     ctx: Arc<Context>,
     deadline: Duration,
     handshake: crate::admission::HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1042,7 +1045,8 @@ where
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
             let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
             if alpn.as_deref() == Some(b"h2") {
-                return serve_http_h2(accepted, tag, users, ctx, deadline, handshake).await;
+                return serve_http_h2(accepted, tag, users, ctx, deadline, handshake, stop, force)
+                    .await;
             }
             serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
         }
@@ -1093,6 +1097,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_http_h2<S>(
     io: S,
     tag: &str,
@@ -1100,13 +1105,18 @@ pub(super) async fn serve_http_h2<S>(
     ctx: Arc<Context>,
     deadline: Duration,
     handshake: crate::admission::HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use ::http::{Method, Response, StatusCode};
     let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(64);
+    builder
+        .max_concurrent_streams(64)
+        .initial_window_size(2 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024);
     let mut connection = timeout(deadline, builder.handshake(io))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 代理握手超时"))?
@@ -1118,14 +1128,33 @@ where
     // 无限期扣住。到点直接结束连接，等价于 H1 的握手期限。
     let authenticate_by = tokio::time::Instant::now() + deadline;
     let mut streams = tokio::task::JoinSet::new();
+    let mut draining = false;
     loop {
+        if force.is_cancelled() || (draining && streams.is_empty()) {
+            break;
+        }
         tokio::select! {
             biased;
+            _ = force.cancelled() => break,
+            _ = stop.cancelled(), if !draining => {
+                draining = true;
+                connection.graceful_shutdown();
+                if streams.is_empty() {
+                    break;
+                }
+            }
             // 只有仍持有许可（尚未认证成功）时才可能超时。
             _ = tokio::time::sleep_until(authenticate_by), if handshake.is_some() => break,
             accepted = connection.accept() => {
                 let Some(accepted) = accepted else { break };
                 let (request, mut respond) = accepted.map_err(io::Error::other)?;
+                if draining {
+                    let _ = respond.send_response(
+                        Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(()).unwrap(),
+                        true,
+                    );
+                    continue;
+                }
                 if request.method() != Method::CONNECT {
                     let _ = respond.send_response(
                         Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(()).unwrap(),

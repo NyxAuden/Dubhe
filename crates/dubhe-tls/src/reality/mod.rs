@@ -2,7 +2,7 @@
 use std::{
     io::{self, Cursor},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -141,18 +141,8 @@ impl Prepared {
         {
             return Err(tls_error(()));
         }
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider
-            .cipher_suites
-            .retain(|suite| suite.suite() == hook.cipher_suite());
-        provider.kx_groups = vec![match hook.named_group() {
-            rustls::NamedGroup::X25519 => rustls::crypto::aws_lc_rs::kx_group::X25519,
-            rustls::NamedGroup::X25519MLKEM768 => {
-                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768
-            }
-            _ => return Err(tls_error(())),
-        }];
-        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        let provider = cached_reality_provider(hook.cipher_suite(), hook.named_group())?;
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(tls_error)?
             .with_no_client_auth()
@@ -180,6 +170,59 @@ impl Prepared {
         }
         Ok(session)
     }
+}
+
+/// 缓存 REALITY 支持的 `(CipherSuite, NamedGroup)` 组合，避免每次握手重建 `CryptoProvider`。
+fn cached_reality_provider(
+    suite: rustls::CipherSuite,
+    group: rustls::NamedGroup,
+) -> io::Result<Arc<rustls::crypto::CryptoProvider>> {
+    use rustls::{CipherSuite, NamedGroup};
+    let build = || -> io::Result<Arc<rustls::crypto::CryptoProvider>> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites.retain(|item| item.suite() == suite);
+        provider.kx_groups = vec![match group {
+            NamedGroup::X25519 => rustls::crypto::aws_lc_rs::kx_group::X25519,
+            NamedGroup::X25519MLKEM768 => rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            _ => return Err(tls_error(())),
+        }];
+        Ok(Arc::new(provider))
+    };
+    let slot: Option<&OnceLock<Arc<rustls::crypto::CryptoProvider>>> = match (suite, group) {
+        (CipherSuite::TLS13_AES_128_GCM_SHA256, NamedGroup::X25519) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        (CipherSuite::TLS13_AES_256_GCM_SHA384, NamedGroup::X25519) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        (CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, NamedGroup::X25519) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        (CipherSuite::TLS13_AES_128_GCM_SHA256, NamedGroup::X25519MLKEM768) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        (CipherSuite::TLS13_AES_256_GCM_SHA384, NamedGroup::X25519MLKEM768) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        (CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, NamedGroup::X25519MLKEM768) => {
+            static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+            Some(&P)
+        }
+        _ => None,
+    };
+    if let Some(cell) = slot {
+        if let Some(existing) = cell.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = build()?;
+        return Ok(Arc::clone(cell.get_or_init(|| built)));
+    }
+    build()
 }
 
 // 消费辅助连接的类型化提交边界：调用后无 Target 可用于回落，即使首写 Pending。

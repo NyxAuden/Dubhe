@@ -1,0 +1,56 @@
+{
+  "version": 2,
+  "inbounds": [
+    {
+      "type": "wireguard",
+      "tag": "wg-in",
+      "listen": "127.0.0.1:51820",
+      "private_key": "REPLACE_WITH_BASE64_OF_32_RANDOM_WG_SERVER_KEY",
+      "address": [
+        "10.0.0.1/24"
+      ],
+      "peers": [
+        {
+          "public_key": "REPLACE_WITH_BASE64_OF_32_RANDOM_WG_CLIENT_KEY",
+          "allowed_ips": [
+            "10.0.0.2/32"
+          ]
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "wireguard",
+      "tag": "wg-multi-out",
+      "private_key": "REPLACE_WITH_BASE64_OF_32_RANDOM_WG_OUT_KEY",
+      "address": [
+        "10.8.0.2/24"
+      ],
+      "peers": [
+        {
+          "endpoint": "203.0.113.10:51820",
+          "peer_public_key": "REPLACE_WITH_BASE64_OF_32_RANDOM_WG_PEER_A_KEY",
+          "allowed_ips": [
+            "10.20.0.0/16"
+          ]
+        },
+        {
+          "endpoint": "203.0.113.11:51820",
+          "peer_public_key": "REPLACE_WITH_BASE64_OF_32_RANDOM_WG_PEER_B_KEY",
+          "allowed_ips": [
+            "0.0.0.0/0",
+            "::/0"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "default": "wg-multi-out"
+  }
+}

@@ -47,13 +47,21 @@ impl ObfsMode {
     }
 }
 
+enum PreparedObfs {
+    Salamander(obfs::SalamanderHasher),
+    Gecko {
+        hasher: obfs::SalamanderHasher,
+        min_packet_size: usize,
+        max_packet_size: usize,
+    },
+}
+
 pub(super) struct ObfsUdpSocket {
     io: Arc<UdpSocket>,
-    mode: Option<ObfsMode>,
-    /// 接收暂存区。quinn 的接收驱动是单任务的，用普通互斥锁即可；
-    /// 即使锁中毒也恢复内部数据，不在回调路径 panic。
+    mode: Option<PreparedObfs>,
+    /// 接收暂存区。仅在启用 obfs 时分配，无混淆时保持空 Vec 以避免多余的 65 KiB 占用。
     scratch: Mutex<Vec<u8>>,
-    /// gecko 解密后的暂存区。
+    /// gecko 解密后的暂存区；仅 gecko 模式分配。
     plain: Mutex<Vec<u8>>,
     reassembler: Mutex<gecko::Reassembler>,
     fragment_id: AtomicU8,
@@ -67,11 +75,35 @@ impl ObfsUdpSocket {
                 "obfs 密码不得为空",
             ));
         }
+        let scratch = if mode.is_some() {
+            vec![0u8; SCRATCH_LEN]
+        } else {
+            Vec::new()
+        };
+        let plain = if matches!(mode, Some(ObfsMode::Gecko { .. })) {
+            vec![0u8; SCRATCH_LEN]
+        } else {
+            Vec::new()
+        };
+        let prepared = mode.map(|mode| match mode {
+            ObfsMode::Salamander(password) => {
+                PreparedObfs::Salamander(obfs::SalamanderHasher::new(&password))
+            }
+            ObfsMode::Gecko {
+                password,
+                min_packet_size,
+                max_packet_size,
+            } => PreparedObfs::Gecko {
+                hasher: obfs::SalamanderHasher::new(&password),
+                min_packet_size,
+                max_packet_size,
+            },
+        });
         Ok(Arc::new(Self {
             io: Arc::new(socket),
-            mode,
-            scratch: Mutex::new(vec![0u8; SCRATCH_LEN]),
-            plain: Mutex::new(vec![0u8; SCRATCH_LEN]),
+            mode: prepared,
+            scratch: Mutex::new(scratch),
+            plain: Mutex::new(plain),
             reassembler: Mutex::new(gecko::Reassembler::new()),
             fragment_id: AtomicU8::new(0),
         }))
@@ -163,8 +195,8 @@ impl fmt::Debug for ObfsUdpSocket {
             .field(
                 "obfs",
                 &self.mode.as_ref().map(|mode| match mode {
-                    ObfsMode::Salamander(_) => "salamander",
-                    ObfsMode::Gecko { .. } => "gecko",
+                    PreparedObfs::Salamander(_) => "salamander",
+                    PreparedObfs::Gecko { .. } => "gecko",
                 }),
             )
             .finish()
@@ -205,12 +237,12 @@ impl AsyncUdpSocket for ObfsUdpSocket {
         for chunk in transmit.contents.chunks(segment) {
             match &self.mode {
                 None => self.send_wire(chunk, transmit.destination)?,
-                Some(ObfsMode::Salamander(password)) => {
-                    let wire = obfs::seal(password, chunk)?;
+                Some(PreparedObfs::Salamander(hasher)) => {
+                    let wire = hasher.seal(chunk)?;
                     self.send_wire(&wire, transmit.destination)?;
                 }
-                Some(ObfsMode::Gecko {
-                    password,
+                Some(PreparedObfs::Gecko {
+                    hasher,
                     min_packet_size,
                     max_packet_size,
                 }) => {
@@ -228,11 +260,11 @@ impl AsyncUdpSocket for ObfsUdpSocket {
                             &mut random,
                         )?;
                         for frame in frames {
-                            let wire = obfs::seal(password, &frame)?;
+                            let wire = hasher.seal(&frame)?;
                             self.send_wire(&wire, transmit.destination)?;
                         }
                     } else {
-                        let wire = obfs::seal(password, chunk)?;
+                        let wire = hasher.seal(chunk)?;
                         self.send_wire(&wire, transmit.destination)?;
                     }
                 }
@@ -264,13 +296,12 @@ impl AsyncUdpSocket for ObfsUdpSocket {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) => return Poll::Ready(Err(error)),
                 },
-                Some(ObfsMode::Salamander(password)) => {
+                Some(PreparedObfs::Salamander(hasher)) => {
                     let mut scratch = recover(self.scratch.lock());
                     match self.io.try_recv_from(scratch.as_mut_slice()) {
                         Ok((length, address)) => {
                             // 过短报文是无效 obfs 数据；丢弃并继续等待下一个报文。
-                            let plain_length = match obfs::open_into(
-                                password,
+                            let plain_length = match hasher.open_into(
                                 scratch.as_slice().get(..length).unwrap_or_default(),
                                 &mut *buffer,
                             ) {
@@ -284,7 +315,7 @@ impl AsyncUdpSocket for ObfsUdpSocket {
                         Err(error) => return Poll::Ready(Err(error)),
                     }
                 }
-                Some(ObfsMode::Gecko { password, .. }) => {
+                Some(PreparedObfs::Gecko { hasher, .. }) => {
                     let mut scratch = recover(self.scratch.lock());
                     let (length, address) = match self.io.try_recv_from(scratch.as_mut_slice()) {
                         Ok(value) => value,
@@ -292,8 +323,7 @@ impl AsyncUdpSocket for ObfsUdpSocket {
                         Err(error) => return Poll::Ready(Err(error)),
                     };
                     let mut plain = recover(self.plain.lock());
-                    let plain = match obfs::open_into(
-                        password,
+                    let plain = match hasher.open_into(
                         scratch.as_slice().get(..length).unwrap_or_default(),
                         plain.as_mut_slice(),
                     ) {

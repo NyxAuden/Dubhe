@@ -125,8 +125,7 @@ padding 记录若干
 - 首包仍带 IV + relays，但加密块 1 的明文长度字段为 `32`，
   后接 32 字节加密票据，不再发送 PFS 公钥。
 - 服务端用票据查会话缓存；`UnitedKey = 缓存的 PFS(64) || 本次 nfsKey(32)`。
-- 重放防护：同一 `nfsKey` 只能绑定一次票据；票据按分钟淘汰，
-  最多保留 65536 条，收到未知票据时回写随机字节迫使客户端重新握手。
+- 重放防护：同一 `nfsKey` 只能绑定一次票据；票据按单调时钟 `Instant` 过期淘汰（不受系统墙钟回拨影响），全局所有票据共享 `limits.max_replay_entries` 总重放条目上限，最多保留 65536 条票据，收到未知票据时回写随机字节迫使客户端重新握手。
 - 服务端先写 16 字节随机前缀，上下行 AEAD 分别以该前缀与加密票据为 context。
 
 ## 6. 记录层
@@ -170,9 +169,7 @@ X25519 使用 `aws-lc-rs` 的 `agreement::{PrivateKey, UnparsedPublicKey}`：
 
 支持：
 
-- 入站类型 `vless`（含**无 TLS 的明文 TCP**）、`vless-reality`、`vless-ws`、
-  `vless-grpc`、`vless-xhttp`、`vless-httpupgrade`、`vless-kcp`、`vless-quic`、
-  `vless-http`。无 `fallbacks`；Vision flow 可组合。配置校验会拒绝 `decryption`
+- 入站 `type: "vless"`（含无 TLS 明文 TCP、`security: tls/reality`、以及 `transport: ws/grpc/xhttp/httpupgrade/kcp/quic/http`）。无 `fallbacks`；Vision flow 可组合。配置校验会拒绝 `decryption`
   与 `fallbacks` 同时出现；Vision 使用不切换 TLS 原始记录层的帧化模式。
 - REALITY 等外层安全层或 WS/gRPC/XHTTP/HTTPUpgrade/mKCP/QUIC 承载之后，
   先应用 VLESS Encryption，再进入 VLESS 认证；无 TLS 的明文 VLESS 也直接由
@@ -197,7 +194,7 @@ X25519 使用 `aws-lc-rs` 的 `agreement::{PrivateKey, UnparsedPublicKey}`：
   nonce 空间，且上游的重密钥分支只在计数溢出后才可能触发。
 - 有效票据的会话数上限 65536（与默认 `limits.max_replay_entries` 一致），
   超出时淘汰最旧票据，客户端回退到完整握手。
-- 同一票据下记录的重放 `nfsKey` 数量上限等于 `limits.max_replay_entries`，
+- 所有票据合计记录的重放 `nfsKey` 全局总量上限等于 `limits.max_replay_entries`，
   达到上限后新 0-RTT 连接被拒绝（失败关闭）。
 - 票据有效期必须在 `0..=65535` 秒内：长度字段只有 2 字节，超过会在
   客户端截断，因此配置阶段直接拒绝。

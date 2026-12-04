@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "hysteria2-masquerade-in",
+      "listen": "127.0.0.1:10459",
+      "users": [
+        {
+          "name": "example-user",
+          "password": "REPLACE_WITH_A_RANDOM_HYSTERIA2_PASSWORD"
+        }
+      ],
+      "udp": true,
+      "up_mbps": 100,
+      "down_mbps": 200,
+      "congestion_control": "bbr",
+      "disable_loss_compensation": false,
+      "masquerade": {
+        "type": "string",
+        "content": "<h1>Service Unavailable</h1>",
+        "status_code": 503
+      },
+      "security": {
+        "type": "tls",
+        "certificate": "/absolute/path/to/fullchain.pem",
+        "private_key": "/absolute/path/to/private-key.pem"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
+  ],
+  "route": {
+    "default": "direct"
+  }
+}

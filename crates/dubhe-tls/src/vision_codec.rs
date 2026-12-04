@@ -324,10 +324,7 @@ impl Encoder {
 }
 
 fn secure_random(bytes: &mut [u8]) -> io::Result<()> {
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(bytes)
-        .map_err(|_| io::Error::other("Vision 安全随机源失败"))
+    aws_lc_rs::rand::fill(bytes).map_err(|_| io::Error::other("Vision 安全随机源失败"))
 }
 
 // 对安全随机字节做拒绝采样，不实现 PRNG；上界固定为 256 或 500。

@@ -43,7 +43,7 @@ struct User {
     name: String,
     uuid: [u8; 16],
     command_key: [u8; 16],
-    auth_key: [u8; 16],
+    auth_cipher: aes::Aes128,
 }
 
 pub(crate) struct Prepared {
@@ -118,11 +118,12 @@ impl Prepared {
             }
             let command_key = crypto::command_key(&uuid);
             let auth_key = crypto::kdf16(&command_key, &[b"AES Auth ID Encryption"]);
+            let auth_cipher = crypto::auth_cipher(&auth_key);
             prepared.push(User {
                 name: user.name.clone(),
                 uuid,
                 command_key,
-                auth_key,
+                auth_cipher,
             });
         }
         Ok(Self {
@@ -181,7 +182,7 @@ impl Prepared {
         let mut matches = 0usize;
         // 扫描全部候选，CRC与时间只用于早期识别，不代表完整请求已经认证。
         for user in &self.users {
-            let plain = crypto::auth_id(&user.auth_key, id, false);
+            let plain = crypto::auth_id_decrypt(&user.auth_cipher, id);
             let timestamp = u64::from_be_bytes(plain[..8].try_into().expect("固定长度"));
             let crc = u32::from_be_bytes(plain[12..].try_into().expect("固定长度"));
             if crc32fast::hash(&plain[..12]) == crc

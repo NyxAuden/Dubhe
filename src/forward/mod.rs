@@ -81,6 +81,13 @@ impl SharedContext {
     pub(crate) fn replace(&self, context: Arc<Context>) {
         *self.0.write().unwrap_or_else(|error| error.into_inner()) = Some(context);
     }
+
+    pub(crate) fn take(&self) -> Option<Arc<Context>> {
+        self.0
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
 }
 
 pub struct Context {
@@ -247,6 +254,11 @@ impl Context {
         let budgets = previous.budgets.clone();
         budgets.get_or_create(XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
         let extensions = prepare_extensions(config)?;
+        // 入站在热重载前后不变：保留既有 VLESS Encryption 重放池，避免热重载清空 0-RTT 防重放状态。
+        #[cfg(feature = "vless")]
+        if let Some(prev_enc) = previous.extensions.get::<VlessEncryptionRegistry>() {
+            extensions.insert(prev_enc);
+        }
         Ok(Self {
             limits: config.limits.clone(),
             router,
@@ -262,7 +274,7 @@ impl Context {
             extensions,
             children: previous.children.clone(),
             outbound_stop: previous.outbound_stop.clone(),
-            shutdown: CancellationToken::new(),
+            shutdown: previous.shutdown.clone(),
             sniff: config.sniffing.as_ref().and_then(SniffPolicy::new),
             connections: previous.connections.clone(),
         })
@@ -382,36 +394,48 @@ impl Context {
             && self
                 .router
                 .has_ip_candidates(inbound, network, target, target.port);
-        let ip_policy = original_ip_policy
-            || self
-                .router
-                .has_ip_candidates(inbound, network, route, target.port);
-        let mut selected = self.router.select_for_target(
+        let (mut selected, need_dns_from) = match self.router.select_initial(
             inbound,
             network,
             route,
             target.port,
             literal.as_ref().map(|ips| ips.as_slice()),
-        );
+        ) {
+            crate::route::InitialRoute::Decided(selected) => (selected, None),
+            crate::route::InitialRoute::NeedDns { from_rule } => (
+                Selected {
+                    kind: OutboundKind::Direct,
+                    proxy: None,
+                    reverse: None,
+                    matched: false,
+                    resolved: None,
+                    permitted: None,
+                },
+                Some(from_rule),
+            ),
+        };
         // 两种解析理由，任一成立就要解析：
-        // 1. **安全**：有规则因缺少地址而无法判定（`NeedIp`）。这跟
-        //    `domain_strategy` 无关——否则默认的 `as-is` 会让 IP 规则永不生效。
+        // 1. **安全**：在命中前有规则因缺少地址而无法判定（`NeedIp`），或嗅探前原始目标命中 IP 策略。
         // 2. **选路**：`ip-if-non-match` 下没有任何规则命中时，按解析结果重试。
+        let ip_policy = need_dns_from.is_some() || original_ip_policy;
         let needs_ip = literal.is_none() && ip_policy;
         let retry_by_strategy = literal.is_none()
+            && need_dns_from.is_none()
             && !selected.matched
             && self.router.domain_strategy() == DomainStrategy::IpIfNonMatch;
         if needs_ip || retry_by_strategy {
+            let resume_from = need_dns_from.unwrap_or(0);
             // 嗅探域名参与规则匹配；IP 证据始终属于实际目标。
             match self.dns.resolve(target).await {
                 Ok(addresses) if !addresses.is_empty() => {
                     let ips: Vec<IpAddr> = addresses.iter().map(|address| address.ip()).collect();
-                    selected = self.router.select_for_target(
+                    selected = self.router.select_for_target_from(
                         inbound,
                         network,
                         route,
                         target.port,
                         Some(&ips),
+                        resume_from,
                     );
                     if original_ip_policy && selected.kind == OutboundKind::Direct {
                         let original = self.router.select_for_target(
@@ -1006,6 +1030,16 @@ fn xhttp_downlink_starter(
     tracker: tokio_util::task::TaskTracker,
 ) -> Option<crate::transport::xhttp_client::DownlinkStarter> {
     let dl = proxy.xhttp_download.clone()?;
+    if proxy.via.is_some() {
+        return Some(Arc::new(move |_session, _out, _retry| {
+            Box::pin(async {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XHTTP download_settings 不能与 via 链式出站组合（避免绕过代理链直连）",
+                ))
+            })
+        }));
+    }
     let dl_options = crate::transport::xhttp_client::ClientOptions {
         path: dl.path.clone(),
         host: Some(dl.host.clone()),
@@ -1080,11 +1114,9 @@ fn xhttp_downlink_starter(
                                 let Some(tls) = &dl.tls else {
                                     return Ok(Upstream::new(Box::new(tcp), local));
                                 };
-                                let mut cfg = (*tls.config).clone();
-                                if let Some(proto) = alpn {
-                                    cfg.alpn_protocols = vec![proto.to_vec()];
-                                }
-                                let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+                                let connector = dl.tls_connector.clone().unwrap_or_else(|| {
+                                    tokio_rustls::TlsConnector::from(tls.config.clone())
+                                });
                                 let wrapped =
                                     connector.connect(tls.server_name.clone(), tcp).await?;
                                 if let Some(expected) = alpn {
@@ -1157,11 +1189,14 @@ fn xhttp_client_options(
     })
 }
 
-pub(crate) fn transport_alpn(proxy: &ProxyOutbound) -> Option<&'static [u8]> {
-    if let Some(alpn) = proxy.driver.alpn_override() {
+pub(crate) fn transport_alpn_parts(
+    driver: &dyn crate::plugin::OutboundDriver,
+    transport: Option<&crate::config::OutboundTransport>,
+) -> Option<&'static [u8]> {
+    if let Some(alpn) = driver.alpn_override() {
         return Some(alpn);
     }
-    let transport = proxy.transport.as_ref()?;
+    let transport = transport?;
     match transport {
         crate::config::OutboundTransport::Grpc(_) => Some(b"h2"),
         crate::config::OutboundTransport::Ws(_)
@@ -1177,11 +1212,18 @@ pub(crate) fn transport_alpn(proxy: &ProxyOutbound) -> Option<&'static [u8]> {
     }
 }
 
-/// 到上游的 TLS 连接器；仅提供配置所需的 ALPN，不猜测已丢失的协商结果。
+pub(crate) fn transport_alpn(proxy: &ProxyOutbound) -> Option<&'static [u8]> {
+    transport_alpn_parts(proxy.driver.as_ref(), proxy.transport.as_ref())
+}
+
+/// 到上游的 TLS 连接器；复用启动时预烘焙 ALPN 的连接器，避免每次拨号克隆 `ClientConfig`。
 fn upstream_tls_connector(
     tls: &crate::tls::ClientTls,
     proxy: &ProxyOutbound,
 ) -> tokio_rustls::TlsConnector {
+    if let Some(connector) = &proxy.tls_connector {
+        return connector.clone();
+    }
     match transport_alpn(proxy) {
         Some(alpn) => {
             let mut config = (*tls.config).clone();
@@ -1329,6 +1371,7 @@ impl Upstream {
     ///
     /// 记录层等类型可能包含非 `Sync` 的密码上下文；锁只覆盖单次 poll，不跨
     /// await，也不会把同一流并发暴露给多个任务。
+    #[cfg_attr(not(feature = "anytls"), allow(dead_code))]
     pub(crate) fn from_parts_send<S>(
         inner: S,
         local_addr: Option<std::net::SocketAddr>,
@@ -1691,9 +1734,6 @@ where
 {
     let _flow = stats.enter(Gauge::Tcp);
     let idle = stats.idle_timeout();
-    let probe = stats.clone();
-    // 诊断：区分「relay 搬运了多少」与「写入是否真的被对端接收」。
-    // Counted 的计数发生在 poll_write 成功时，只代表数据进了内核缓冲。
     let client = Counted {
         inner: client,
         stats: stats.clone(),
@@ -1704,20 +1744,7 @@ where
         stats,
         uplink: true,
     };
-    let started = std::time::Instant::now();
-    let before = probe.snapshot();
-    let result = copy_with_idle_sizes(client, target, idle, uplink, downlink).await;
-    let after = probe.snapshot();
-    eprintln!(
-        "[relay] elapsed_ms={} err={:?} up+{} down+{} conns {}->{}",
-        started.elapsed().as_millis(),
-        result.as_ref().err().map(|e| e.kind()),
-        after.uplink.saturating_sub(before.uplink),
-        after.downlink.saturating_sub(before.downlink),
-        before.connections,
-        after.connections,
-    );
-    result
+    copy_with_idle_sizes(client, target, idle, uplink, downlink).await
 }
 
 /// 带空闲超时的双向复制；供不经 `relay` 的中继路径复用同一语义。
@@ -1749,41 +1776,41 @@ where
             .await?;
         return Ok(());
     };
-    let activity = Arc::new(std::sync::atomic::AtomicU64::new(now_millis()));
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut client = Activity {
         inner: client,
-        activity: activity.clone(),
+        active: active.clone(),
     };
     let mut target = Activity {
         inner: target,
-        activity: activity.clone(),
+        active: active.clone(),
     };
     tokio::select! {
         result = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut target, uplink, downlink) => {
             result?;
         }
-        () = idle_watchdog(activity, idle) => {
+        () = idle_watchdog(active, idle) => {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "中继空闲超时"));
         }
     }
     Ok(())
 }
 
-/// 进程内单调毫秒，避免系统时钟回拨影响空闲判定。
-fn now_millis() -> u64 {
-    use std::sync::OnceLock;
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    BASE.get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-/// 每次读写成功都刷新时间戳；任一层未就绪不会误判为空闲。
+/// 每次读写成功只置位原子活跃标志（已在位时只做 Relaxed 读，零时钟系统调用）；
+/// 由看门狗按 `idle / 4` 周期清零并衡量单调耗时。
 struct Activity<T> {
     inner: T,
-    activity: Arc<std::sync::atomic::AtomicU64>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> Activity<T> {
+    #[inline]
+    fn mark_active(&self) {
+        if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            self.active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
@@ -1797,8 +1824,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
         if let std::task::Poll::Ready(Ok(())) = &result
             && buf.filled().len() > before
         {
-            self.activity
-                .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            self.mark_active();
         }
         result
     }
@@ -1814,8 +1840,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
         if let std::task::Poll::Ready(Ok(n)) = &result
             && *n > 0
         {
-            self.activity
-                .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            self.mark_active();
         }
         result
     }
@@ -1845,8 +1870,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
         if let std::task::Poll::Ready(Ok(written)) = &result
             && *written > 0
         {
-            self.activity
-                .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            self.mark_active();
         }
         result
     }
@@ -1856,14 +1880,15 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
     }
 }
 
-async fn idle_watchdog(activity: Arc<std::sync::atomic::AtomicU64>, idle: Duration) {
-    let idle_ms: u64 = idle.as_millis().try_into().unwrap_or(u64::MAX);
+async fn idle_watchdog(active: Arc<std::sync::atomic::AtomicBool>, idle: Duration) {
+    let mut last_active = Instant::now();
     // 检查间隔取空闲上限的四分之一，兼顾及时性与定时器开销。
-    let tick = Duration::from_millis((idle_ms / 4).max(1));
+    let tick = (idle / 4).max(Duration::from_millis(1));
     loop {
         tokio::time::sleep(tick).await;
-        let last = activity.load(std::sync::atomic::Ordering::Relaxed);
-        if now_millis().saturating_sub(last) >= idle_ms {
+        if active.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            last_active = Instant::now();
+        } else if last_active.elapsed() >= idle {
             return;
         }
     }

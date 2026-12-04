@@ -30,6 +30,7 @@ fn proxy(kind: OutboundKind, credentials: Option<(&str, &str)>) -> ProxyOutbound
         #[cfg(feature = "quic")]
         quic: None,
         tls: None,
+        tls_connector: None,
         reality: None,
         via: None,
         driver,
@@ -191,13 +192,18 @@ async fn http_connect_sends_basic_auth_and_accepts_success() {
         stream.write_all(b"tunneled").await.unwrap();
     });
     let mut stream = TcpStream::connect(address).await.unwrap();
-    http_connect(
+    let leftover = http_connect(
         &mut stream,
         &proxy(OutboundKind::Http, Some(("user", "pass"))),
         &target(Host::Domain("example.com".into()), 443),
     )
     .await
     .unwrap();
+    let mut stream = PrependStream {
+        prefix: leftover,
+        offset: 0,
+        inner: stream,
+    };
     let mut payload = [0u8; 8];
     stream.read_exact(&mut payload).await.unwrap();
     assert_eq!(&payload, b"tunneled");
@@ -211,7 +217,7 @@ fn grpc_proxy(address: std::net::SocketAddr, value: serde_json::Value) -> ProxyO
     proxy
 }
 
-fn grpc_frame_bytes(data: &[u8]) -> prost::bytes::Bytes {
+fn grpc_frame_bytes(data: &[u8]) -> bytes::Bytes {
     grpc_frame(false, data).into()
 }
 
@@ -227,8 +233,8 @@ async fn grpc_client(
 async fn start_grpc_server(
     listener: TcpListener,
 ) -> (
-    h2::server::Connection<TcpStream, prost::bytes::Bytes>,
-    h2::server::SendResponse<prost::bytes::Bytes>,
+    h2::server::Connection<TcpStream, bytes::Bytes>,
+    h2::server::SendResponse<bytes::Bytes>,
 ) {
     let (io, _) = listener.accept().await.unwrap();
     let mut connection = h2::server::handshake::<TcpStream>(io).await.unwrap();

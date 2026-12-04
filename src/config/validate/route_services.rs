@@ -209,6 +209,7 @@ impl Config {
                         && rule.domains.is_empty()
                         && rule.domain_suffix.is_empty()
                         && rule.domain_keyword.is_empty()
+                        && rule.domain_regex.is_empty()
                         && rule.ip_cidrs.is_empty()
                         && !rule.ip_is_private
                         && rule.ports.is_empty()),

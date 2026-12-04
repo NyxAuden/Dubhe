@@ -399,9 +399,10 @@ fn auth_candidates_crc_time_and_unique_match_are_checked() {
             .is_err()
     );
     let user = &prepared.users[0];
+    let auth_key = crypto::kdf16(&user.command_key, &[b"AES Auth ID Encryption"]);
     let mut bad = [0; 16];
     bad[..8].copy_from_slice(&1000u64.to_be_bytes());
-    let bad = crypto::auth_id(&user.auth_key, &bad, true);
+    let bad = crypto::auth_id(&auth_key, &bad, true);
     assert!(prepared.identify(&bad, 1000).is_err());
     let mut duplicate = prepared;
     let user = &duplicate.users[0];
@@ -409,7 +410,7 @@ fn auth_candidates_crc_time_and_unique_match_are_checked() {
         name: "bob".into(),
         uuid: user.uuid,
         command_key: user.command_key,
-        auth_key: user.auth_key,
+        auth_cipher: user.auth_cipher.clone(),
     });
     let wire = client_wire(UUID, 1000, 1, &tcp_inner(), None);
     assert!(

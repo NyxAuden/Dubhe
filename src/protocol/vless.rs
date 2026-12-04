@@ -44,6 +44,166 @@ impl fmt::Debug for FlowAccepted {
     }
 }
 
+/// 启动时预解析的 VLESS 用户表，避免每次握手重复 `parse_uuid` 与扫描 Vision 标志。
+pub(crate) struct PreparedUsers {
+    entries: Vec<PreparedUser>,
+    has_vision: bool,
+}
+
+struct PreparedUser {
+    name: String,
+    uuid: Option<[u8; 16]>,
+    flow: VlessFlow,
+    reverse_tag: Option<String>,
+}
+
+impl fmt::Debug for PreparedUsers {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VlessPreparedUsers")
+            .field("users", &self.entries.len())
+            .field("has_vision", &self.has_vision)
+            .field("credentials", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl PreparedUsers {
+    pub(crate) fn new(users: &[VlessUser]) -> Self {
+        let mut has_vision = false;
+        let entries = users
+            .iter()
+            .map(|user| {
+                if user.flow == VlessFlow::Vision {
+                    has_vision = true;
+                }
+                PreparedUser {
+                    name: user.name.clone(),
+                    uuid: parse_uuid(&user.uuid),
+                    flow: user.flow,
+                    reverse_tag: user.reverse_tag().map(str::to_owned),
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            has_vision,
+        }
+    }
+
+    pub(crate) fn has_vision(&self) -> bool {
+        self.has_vision
+    }
+}
+
+pub(crate) async fn handshake_with_xudp_prepared<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    users: &PreparedUsers,
+    xudp: bool,
+) -> io::Result<Accepted> {
+    Ok(accept_request_prepared(io, users, xudp, None)
+        .await?
+        .accepted)
+}
+
+pub(crate) async fn read_plain_request_prepared<R: AsyncRead + Unpin>(
+    io: &mut R,
+    users: &PreparedUsers,
+    xudp: bool,
+) -> io::Result<Accepted> {
+    Ok(read_request_prepared(io, users, xudp, None).await?.accepted)
+}
+
+pub(crate) async fn handshake_with_flow_prepared<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    users: &PreparedUsers,
+    xudp: bool,
+    tls13: bool,
+) -> io::Result<FlowAccepted> {
+    accept_request_prepared(io, users, xudp, Some(tls13)).await
+}
+
+async fn accept_request_prepared<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    users: &PreparedUsers,
+    xudp: bool,
+    flow_tls13: Option<bool>,
+) -> io::Result<FlowAccepted> {
+    let result = read_request_prepared(io, users, xudp, flow_tls13).await;
+    if result.is_err() {
+        let _ = io.shutdown().await;
+    }
+    result
+}
+
+async fn read_request_prepared<R: AsyncRead + Unpin>(
+    io: &mut R,
+    users: &PreparedUsers,
+    _xudp: bool,
+    flow_tls13: Option<bool>,
+) -> io::Result<FlowAccepted> {
+    if io.read_u8().await? != 0 {
+        return Err(invalid("不支持的 VLESS 版本"));
+    }
+    let mut supplied = [0; 16];
+    io.read_exact(&mut supplied).await?;
+    let mut accepted = Choice::from(0);
+    let mut selected = 0u64;
+    for (index, user) in users.entries.iter().enumerate() {
+        let matches = supplied.ct_eq(&user.uuid.unwrap_or([0; 16]))
+            & Choice::from(u8::from(user.uuid.is_some()));
+        selected = u64::conditional_select(&selected, &(index as u64), matches & !accepted);
+        accepted |= matches;
+    }
+    if !bool::from(accepted) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VLESS 认证失败",
+        ));
+    }
+    let user = &users.entries[selected as usize];
+    let length = usize::from(io.read_u8().await?);
+    if length != 0 && (user.flow == VlessFlow::None || flow_tls13.is_none()) {
+        return Err(invalid("不支持非空 VLESS addons"));
+    }
+    let mut addons = [0; 255];
+    io.read_exact(&mut addons[..length]).await?;
+    let flow = parse_addons(&addons[..length])?;
+    let command = io.read_u8().await?;
+    if !matches!(command, 1..=4) {
+        return Err(invalid("不支持的 VLESS 命令"));
+    }
+    let vision = match (user.flow, flow, command) {
+        (VlessFlow::None, VlessFlow::None, _) | (VlessFlow::Vision, VlessFlow::None, 2..=4) => None,
+        (VlessFlow::Vision, VlessFlow::Vision, 1 | 3..=4) if flow_tls13 == Some(true) => {
+            Some(supplied)
+        }
+        _ => return Err(invalid("VLESS flow、命令或 TLS 版本不匹配")),
+    };
+    let accepted = if command == 4 {
+        Accepted::Reverse {
+            user: user.name.clone(),
+            tag: user.reverse_tag.clone(),
+        }
+    } else if command == 3 {
+        Accepted::Mux {
+            user: user.name.clone(),
+        }
+    } else {
+        let target = read_target(io).await?;
+        Accepted::Single(Request {
+            command: if command == 1 {
+                Command::Connect
+            } else {
+                Command::UdpAssociate
+            },
+            target,
+            user: Some(user.name.clone()),
+        })
+    };
+    Ok(FlowAccepted { accepted, vision })
+}
+
 /// 基础入口只返回单一请求，无法表示 Mux；运行层应改用带 Mux 的入口。
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,

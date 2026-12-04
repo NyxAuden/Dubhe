@@ -17,13 +17,13 @@ ml-kem = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
-subtle = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+rcgen = { version = "=0.13.2", features = ["crypto", "pem", "ring"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 yasna = { workspace = true }

@@ -25,7 +25,9 @@ mod wire;
 pub(crate) use brutal::{Bandwidth, BrutalControl, BrutalFactory, FallbackCongestion};
 pub(crate) use client::{ClientPrepared, UdpKeepalive, UdpParts};
 pub(crate) use client_udp::{UdpSessionReceiver, UdpSessionSender};
-pub(crate) use masquerade::{Masquerade, ProxyBackend};
+#[cfg(feature = "fuzzing")]
+pub(crate) use masquerade::fuzz_h1 as fuzz_masquerade_h1;
+pub(crate) use masquerade::{MAX_MASQUERADE_UPSTREAM_CONCURRENCY, Masquerade, ProxyBackend};
 
 /// 把出站配置映射为 obfs 层；非法参数失败关闭。
 pub(crate) fn client_obfs(
@@ -270,6 +272,9 @@ pub(crate) async fn serve(
 
     let options = Arc::new(options);
     let permits = Arc::new(Semaphore::new(ctx.limits.max_connections));
+    let masquerade_permits = Arc::new(Semaphore::new(
+        (ctx.limits.max_connections / 4).clamp(1, 64),
+    ));
     let mut connections = JoinSet::new();
     loop {
         while let Some(result) = connections.try_join_next() {
@@ -294,9 +299,8 @@ pub(crate) async fn serve(
                 // 连接级参数，认证完成后写入实际 Brutal 速率。
                 let control = BrutalControl::new();
                 let server_config = if options.ignore_client_bandwidth {
-                    // 与上游一致：忽略客户端带宽时完全不启用 Brutal，
-                    // 保持 quinn 默认 Cubic 行为。
-                    Arc::new((*server).clone())
+                    // 与上游一致：忽略客户端带宽时完全不启用 Brutal，直接共享只读配置。
+                    Arc::clone(&server)
                 } else {
                     match brutal_server_config(&server, &options, &control) {
                         Ok(config) => config,
@@ -315,6 +319,7 @@ pub(crate) async fn serve(
                 let connection_ctx = ctx.clone();
                 let connection_stop = stop.clone();
                 let connection_force = force.clone();
+                let connection_masq = masquerade_permits.clone();
                 let tracker = ctx.children.clone();
                 connections.spawn(tracker.track_future(async move {
                     let _permit = permit;
@@ -324,6 +329,7 @@ pub(crate) async fn serve(
                         control,
                         connection_options,
                         connection_ctx,
+                        connection_masq,
                         connection_stop,
                         connection_force,
                     )
@@ -340,15 +346,20 @@ pub(crate) async fn serve(
         }
     }
 
-    endpoint.close(VarInt::from_u32(0), b"shutdown");
-    if force.is_cancelled() {
-        connections.abort_all();
+    if !force.is_cancelled() {
+        let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = timeout(shutdown, async {
+                while connections.join_next().await.is_some() {}
+            }) => {}
+        }
     }
-    let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
-    let _ = timeout(shutdown, async {
-        while connections.join_next().await.is_some() {}
-    })
-    .await;
+    endpoint.close(VarInt::from_u32(0), b"shutdown");
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
 }
 
@@ -411,12 +422,14 @@ enum AuthOutcome {
 type H3Connection = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
 type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     incoming: quinn::Incoming,
     server_config: Arc<quinn::ServerConfig>,
     control: Arc<BrutalControl>,
     options: Arc<Options>,
     ctx: Arc<Context>,
+    masquerade_permits: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -454,6 +467,11 @@ async fn handle_connection(
                 connection.close(VarInt::from_u32(0), b"");
                 return Ok(());
             };
+            // 为未认证伪装连接设立独立并发上限，防止打满合法用户的 max_connections 槽位。
+            let Ok(_masq_permit) = masquerade_permits.try_acquire_owned() else {
+                connection.close(VarInt::from_u32(0), b"");
+                return Ok(());
+            };
             let result =
                 masquerade::serve_masquerade_connection(h3, handler, ctx, stop, force).await;
             connection.close(VarInt::from_u32(0), b"");
@@ -480,10 +498,12 @@ async fn authenticate(
     control: &BrutalControl,
     ctx: &Arc<Context>,
 ) -> io::Result<AuthOutcome> {
-    let mut h3_connection: H3Connection =
-        h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
-            .await
-            .map_err(|_| invalid("HTTP/3 初始化失败"))?;
+    let mut h3_builder = h3::server::builder();
+    h3_builder.max_field_section_size(16 * 1024);
+    let mut h3_connection: H3Connection = h3_builder
+        .build(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .map_err(|_| invalid("HTTP/3 初始化失败"))?;
     let accepted = h3_connection
         .accept()
         .await
@@ -871,6 +891,7 @@ async fn udp_session(
     let activity: Activity = Arc::new(Mutex::new(Instant::now()));
     let packet_id = Arc::new(AtomicU16::new(0));
     let mut mappings: HashMap<Target, UdpMapping> = HashMap::new();
+    let mut route_cache: HashMap<Target, (crate::route::Selected, Instant)> = HashMap::new();
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         // 映射读取任务通常随会话结束；这里回收异常退出的句柄。
@@ -893,6 +914,7 @@ async fn udp_session(
                 };
                 if forward_to(
                     &mut mappings,
+                    &mut route_cache,
                     &mut tasks,
                     &connection,
                     &ctx,
@@ -940,6 +962,7 @@ impl UdpMapping {
 #[allow(clippy::too_many_arguments)]
 async fn forward_to(
     mappings: &mut HashMap<Target, UdpMapping>,
+    route_cache: &mut HashMap<Target, (crate::route::Selected, Instant)>,
     tasks: &mut JoinSet<()>,
     connection: &Connection,
     ctx: &Arc<Context>,
@@ -950,10 +973,22 @@ async fn forward_to(
     activity: &Activity,
     packet: QueuedPacket,
 ) -> io::Result<()> {
-    // 先选路。`udp_selected` 会拒绝 reject 规则、HTTP 出站与链式出站；
-    // 选到代理时走共享 UDP 关联（与 SOCKS5/VLESS 等路径同一套实现），
-    // 否则保持原有的直连快路径。
-    let selected = ctx.udp_selected(tag, &packet.target).await?;
+    // 短周期路由缓存（1 秒），避免高包率 UDP 逐包重跑全表选路，同时及时感知路由/urltest 变化。
+    let now = Instant::now();
+    let selected = if let Some((cached, cached_at)) = route_cache.get(&packet.target)
+        && now.duration_since(*cached_at) < Duration::from_secs(1)
+    {
+        cached.clone()
+    } else {
+        let selected = ctx.udp_selected(tag, &packet.target).await?;
+        if route_cache.len() >= ctx.limits.max_udp_targets.max(64) {
+            route_cache.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+        }
+        if route_cache.len() < ctx.limits.max_udp_targets.max(64) {
+            route_cache.insert(packet.target.clone(), (selected.clone(), now));
+        }
+        selected
+    };
     let proxied = selected.udp_proxied()?;
     let payload_limit = ctx.limits.max_udp_payload.min(wire::MAX_UDP_PAYLOAD);
     if packet.payload.len() > payload_limit {
@@ -977,12 +1012,12 @@ async fn forward_to(
             if mappings.len() >= ctx.limits.max_udp_targets {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP 目标上限"));
             }
-            // 回程要把目标地址写回 QUIC 报头，因此提前取出。
+            // 回程要把目标地址写回 QUIC 报头，提前格式化一次避免逐包堆分配。
             let target_host = match &packet.target.host {
                 crate::session::Host::Ip(ip) => ip.to_string(),
                 crate::session::Host::Domain(domain) => domain.clone(),
             };
-            let target_port = packet.target.port;
+            let destination = wire::format_host_port(&target_host, packet.target.port);
             let (tx, mut rx) = mpsc::channel::<crate::udp::QueuedUplink>(64);
             let outlet =
                 crate::udp::RoutedUdp::new(ctx.clone(), tag.to_owned(), packet.target.clone())
@@ -1010,10 +1045,6 @@ async fn forward_to(
                             let Ok(datagram) = datagram else { break };
                             let length = datagram.payload.len();
                             let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
-                            let destination = wire::format_host_port(
-                                &target_host,
-                                target_port,
-                            );
                             let fragments = match wire::fragment_udp_message(
                                 session_id,
                                 id,
@@ -1095,6 +1126,7 @@ async fn forward_to(
         let reader_activity = activity.clone();
         let reader_packet_id = packet_id.clone();
         let tracker = ctx.children.clone();
+        let destination = wire::format_host_port(&address.ip().to_string(), address.port());
         let reader = tasks.spawn(tracker.track_future(async move {
             let mut buffer = vec![0u8; wire::MAX_UDP_PAYLOAD];
             loop {
@@ -1107,7 +1139,6 @@ async fn forward_to(
                     reader_ctx.stats.drop_packet();
                     continue;
                 }
-                let destination = wire::format_host_port(&address.ip().to_string(), address.port());
                 let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
                 let fragments = match wire::fragment_udp_message(
                     session_id,

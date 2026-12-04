@@ -109,7 +109,8 @@ REALITY 出站是本批新增的增量能力，不计入上面服务端变更的
   "tag": "up",
   "endpoint": "server.example:443",
   "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
-  "reality": {
+  "security": {
+    "type": "reality",
     "public_key": "服务端32字节X25519公钥的base64",
     "short_id": "8172635445362718",
     "server_name": "www.example.com",

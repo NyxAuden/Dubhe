@@ -10,7 +10,6 @@ description = "External GeoIP, GeoSite, MMDB, and sing-box rule-set matcher for 
 [dependencies]
 dubhe-core = { workspace = true }
 anyhow = { workspace = true }
-ipnet = { workspace = true }
 maxminddb = { workspace = true }
 prost = { workspace = true }
 regex = { workspace = true }

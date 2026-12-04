@@ -187,12 +187,6 @@ impl ClientInner {
                 "反向隧道已关闭",
             ));
         }
-        if self.session_count() >= MAX_SESSIONS {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "反向隧道会话已满",
-            ));
-        }
         let sessions = self
             .sessions
             .lock()
@@ -201,10 +195,10 @@ impl ClientInner {
             .udp_sessions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if udp.len() >= MAX_SESSIONS {
+        if sessions.len() + udp.len() >= MAX_SESSIONS {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "反向隧道 UDP 会话已满",
+                "反向隧道会话已满",
             ));
         }
         let mut id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -289,21 +283,6 @@ impl Registry {
                 "反向 portal 不存在",
             ));
         };
-        {
-            let mut clients = portal
-                .clients
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            // 只按 strong_count 清理会漏掉已关闭的载体：`close()` 之后仍有
-            // 本地会话持有 Arc，载体因此在 MAX_CARRIERS 名额里继续占位。
-            clients.retain(|client| client.upgrade().is_some_and(|client| !client.is_closed()));
-            if clients.len() >= MAX_CARRIERS {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "反向隧道数量已满",
-                ));
-            }
-        }
         let (mut read, mut write) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
         let inner = Arc::new(ClientInner {
@@ -316,6 +295,21 @@ impl Registry {
             closed: StdMutex::new(false),
             closed_notify: Notify::new(),
         });
+        {
+            // 检查与占位必须在派生读写任务前在同一把锁里完成，避免超限时泄漏后台任务。
+            let mut clients = portal
+                .clients
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            clients.retain(|client| client.upgrade().is_some_and(|client| !client.is_closed()));
+            if clients.len() >= MAX_CARRIERS {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "反向隧道数量已满",
+                ));
+            }
+            clients.push(Arc::downgrade(&inner));
+        }
 
         let writer_inner = inner.clone();
         let tracker = ctx.children.clone();
@@ -374,24 +368,6 @@ impl Registry {
             reader_inner.close();
         }));
 
-        {
-            // 检查与占位必须在同一把锁里：分开做时并发握手会同时通过检查，
-            // 实际载体数可能超过 MAX_CARRIERS。
-            let mut clients = portal
-                .clients
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            // 只按 strong_count 清理会漏掉已关闭的载体：`close()` 之后仍有
-            // 本地会话持有 Arc，载体因此在 MAX_CARRIERS 名额里继续占位。
-            clients.retain(|client| client.upgrade().is_some_and(|client| !client.is_closed()));
-            if clients.len() >= MAX_CARRIERS {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "反向隧道数量已满",
-                ));
-            }
-            clients.push(Arc::downgrade(&inner));
-        }
         spawn_heartbeat(inner.clone(), ctx);
         Ok(())
     }

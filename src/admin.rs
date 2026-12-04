@@ -74,7 +74,17 @@ pub(crate) async fn serve(
             }
         }
     }
+    if !force.is_cancelled() {
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while tasks.join_next().await.is_some() {}
+            }) => {}
+        }
+    }
     tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -416,16 +426,13 @@ fn parse_bearer(value: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-/// 定长比较，避免按字节提前返回泄露 token 前缀。
+/// 常量时间比较：先对两侧做 SHA-256 摘要再用 `subtle::ConstantTimeEq` 比较，避免泄露长度或前缀。
 fn secure_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
-    }
-    difference == 0
+    use aws_lc_rs::digest::{SHA256, digest};
+    use subtle::ConstantTimeEq as _;
+    let left_hash = digest(&SHA256, left);
+    let right_hash = digest(&SHA256, right);
+    bool::from(left_hash.as_ref().ct_eq(right_hash.as_ref()))
 }
 
 async fn respond(

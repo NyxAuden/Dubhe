@@ -74,6 +74,10 @@ pub enum Transport {
         path: String,
         host: Option<String>,
         mode: String,
+        h3: bool,
+        headers: std::collections::BTreeMap<String, String>,
+        extra: Option<Value>,
+        non_default_placements: bool,
     },
     /// mKCP 自带加密层，没有 TLS/REALITY。
     /// 只有裸 KCP（`security: none` + 无 seed + 无 header）与 Xray 互通；
@@ -98,6 +102,7 @@ pub enum Credential {
     Uuid {
         uuid: String,
         flow: Option<String>,
+        packet_encoding: Option<String>,
     },
     Password {
         password: String,
@@ -326,11 +331,7 @@ fn export_transport(transport: Option<&crate::config::InboundTransport>) -> Tran
             path: grpc.path.clone(),
             multi: grpc.multi_path.is_some(),
         },
-        Some(crate::config::InboundTransport::Xhttp(xhttp)) => Transport::Xhttp {
-            path: xhttp.path.clone(),
-            host: xhttp.host.clone(),
-            mode: xhttp_mode(xhttp.mode).to_owned(),
-        },
+        Some(crate::config::InboundTransport::Xhttp(xhttp)) => export_xhttp_transport(xhttp),
         Some(crate::config::InboundTransport::HttpUpgrade(upgrade)) => Transport::HttpUpgrade {
             path: upgrade.path.clone(),
             host: upgrade.host.clone(),
@@ -341,6 +342,75 @@ fn export_transport(transport: Option<&crate::config::InboundTransport>) -> Tran
             host: http.host.first().cloned(),
         },
         Some(crate::config::InboundTransport::Quic(_)) => Transport::Quic,
+    }
+}
+
+fn export_xhttp_transport(xhttp: &crate::config::Xhttp) -> Transport {
+    let mut extra = Map::new();
+    let mut non_default_placements = false;
+    if !xhttp.headers.is_empty() {
+        extra.insert("headers".into(), json!(xhttp.headers));
+    }
+    if xhttp.no_sse_header {
+        extra.insert("noSSEHeader".into(), json!(true));
+    }
+    if let Some(padding) = xhttp.x_padding {
+        extra.insert(
+            "xPaddingBytes".into(),
+            json!(format!("{}-{}", padding.from, padding.to)),
+        );
+    }
+    if xhttp.x_padding_obfs_mode {
+        non_default_placements = true;
+        extra.insert("xPaddingObfsMode".into(), json!(true));
+    }
+    if xhttp.x_padding_key != "x_padding" {
+        non_default_placements = true;
+        extra.insert("xPaddingKey".into(), json!(xhttp.x_padding_key));
+    }
+    if xhttp.x_padding_header != "X-Padding" {
+        non_default_placements = true;
+        extra.insert("xPaddingHeader".into(), json!(xhttp.x_padding_header));
+    }
+    if xhttp.x_padding_placement != "queryInHeader" {
+        non_default_placements = true;
+        extra.insert("xPaddingPlacement".into(), json!(xhttp.x_padding_placement));
+    }
+    if xhttp.session_id_placement != "path" {
+        non_default_placements = true;
+        extra.insert("sessionPlacement".into(), json!(xhttp.session_id_placement));
+    }
+    if let Some(key) = &xhttp.session_id_key {
+        non_default_placements = true;
+        extra.insert("sessionKey".into(), json!(key));
+    }
+    if xhttp.seq_placement != "path" {
+        non_default_placements = true;
+        extra.insert("seqPlacement".into(), json!(xhttp.seq_placement));
+    }
+    if let Some(key) = &xhttp.seq_key {
+        non_default_placements = true;
+        extra.insert("seqKey".into(), json!(key));
+    }
+    if xhttp.uplink_data_placement != "body" {
+        non_default_placements = true;
+        extra.insert(
+            "uplinkDataPlacement".into(),
+            json!(xhttp.uplink_data_placement),
+        );
+    }
+    if let Some(key) = &xhttp.uplink_data_key {
+        non_default_placements = true;
+        extra.insert("uplinkDataKey".into(), json!(key));
+    }
+    Transport::Xhttp {
+        path: xhttp.path.clone(),
+        host: xhttp.host.clone(),
+        mode: xhttp_mode(xhttp.mode).to_owned(),
+        h3: xhttp.h3,
+        headers: xhttp.headers.clone(),
+        extra: (!extra.is_empty()).then_some(Value::Object(extra)),
+        non_default_placements,
     }
 }
 
@@ -393,6 +463,7 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
                 Credential::Uuid {
                     uuid: user.uuid.clone(),
                     flow: user_flow,
+                    packet_encoding: None,
                 },
                 vless_encryption,
             )
@@ -410,6 +481,13 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             } else {
                 export_security(inbound.security.as_ref())?
             };
+            let packet_encoding = if vmess.packetaddr && !vmess.xudp {
+                Some("packetaddr".to_owned())
+            } else if vmess.xudp {
+                Some("xudp".to_owned())
+            } else {
+                None
+            };
             base(
                 Protocol::Vmess,
                 security,
@@ -417,6 +495,7 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
                 Credential::Uuid {
                     uuid: user.uuid.clone(),
                     flow: None,
+                    packet_encoding,
                 },
                 None,
             )

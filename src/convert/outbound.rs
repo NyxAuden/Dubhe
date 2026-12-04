@@ -76,8 +76,39 @@ pub(super) fn convert_outbound(
                 "uuid".into(),
                 json!(string(user, "id").ok_or_else(|| anyhow!("outbounds[{index}] 缺少 id"))?),
             );
-            if let Some(security) = user.get("security").and_then(Value::as_u64) {
-                out.insert("cipher".into(), json!(security));
+            if let Some(security_val) = user.get("security") {
+                if let Some(num) = security_val.as_u64() {
+                    anyhow::ensure!(
+                        matches!(num, 3 | 4),
+                        "outbounds[{index}] VMess security 仅支持 3(aes-128-gcm) 或 4(chacha20-poly1305)"
+                    );
+                    out.insert("cipher".into(), json!(num));
+                } else if let Some(text) = security_val.as_str() {
+                    let cipher = match text.to_ascii_lowercase().as_str() {
+                        "auto" | "aes-128-gcm" => 3u8,
+                        "chacha20-poly1305" => 4u8,
+                        other => bail!(
+                            "outbounds[{index}] VMess security={other} 不受支持（仅允许 AEAD aes-128-gcm/chacha20-poly1305/auto）"
+                        ),
+                    };
+                    out.insert("cipher".into(), json!(cipher));
+                }
+            }
+            if let Some(encoding) = user
+                .get("packetEncoding")
+                .or_else(|| settings.get("packetEncoding"))
+                .and_then(Value::as_str)
+            {
+                match encoding.to_ascii_lowercase().as_str() {
+                    "packet" | "packetaddr" => {
+                        out.insert("packet_encoding".into(), json!("packetaddr"));
+                    }
+                    "xudp" => {
+                        out.insert("packet_encoding".into(), json!("xudp"));
+                    }
+                    "" | "none" => {}
+                    other => bail!("outbounds[{index}] 不支持的 VMess packetEncoding={other}"),
+                }
             }
             apply_outbound_security(stream, &mut out, index, ca_file, report)?;
             apply_outbound_transport(stream, &mut out, index, ca_file, report)?;
@@ -404,6 +435,12 @@ pub(super) fn apply_outbound_transport(
                 .and_then(|s| s.get("extra"))
                 .and_then(|extra| extra.get("downloadSettings"))
             {
+                if let Some(net) = download.get("network").and_then(Value::as_str) {
+                    anyhow::ensure!(
+                        net.eq_ignore_ascii_case("xhttp") || net.eq_ignore_ascii_case("splithttp"),
+                        "outbounds[{index}] XHTTP downloadSettings 仅支持 xhttp 传输，不支持 network={net}"
+                    );
+                }
                 let mut dl_map = Map::new();
                 if let (Some(addr), Some(port)) = (
                     download.get("address").and_then(Value::as_str),
@@ -424,6 +461,32 @@ pub(super) fn apply_outbound_transport(
                 if let Some(dl_host) = dl_xhttp.and_then(|s| s.get("host")).and_then(Value::as_str)
                 {
                     dl_map.insert("host".into(), json!(dl_host));
+                }
+                if let Some(dl_headers) = dl_xhttp
+                    .and_then(|s| s.get("headers"))
+                    .and_then(Value::as_object)
+                    && !dl_headers.is_empty()
+                {
+                    dl_map.insert("headers".into(), Value::Object(dl_headers.clone()));
+                }
+                if let Some(padding_val) = dl_xhttp.and_then(|s| s.get("xPaddingBytes")) {
+                    let parsed_pad = if let Some(n) = padding_val.as_u64() {
+                        Some((n, n))
+                    } else if let Some(s) = padding_val.as_str() {
+                        if let Some((a, b)) = s.split_once('-') {
+                            a.trim()
+                                .parse::<u64>()
+                                .ok()
+                                .zip(b.trim().parse::<u64>().ok())
+                        } else {
+                            s.trim().parse::<u64>().ok().map(|n| (n, n))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((from, to)) = parsed_pad {
+                        dl_map.insert("x_padding".into(), json!({"from": from, "to": to}));
+                    }
                 }
                 if let Some(alpn) = download
                     .get("tlsSettings")

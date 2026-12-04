@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "inbounds": [
+    {
+      "type": "socks5",
+      "tag": "local",
+      "listen": "127.0.0.1:1080"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vmess",
+      "tag": "vmess-xudp",
+      "endpoint": "203.0.113.10:443",
+      "uuid": "REPLACE_WITH_A_RANDOM_VMESS_UUID",
+      "cipher": 3,
+      "packet_encoding": "xudp",
+      "security": {
+        "type": "tls",
+        "ca_file": "/absolute/path/to/trusted-ca.pem",
+        "server_name": "vmess.example.com"
+      }
+    },
+    {
+      "type": "vmess",
+      "tag": "vmess-packetaddr",
+      "endpoint": "203.0.113.11:443",
+      "uuid": "REPLACE_WITH_A_RANDOM_VMESS_UUID",
+      "cipher": 3,
+      "packet_encoding": "packetaddr",
+      "security": {
+        "type": "tls",
+        "ca_file": "/absolute/path/to/trusted-ca.pem",
+        "server_name": "vmess.example.com"
+      }
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
+  ],
+  "route": {
+    "default": "vmess-xudp"
+  }
+}

@@ -14,7 +14,7 @@
 //! - `mmdb:` **不展开**：`maxminddb` 虽然提供 `networks()` 遍历接口，
 //!   但全库展开在启动时更慢、占用更大；本项目选择运行期按 IP 查询。
 
-use std::{collections::HashMap, net::IpAddr, path::Path};
+use std::{collections::HashMap, net::IpAddr, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -116,6 +116,44 @@ struct RuleSetData {
     ips: Vec<Cidr>,
 }
 
+/// 运行期可独立持有的 MaxMind 国家库句柄；路由器编译完规则后只需保留此句柄，
+/// 无需把整份原始 `GeoData` 词表常驻内存。
+pub struct Mmdb(maxminddb::Reader<Vec<u8>>);
+
+impl std::fmt::Debug for Mmdb {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Mmdb").finish_non_exhaustive()
+    }
+}
+
+impl Mmdb {
+    /// 单次查询 IP 的 ISO 国家码，并用借用字符串判断是否存在于目标集合中（零 `String` 分配）。
+    pub fn matches_any(&self, ip: IpAddr, codes: &[Box<str>]) -> bool {
+        if codes.is_empty() {
+            return false;
+        }
+        let iso = self
+            .0
+            .lookup(ip)
+            .ok()
+            .and_then(|result| result.decode::<MmdbCountryRef<'_>>().ok().flatten())
+            .and_then(|record| record.country)
+            .and_then(|country| country.iso_code);
+        iso.is_some_and(|found| codes.iter().any(|code| found.eq_ignore_ascii_case(code)))
+    }
+
+    pub fn matches_code(&self, code: &str, ip: IpAddr) -> bool {
+        let iso = self
+            .0
+            .lookup(ip)
+            .ok()
+            .and_then(|result| result.decode::<MmdbCountryRef<'_>>().ok().flatten())
+            .and_then(|record| record.country)
+            .and_then(|country| country.iso_code);
+        iso.is_some_and(|found| found.eq_ignore_ascii_case(code))
+    }
+}
+
 /// 一个地理数据集：已解析的域名与 CIDR。
 #[derive(Default)]
 pub struct GeoData {
@@ -128,7 +166,7 @@ pub struct GeoData {
     ///
     /// `maxminddb` 提供 `networks()` 可以遍历网段，但本项目**选择**运行期
     /// 按 IP 查询：全库展开在启动时更慢、占用更大，而单次查询本身很便宜。
-    mmdb: Option<maxminddb::Reader<Vec<u8>>>,
+    mmdb: Option<Arc<Mmdb>>,
 }
 
 impl std::fmt::Debug for GeoData {
@@ -144,32 +182,28 @@ impl std::fmt::Debug for GeoData {
 }
 
 impl GeoData {
+    /// 获取可共享的 MMDB 句柄；调用方在展开完 geosite/geoip 后即可释放 `GeoData`。
+    pub fn mmdb(&self) -> Option<Arc<Mmdb>> {
+        self.mmdb.clone()
+    }
+
     /// 按国家码（不区分大小写）匹配 IP；没有加载 mmdb 时返回 `None`。
     pub fn mmdb_matches(&self, code: &str, ip: IpAddr) -> Option<bool> {
         let reader = self.mmdb.as_ref()?;
-        // MaxMind 的 GeoLite2-Country 结构：country.iso_code。
-        // 查不到（地址不在库内）时 `decode` 返回 None，按不匹配处理。
-        let iso = reader
-            .lookup(ip)
-            .ok()
-            .and_then(|result| result.decode::<MmdbCountry>().ok().flatten())
-            .and_then(|record| record.country)
-            .and_then(|country| country.iso_code)
-            .unwrap_or_default();
-        Some(iso.eq_ignore_ascii_case(code))
+        Some(reader.matches_code(code, ip))
     }
 }
 
 #[derive(serde::Deserialize)]
-struct MmdbCountry {
-    #[serde(default)]
-    country: Option<MmdbCountryInner>,
+struct MmdbCountryRef<'a> {
+    #[serde(default, borrow)]
+    country: Option<MmdbCountryInnerRef<'a>>,
 }
 
 #[derive(serde::Deserialize)]
-struct MmdbCountryInner {
-    #[serde(default)]
-    iso_code: Option<String>,
+struct MmdbCountryInnerRef<'a> {
+    #[serde(default, borrow)]
+    iso_code: Option<&'a str>,
 }
 
 impl GeoData {
@@ -305,10 +339,10 @@ pub fn load(config: &GeoConfig) -> Result<GeoData> {
     if let Some(path) = &config.mmdb {
         // 用同一份字节构造，避免 `open_readfile` 再读一遍。
         let bytes = budget.read(path)?;
-        data.mmdb = Some(
+        data.mmdb = Some(Arc::new(Mmdb(
             maxminddb::Reader::from_source(bytes)
                 .with_context(|| format!("解析 mmdb 失败: {}", path.display()))?,
-        );
+        )));
     }
     for source in &config.rule_sets {
         let tag = source.tag.trim();

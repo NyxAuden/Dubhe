@@ -40,7 +40,7 @@
 
 - 全局 `limits.max_grpc_streams` 默认256，每连接 `max_grpc_streams_per_connection` 默认16（1..128）；后者同时作为H2 `MAX_CONCURRENT_STREAMS` 通告值。
 - `grpc_streams` 计量已准入、尚未真正回收的RPC；`connections` 仍按物理TCP计一次。
-- 每连接接收/发送窗口65535、最大帧16384、HPACK表4096、头列表8192、每流发送阈值65536。出站可把流的初始窗口调大，但不改变连接级窗口与动态BDP策略。
+- 每流初始接收窗口 1 MiB、每连接接收窗口 4 MiB、最大帧 16384、HPACK 表 4096、头列表 8192、每流发送阈值 65536。出站可把流的初始窗口调大，但不改变连接级窗口与动态 BDP 策略。
 - 出站配置新增 `authority`、`user_agent`、`idle_timeout`、`health_check_timeout`、`permit_without_stream`、`initial_windows_size`；仅允许用于 `grpc`，非法值在配置校验阶段拒绝。入站配置不新增keepalive字段，官方Xray服务端 `idle_timeout`/`health_check_timeout` 的keepalive行为未实现。
 - 结构护栏：9字节帧头、头块≤16384字节且≤8帧、控制帧每秒≤256、每driver poll最多32帧头/65536原始字节。
 - 绝对期限：TLS/preface/首SETTINGS与ACK共享 `handshake_timeout_ms`；首HEADERS起点到完整认证共享同一期限；活动连接的任何不完整帧头/头块另受独立绝对计时器约束。

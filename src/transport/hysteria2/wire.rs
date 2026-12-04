@@ -304,11 +304,11 @@ pub(crate) fn match_password_index(candidate: &[u8], expected: &[[u8; 32]]) -> O
     let mut matched = 0u8;
     let mut index = 0usize;
     for (position, digest) in expected.iter().enumerate() {
-        let hit = candidate.ct_eq(digest);
-        if bool::from(hit) && matched == 0 {
-            index = position;
-        }
-        matched |= hit.unwrap_u8();
+        let hit = candidate.ct_eq(digest).unwrap_u8();
+        let take = (hit & (matched ^ 1)) as usize;
+        let mask = 0usize.wrapping_sub(take);
+        index = (index & !mask) | (position & mask);
+        matched |= hit;
     }
     (matched == 1).then_some(index)
 }

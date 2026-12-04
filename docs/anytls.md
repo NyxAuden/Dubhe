@@ -18,7 +18,7 @@ PSH；随后按 AnyTLS 帧收发。
 - 本地 FIN 关闭整条逻辑流，排空已接受写后只发送一次；peer FIN 不回送，已排队下行可读完再 EOF。若 peer FIN 到达时仍有未实际 flush 的已接受写或未确认屏障，`shutdown` 明确返回错误，不能把对端关闭当成发送完成。不是 TCP 半关闭，不承诺发 FIN 后仍可继续对端业务。非空 SYNACK 错误只终止相应 ID，非空 Alert/认证/传输/截断使整个会话失败；合法心跳/拒绝控制回复在有期限的有限队列中等待，暂满不立即关闭其它 ID。对端文本不作为业务或日志回显。
 - 已获 ServerSettings v2 的会话，从第二次开流开始使用上游3秒看门狗，下一完整帧头到达即解除，不错误等待其全部 payload；失败不自动重放业务。
 - 池参数可省略，默认检查/超时均30秒、最少保留0项；可选 `anytls` 对象见下表。最多64缓存项、每会话64流、每流4块读队列、64项写队列，慢流按上游施加背压。热替换退休旧池、关闭空闲项但保留旧活流；最终停机取消所有池任务并等待 socket 真实回收。
-- 无原生 UDP 帧与 fallback；目标为 `sp.udp-over-tcp.arpa` / `sp.v2.udp-over-tcp.arpa` 时按协议层 UoT（v1/v2）处理，其余 UDP 目标失败关闭；出站 UDP 固定使用 UoT v2；
+- 无原生 UDP 帧；支持可选 `fallbacks` 与 `idle_session_timeout_ms`；目标为 `sp.udp-over-tcp.arpa` / `sp.v2.udp-over-tcp.arpa` 时按协议层 UoT（v1/v2）处理，其余 UDP 目标失败关闭；出站 UDP 固定使用 UoT v2；
 - 本机 `tests/outbound_protocols.rs` 与 `tests/anytls_pool.rs` 覆盖生产路径，独立对端另核前导/ID/控制帧；完整验证状态见[池开发记录](anytls-pool-development.md)，不等同官方客户端验收。
 
 | 出站 `anytls` 字段 | 默认 | 说明 |
@@ -118,8 +118,7 @@ AnyTLS 是**必须使用真实 TLS** 的独立入口，不与其他传输组合�
 - 每会话并发流：64（`MAX_STREAMS`）；超限回 FIN。
 - 每流排队帧：4（`STREAM_BUFFER`）；达到上限时暂停读取整个会话，形成背压。
 - TCP 每流只有上行经过 64 KiB 字节缓冲；下行在会话队列有空位时直接编码 PSH。UoT 仍使用每方向最多 64 KiB 的双工桥（`BRIDGE_BUFFER`）。
-- 会话下行队列：64 项，控制帧、PSH 和 flush 屏障共享；下行 PSH 每帧最多 16 KiB。TCP 流的 flush 在会话 writer 写完此前所有帧且底层 TLS flush 成功后才确认。
-- 单个 PSH 负载上限：65,535 字节（帧头长度字段决定）。
+- **会话下行队列**：64 项，控制帧、PSH 和 flush 屏障共享；单个 PSH 负载上限 65,535 字节（帧头 `u16` 长度字段决定）。TCP 流的 flush 在会话 writer 写完此前所有帧且底层 TLS flush 成功后才确认。
 - TLS 握手与认证前导共用 `limits.handshake_timeout_ms`。
 - 连接与并发握手分别受 `limits.max_connections`、`limits.max_handshakes` 约束。
 - 当前没有单次控制帧写超时；停机依赖运行器的 `shutdown_timeout_ms` 与 force 取消。
@@ -128,8 +127,7 @@ AnyTLS 是**必须使用真实 TLS** 的独立入口，不与其他传输组合�
 
 - **无原生 UDP**：AnyTLS 本身没有 UDP 帧；本入口只做 TCP CONNECT 语义，不实现 SOCKS5 UDP ASSOCIATE。兼容基于流的 UoT：目标为 `sp.udp-over-tcp.arpa`（v1）或 `sp.v2.udp-over-tcp.arpa`（v2）时进入共享 `udp::uot`，与 VLESS/VMess/Shadowsocks 的 UoT 共用预算与超时。
 - **方案输入有公开安全上限**：原文≤65535字节、握手区间上界≤65535，单生成区间≤256KiB、每包最多128项/总有效项≤4096，单包最坏填充含Waste头≤1MiB。超界本地配置拒绝、远端更新保留旧值；不宣称所有上游无界输入都可用，详见[开发记录](anytls-padding-development.md)。
-- **无 fallback**：认证失败或前导无效时直接关闭；配置没有 `fallbacks` 字段，声明该字段会被拒绝。
-- **无服务端心跳发起**：仅被动应答 `HeartRequest`；不维护额外空闲超时。
+- **可选 `fallbacks` 与 `idle_session_timeout_ms`**：未配置 `fallbacks` 时认证失败直接关闭连接；配置后将认证失败流透明回落到匹配后端（见 `examples/anytls-fallback.json`）。配置 `idle_session_timeout_ms` 后服务端在会话无活跃子流超时时主动回收，不主动发送 `HeartRequest`（仅被动应答客户端心跳）。
 - **不使用客户端元数据**：Settings 中的 `client=` 仅被解析时忽略，不进入日志或路由。
 - 不提供显式 ALPN 绑定、会话迁移、跨连接复用或 UDP 扩展。
 - 官方上游客户端全矩阵、Linux x86_64/Windows 与可发布 release 验收均未执行；Mihomo v1.19.33 与 sing-box v1.14.4 客户端 TCP + UoT v2 UDP 的有限本机互通已通过。

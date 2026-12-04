@@ -60,6 +60,39 @@ jobs:
       - name: Release build
         run: cargo build --locked --release --bin dubhe
 
+  feature-matrix:
+    name: feature-matrix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: feature-matrix-${{ hashFiles('Cargo.lock') }}
+      - name: Install lint components
+        run: rustup component add clippy
+      - name: Check --no-default-features
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Check --features standard
+        run: cargo clippy --locked --no-default-features --features standard --all-targets -- -D warnings
+      - name: Check --features fuzzing
+        run: cargo clippy --locked --no-default-features --features fuzzing --all-targets -- -D warnings
+      - name: Test standalone workspace crates
+        run: cargo test --locked -p dubhe-core -p dubhe-geo -p dubhe-mux -p dubhe-tls
+
+  latest-stable:
+    name: latest-stable
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install latest stable toolchain
+        run: rustup toolchain install stable --component clippy
+      - name: Clippy on latest stable
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+
   supply-chain:
     name: supply-chain
     runs-on: ubuntu-24.04
@@ -158,8 +191,12 @@ jobs:
           cargo +nightly install cargo-fuzz --locked
       - name: Smoke fuzz public parsers
         working-directory: fuzz
+        shell: bash
         run: |
-          for target in config vision socks5_datagram http_authority address_read xudp_read vless_datagram trojan_datagram xhttp_head xhttp_uplink grpc_payload vmess_header snell_request snell_udp tuic_wire; do
+          set -euo pipefail
+          for f in fuzz_targets/*.rs; do
+            target="$(basename "$f" .rs)"
+            echo "=== fuzz: ${target} ==="
             cargo +nightly fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=2048
           done
 
@@ -196,6 +233,15 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --test reference_clients -- --ignored --test-threads=1 2>&1 | tee interop.log
+      - name: Verify exported client configs against pinned binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin dubhe
+          export_dir="$(mktemp -d)"
+          trap 'rm -rf "$export_dir"' EXIT
+          ./target/debug/dubhe export -c examples/shadowsocks-2017.json --host 127.0.0.1 -o "$export_dir"
+          python3 -I tools/verify_export.py "$export_dir"
       - name: Upload interop log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -35,12 +35,23 @@ pub struct Entry {
     pub download: u64,
 }
 
-#[derive(Default)]
+const SHARDS: usize = 64;
+
 pub struct Registry {
     next: AtomicU64,
     /// 只持弱引用：`Upstream` 是唯一生命周期所有者，丢弃时触发注销。
     /// 若这里持 `Arc`，注册表自身会让强计数永不归零，条目永远无法移除。
-    entries: Mutex<HashMap<u64, Weak<Connection>>>,
+    /// 按连接 ID 分 64 个分片，降低高并发建连/断连时的单锁争用。
+    entries: [Mutex<HashMap<u64, Weak<Connection>>>; SHARDS],
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            entries: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl Registry {
@@ -77,7 +88,7 @@ impl Registry {
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
         });
-        self.lock().insert(id, Arc::downgrade(&connection));
+        self.shard(id).insert(id, Arc::downgrade(&connection));
         connection
     }
 
@@ -85,10 +96,13 @@ impl Registry {
         // 锁内只收集强引用，读元数据与排序都在锁外：如果连接恰好在快照期间
         // 结束，最后一个 `Arc` 会在锁内析构并触发 `Drop → registry.remove()`，
         // 那是同一把非重入锁——管理请求会把自己锁死。
-        let connections: Vec<Arc<Connection>> = {
-            let entries = self.lock();
-            entries.values().filter_map(Weak::upgrade).collect()
-        };
+        let mut connections: Vec<Arc<Connection>> = Vec::new();
+        for shard in &self.entries {
+            let entries = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            connections.extend(entries.values().filter_map(Weak::upgrade));
+        }
         let mut snapshot: Vec<Entry> = connections
             .iter()
             .map(|connection| {
@@ -104,7 +118,7 @@ impl Registry {
 
     /// 请求关闭单条连接；返回是否命中。
     pub fn close(&self, id: u64) -> bool {
-        let connection = self.lock().get(&id).and_then(Weak::upgrade);
+        let connection = self.shard(id).get(&id).and_then(Weak::upgrade);
         match connection {
             Some(connection) => {
                 connection.cancel();
@@ -116,7 +130,13 @@ impl Registry {
 
     /// 请求关闭全部连接；返回请求关闭的数量。
     pub fn close_all(&self) -> usize {
-        let connections: Vec<_> = self.lock().values().filter_map(Weak::upgrade).collect();
+        let mut connections: Vec<Arc<Connection>> = Vec::new();
+        for shard in &self.entries {
+            let entries = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            connections.extend(entries.values().filter_map(Weak::upgrade));
+        }
         for connection in &connections {
             connection.cancel();
         }
@@ -124,11 +144,11 @@ impl Registry {
     }
 
     fn remove(&self, id: u64) {
-        self.lock().remove(&id);
+        self.shard(id).remove(&id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Weak<Connection>>> {
-        self.entries
+    fn shard(&self, id: u64) -> std::sync::MutexGuard<'_, HashMap<u64, Weak<Connection>>> {
+        self.entries[(id as usize) & (SHARDS - 1)]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

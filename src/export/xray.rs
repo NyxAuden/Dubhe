@@ -108,6 +108,8 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
             ref path,
             ref host,
             ref mode,
+            ref extra,
+            ..
         } => {
             stream.insert("network".into(), json!("xhttp"));
             let mut xhttp = Map::new();
@@ -116,6 +118,9 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
                 xhttp.insert("host".into(), json!(host));
             }
             xhttp.insert("mode".into(), json!(mode));
+            if let Some(extra) = extra {
+                xhttp.insert("extra".into(), extra.clone());
+            }
             stream.insert("xhttpSettings".into(), Value::Object(xhttp));
         }
         Transport::Kcp { bare, ref reason } => {
@@ -135,8 +140,12 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
         }
     }
 
+    let xhttp_h3 = matches!(node.transport, Transport::Xhttp { h3: true, .. });
     match &node.security {
         Security::None => {
+            if xhttp_h3 {
+                return Err("XHTTP/3 需要 TLS 1.3，无法在明文安全层下导出".to_owned());
+            }
             stream.insert("security".into(), json!("none"));
         }
         Security::Tls { server_name } => {
@@ -145,6 +154,9 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
             if let Some(name) = server_name {
                 tls.insert("serverName".into(), json!(name));
             }
+            if xhttp_h3 {
+                tls.insert("alpn".into(), json!(["h3"]));
+            }
             stream.insert("tlsSettings".into(), Value::Object(tls));
         }
         Security::Reality {
@@ -152,6 +164,9 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
             short_id,
             server_name,
         } => {
+            if xhttp_h3 {
+                return Err("XHTTP/3 不能与 REALITY 组合".to_owned());
+            }
             stream.insert("security".into(), json!("reality"));
             stream.insert(
                 "realitySettings".into(),
@@ -169,7 +184,7 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
 
     // Xray v26 起 outbound settings 是扁平结构：不再有 vnext/servers 数组。
     match (&node.protocol, &node.credential) {
-        (Protocol::Vless, Credential::Uuid { uuid, flow }) => {
+        (Protocol::Vless, Credential::Uuid { uuid, flow, .. }) => {
             out.insert("protocol".into(), json!("vless"));
             let mut settings = json!({
                 "address": node.host,

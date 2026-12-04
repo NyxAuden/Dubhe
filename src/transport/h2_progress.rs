@@ -66,6 +66,7 @@ impl Drop for H2Data {
     }
 }
 /// 从Naive抽取的实际发送屏障，专属流发送者串行调用。
+#[cfg_attr(not(feature = "naive"), allow(dead_code))]
 pub(super) async fn flush(progress: &H2Progress) -> io::Result<()> {
     let target = progress.submitted.load(Ordering::SeqCst);
     poll_fn(|cx| {
@@ -79,6 +80,7 @@ pub(super) async fn flush(progress: &H2Progress) -> io::Result<()> {
     .await
 }
 
+#[cfg_attr(not(feature = "naive"), allow(dead_code))]
 pub(super) async fn send(
     send: &mut h2::SendStream<H2Data>,
     bytes: Bytes,

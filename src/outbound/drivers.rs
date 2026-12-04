@@ -143,8 +143,21 @@ impl OutboundDriver for HttpDriver {
         target: &'a Target,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async move {
-            http_connect(&mut stream, proxy, target).await?;
-            Ok(stream)
+            let leftover = http_connect(&mut stream, proxy, target).await?;
+            if leftover.is_empty() {
+                Ok(stream)
+            } else {
+                let (inner, local_addr, session) = stream.into_parts();
+                Ok(Upstream::from_parts(
+                    Box::new(super::PrependStream {
+                        prefix: leftover,
+                        offset: 0,
+                        inner,
+                    }),
+                    local_addr,
+                    session,
+                ))
+            }
         })
     }
 }
@@ -256,7 +269,7 @@ impl OutboundDriver for VmessDriver {
 
 #[cfg(feature = "trojan")]
 pub(crate) struct TrojanDriver {
-    pub(crate) password: Arc<str>,
+    pub(crate) digest: [u8; 56],
 }
 
 #[cfg(feature = "trojan")]
@@ -695,6 +708,10 @@ impl OutboundDriver for Hysteria2Driver {
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async { Err(protocol_error("Hysteria2 需要 QUIC 驱动")) })
     }
+
+    fn close_pools(&self) {
+        self.prepared.close();
+    }
 }
 
 #[cfg(feature = "tuic")]
@@ -734,6 +751,10 @@ impl OutboundDriver for TuicDriver {
         _target: &'a Target,
     ) -> BoxFuture<'a, io::Result<Upstream>> {
         Box::pin(async { Err(protocol_error("TUIC 需要 QUIC 驱动")) })
+    }
+
+    fn close_pools(&self) {
+        self.prepared.close();
     }
 }
 
@@ -848,6 +869,10 @@ impl OutboundDriver for WireguardDriver {
         target: &'a Target,
     ) -> BoxFuture<'a, io::Result<Box<dyn crate::transport::tunnel_udp::DatagramSession>>> {
         Box::pin(self.outbound.open_udp(ctx, target))
+    }
+
+    fn close_pools(&self) {
+        self.outbound.close();
     }
 }
 
@@ -1167,6 +1192,19 @@ pub(crate) fn build_proxy(
                         Host::Ip(ip) => format!("{ip}:{}", dl_endpoint.port),
                         Host::Domain(domain) => format!("{domain}:{}", dl_endpoint.port),
                     });
+                let dl_alpn: Option<&[u8]> = match dl_version {
+                    crate::config::OutboundHttpVersion::Http1 => Some(b"http/1.1"),
+                    crate::config::OutboundHttpVersion::Http2 => Some(b"h2"),
+                    crate::config::OutboundHttpVersion::Http3 => Some(b"h3"),
+                };
+                let dl_tls_connector = dl_tls.as_ref().map(|tls| match dl_alpn {
+                    Some(alpn) => {
+                        let mut cfg = (*tls.config).clone();
+                        cfg.alpn_protocols = vec![alpn.to_vec()];
+                        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                    }
+                    None => tokio_rustls::TlsConnector::from(tls.config.clone()),
+                });
                 Some(Arc::new(crate::route::XhttpDownloadPrepared {
                     endpoint: dl_endpoint,
                     http_version: dl_version,
@@ -1183,6 +1221,7 @@ pub(crate) fn build_proxy(
                     },
                     x_padding: dl.x_padding.or(xhttp.x_padding),
                     tls: dl_tls,
+                    tls_connector: dl_tls_connector,
                     reality: dl_reality,
                     #[cfg(feature = "quic")]
                     quic: dl_quic,
@@ -1274,7 +1313,7 @@ pub(crate) fn build_proxy(
             #[cfg(feature = "trojan")]
             {
                 Arc::new(TrojanDriver {
-                    password: Arc::<str>::from(s.password.as_str()),
+                    digest: crate::protocol::trojan::password_digest(&s.password),
                 })
             }
             #[cfg(not(feature = "trojan"))]
@@ -1534,6 +1573,18 @@ pub(crate) fn build_proxy(
         _ => return Err(anyhow!("出站 {} 不是上游代理", outbound.tag)),
     };
 
+    let tls_connector = tls.as_ref().map(|tls| {
+        let alpn = crate::forward::transport_alpn_parts(driver.as_ref(), transport.as_ref());
+        match alpn {
+            Some(alpn) => {
+                let mut config = (*tls.config).clone();
+                config.alpn_protocols = vec![alpn.to_vec()];
+                tokio_rustls::TlsConnector::from(Arc::new(config))
+            }
+            None => tokio_rustls::TlsConnector::from(tls.config.clone()),
+        }
+    });
+
     Ok(Arc::new(ProxyOutbound {
         kind,
         endpoint: target_endpoint,
@@ -1544,6 +1595,7 @@ pub(crate) fn build_proxy(
         #[cfg(feature = "quic")]
         quic,
         tls,
+        tls_connector,
         reality,
         via,
         driver,

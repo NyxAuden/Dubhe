@@ -47,6 +47,7 @@ pub(crate) use codec::{H2Reader, H2Writer, PrefixReader, Tunnel};
 pub(crate) use codec::{fuzz_decode_uplink, fuzz_parse_head};
 #[allow(unused_imports)]
 use http3::*;
+#[allow(unused_imports)]
 pub(crate) use http3::{H3Reader, serve_quic};
 pub(crate) use session::Pool;
 #[allow(unused_imports)]
@@ -575,8 +576,8 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut connection = tokio::time::timeout_at(absolute, async {
         h2::server::Builder::new()
             .max_concurrent_streams(64)
-            .initial_window_size(65_535)
-            .initial_connection_window_size(65_535)
+            .initial_window_size(2 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
             .max_frame_size(16_384)
             .max_header_list_size(head_limit)
             .handshake(io)

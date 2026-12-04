@@ -38,6 +38,7 @@ impl StreamHandler for ShadowsocksStreamHandler {
 }
 
 #[cfg(feature = "snell")]
+#[cfg_attr(not(feature = "shadowtls"), allow(dead_code))]
 pub(super) struct SnellStreamHandler {
     pub(super) tag: String,
     pub(super) prepared: Arc<snell::Prepared>,
@@ -97,9 +98,11 @@ impl StreamHandler for HttpStreamHandler {
                 &self.tag,
                 &self.users,
                 None,
-                ctx,
+                ctx.clone(),
                 deadline,
                 handshake,
+                ctx.shutdown.clone(),
+                ctx.shutdown.clone(),
             )
             .await
         })
@@ -135,9 +138,11 @@ impl StreamHandler for MixedStreamHandler {
                     &self.tag,
                     &self.users,
                     None,
-                    ctx,
+                    ctx.clone(),
                     deadline,
                     handshake,
+                    ctx.shutdown.clone(),
+                    ctx.shutdown.clone(),
                 )
                 .await
             }
@@ -146,6 +151,7 @@ impl StreamHandler for MixedStreamHandler {
 }
 
 #[cfg(feature = "vmess")]
+#[cfg_attr(not(feature = "shadowtls"), allow(dead_code))]
 pub(super) struct PlainVmessStreamHandler {
     pub(super) tag: String,
     pub(super) prepared: Arc<vmess::Prepared>,
@@ -636,7 +642,7 @@ impl TcpHandler for NaiveTcpHandler {
 
 #[cfg(feature = "anytls")]
 pub(super) struct AnyTlsTcpHandler {
-    pub(super) config: Arc<Inbound>,
+    pub(super) prepared: Arc<crate::transport::anytls::Prepared>,
     pub(super) tls: Option<tls::ServerTls>,
 }
 
@@ -649,7 +655,7 @@ impl TcpHandler for AnyTlsTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(crate::transport::anytls::serve(
             stream,
-            self.config.clone(),
+            self.prepared.clone(),
             self.tls.clone(),
             conn.ctx,
             conn.handshake,
@@ -962,6 +968,8 @@ impl TcpHandler for HttpTcpHandler {
                 conn.ctx,
                 deadline,
                 conn.handshake,
+                conn.stop,
+                conn.force,
             )
             .await
         })
@@ -1031,6 +1039,8 @@ impl TcpHandler for MixedTcpHandler {
                     conn.ctx,
                     deadline,
                     conn.handshake,
+                    conn.stop,
+                    conn.force,
                 )
                 .await
             }
@@ -1068,7 +1078,7 @@ impl TcpHandler for ShadowsocksTcpHandler {
 #[cfg(feature = "trojan")]
 pub(super) struct TrojanTcpHandler {
     pub(super) tag: String,
-    pub(super) users: Vec<crate::config::User>,
+    pub(super) users: Arc<trojan::PreparedUsers>,
     pub(super) fallbacks: Vec<crate::config::Fallback>,
     pub(super) tls: tls::ServerTls,
 }
@@ -1098,9 +1108,9 @@ impl TcpHandler for TrojanTcpHandler {
             let mut stream = crate::fallback::Recording::new(tls_stream);
             let attempt = timeout(deadline, async {
                 if self.fallbacks.is_empty() {
-                    trojan::handshake(&mut stream, &self.users).await
+                    trojan::handshake_prepared(&mut stream, &self.users).await
                 } else {
-                    trojan::read_request(&mut stream, &self.users).await
+                    trojan::read_request_prepared(&mut stream, &self.users).await
                 }
             })
             .await;
@@ -1153,7 +1163,7 @@ impl TcpHandler for TrojanTcpHandler {
 #[cfg(feature = "trojan")]
 pub(super) struct TrojanRealityTcpHandler {
     pub(super) tag: String,
-    pub(super) users: Vec<crate::config::User>,
+    pub(super) users: Arc<trojan::PreparedUsers>,
     pub(super) reality: Arc<tls::reality::Prepared>,
 }
 
@@ -1185,7 +1195,7 @@ impl TcpHandler for TrojanRealityTcpHandler {
 async fn vless_accept<S>(
     mut stream: S,
     tag: &str,
-    users: &[crate::config::VlessUser],
+    users: &vless::PreparedUsers,
     xudp: bool,
     ctx: Arc<Context>,
     deadline: Duration,
@@ -1196,7 +1206,7 @@ where
 {
     let accepted = timeout(
         deadline,
-        vless::handshake_with_xudp(&mut stream, users, xudp),
+        vless::handshake_with_xudp_prepared(&mut stream, users, xudp),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
@@ -1207,7 +1217,7 @@ where
 #[cfg(feature = "vless")]
 pub(super) struct VlessTcpHandler {
     pub(super) tag: String,
-    pub(super) users: Vec<crate::config::VlessUser>,
+    pub(super) users: Arc<vless::PreparedUsers>,
     pub(super) xudp: bool,
     pub(super) fallbacks: Vec<crate::config::Fallback>,
     pub(super) tls: Option<tls::ServerTls>,
@@ -1224,10 +1234,7 @@ impl TcpHandler for VlessTcpHandler {
         Box::pin(async move {
             stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
-            let has_vision = self
-                .users
-                .iter()
-                .any(|user| user.flow == crate::config::VlessFlow::Vision);
+            let has_vision = self.users.has_vision();
             let Some(acceptor) = &self.tls else {
                 let stream: Box<dyn tls::Io> = match &self.vless_encryption {
                     Some(decryption) => Box::new(
@@ -1259,7 +1266,7 @@ impl TcpHandler for VlessTcpHandler {
                         let tls13 =
                             controlled.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
                         let mut encrypted = decryption.accept(controlled).await?;
-                        let accepted = vless::handshake_with_flow(
+                        let accepted = vless::handshake_with_flow_prepared(
                             &mut encrypted,
                             &self.users,
                             self.xudp,
@@ -1281,9 +1288,13 @@ impl TcpHandler for VlessTcpHandler {
                         tls::controlled::Controlled::accept(stream, acceptor.config().clone())
                             .await?;
                     let tls13 = stream.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
-                    let accepted =
-                        vless::handshake_with_flow(&mut stream, &self.users, self.xudp, tls13)
-                            .await?;
+                    let accepted = vless::handshake_with_flow_prepared(
+                        &mut stream,
+                        &self.users,
+                        self.xudp,
+                        tls13,
+                    )
+                    .await?;
                     Ok::<_, io::Error>((stream, accepted))
                 })
                 .await
@@ -1323,7 +1334,7 @@ impl TcpHandler for VlessTcpHandler {
                     })??;
                 let request = timeout(
                     deadline,
-                    vless::handshake_with_xudp(&mut stream, &self.users, self.xudp),
+                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp),
                 )
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
@@ -1343,9 +1354,9 @@ impl TcpHandler for VlessTcpHandler {
             let mut stream = crate::fallback::Recording::new(tls_stream);
             let attempt = timeout(deadline, async {
                 if self.fallbacks.is_empty() {
-                    vless::handshake_with_xudp(&mut stream, &self.users, self.xudp).await
+                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp).await
                 } else {
-                    vless::read_plain_request(&mut stream, &self.users, self.xudp).await
+                    vless::read_plain_request_prepared(&mut stream, &self.users, self.xudp).await
                 }
             })
             .await;
@@ -1387,7 +1398,7 @@ impl TcpHandler for VlessTcpHandler {
 #[cfg(feature = "vless")]
 pub(super) struct VlessRealityTcpHandler {
     pub(super) tag: String,
-    pub(super) users: Vec<crate::config::VlessUser>,
+    pub(super) users: Arc<vless::PreparedUsers>,
     pub(super) xudp: bool,
     pub(super) reality: Arc<tls::reality::Prepared>,
 }
@@ -1403,10 +1414,7 @@ impl TcpHandler for VlessRealityTcpHandler {
             stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let absolute = tokio::time::Instant::now() + deadline;
-            let has_vision = self
-                .users
-                .iter()
-                .any(|user| user.flow == crate::config::VlessFlow::Vision);
+            let has_vision = self.users.has_vision();
             let outer = Box::pin(self.reality.accept(stream, &conn.ctx, absolute)).await?;
             let (stream, accepted) = match outer {
                 tls::reality::Accepted::Fallback { client, target } => {
@@ -1427,7 +1435,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                                 })??;
                         let accepted = tokio::time::timeout_at(
                             absolute,
-                            vless::handshake_with_flow(
+                            vless::handshake_with_flow_prepared(
                                 &mut encrypted,
                                 &self.users,
                                 self.xudp,
@@ -1461,7 +1469,12 @@ impl TcpHandler for VlessRealityTcpHandler {
                     let mut stream = stream;
                     let accepted = tokio::time::timeout_at(
                         absolute,
-                        vless::handshake_with_flow(&mut stream, &self.users, self.xudp, true),
+                        vless::handshake_with_flow_prepared(
+                            &mut stream,
+                            &self.users,
+                            self.xudp,
+                            true,
+                        ),
                     )
                     .await
                     .map_err(|_| {

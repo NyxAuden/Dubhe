@@ -391,21 +391,40 @@ fn http_first(client: bool, host: &str, uri: &str, payload: &[u8]) -> io::Result
     Ok(wire)
 }
 fn http_date() -> String {
-    // 复用已锁定依赖的日期类型，不新增核心依赖；时间只用于首头外观。
-    let time = x509_parser::time::ASN1Time::now().to_datetime();
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    // 1970-01-01 为星期四（DAYS[3] = "Thu"）。
+    let weekday = (days + 3).rem_euclid(7) as usize;
+    // Howard Hinnant civil-from-days 算法（UTC 公历，零外部依赖）。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
     format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        DAYS[time.weekday().number_days_from_monday() as usize],
-        time.day(),
-        MONTHS[time.month() as usize - 1],
-        time.year(),
-        time.hour(),
-        time.minute(),
-        time.second()
+        DAYS[weekday],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
     )
 }
 

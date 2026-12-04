@@ -66,6 +66,9 @@ mod smoltcp_session {
             action: impl FnOnce(&mut SocketSet<'static>) -> R,
         ) -> io::Result<R>;
         fn pump_udp(&self);
+        fn state_notify(&self) -> Option<&tokio::sync::Notify> {
+            None
+        }
         fn max_ip_packet(&self) -> Option<usize> {
             None
         }
@@ -171,11 +174,25 @@ mod smoltcp_session {
                                 io::Error::new(io::ErrorKind::WouldBlock, "隧道 UDP 发送队列已满")
                             })
                     })??;
-                    self.stack.pump_udp();
                     if sent {
+                        self.stack.pump_udp();
                         return Ok(());
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    // 先推进一次协议栈以腾出发送队列，再在注册通知后复查，避免丢唤醒或自唤醒空转。
+                    self.stack.pump_udp();
+                    if let Some(notify) = self.stack.state_notify() {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let ready = self.stack.with_sockets(|sockets| {
+                            sockets.get_mut::<udp::Socket>(self.handle).can_send()
+                        })?;
+                        if !ready {
+                            let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
                 }
             })
         }
@@ -183,6 +200,11 @@ mod smoltcp_session {
         fn recv(&mut self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + '_>> {
             Box::pin(async move {
                 loop {
+                    let notified = self.stack.state_notify().map(|notify| notify.notified());
+                    tokio::pin!(notified);
+                    if let Some(waiter) = notified.as_mut().as_pin_mut() {
+                        waiter.enable();
+                    }
                     let packet = self.stack.with_sockets(|sockets| {
                         let socket = sockets.get_mut::<udp::Socket>(self.handle);
                         if !socket.can_recv() {
@@ -201,11 +223,15 @@ mod smoltcp_session {
                             Err(_) => None,
                         }
                     })?;
-                    self.stack.pump_udp();
                     if let Some(packet) = packet {
                         return Ok(packet);
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    match notified.as_pin_mut() {
+                        Some(waiter) => {
+                            let _ = tokio::time::timeout(Duration::from_millis(50), waiter).await;
+                        }
+                        None => tokio::time::sleep(Duration::from_millis(2)).await,
+                    }
                 }
             })
         }

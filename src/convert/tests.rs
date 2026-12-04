@@ -648,6 +648,36 @@ mod transport_tests {
     }
 
     #[test]
+    fn vmess_outbound_converts_string_security_and_packet_encoding() {
+        let input = json!({
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [{
+                "tag": "vm",
+                "protocol": "vmess",
+                "settings": {"vnext": [{
+                    "address": "vm.example.com",
+                    "port": 443,
+                    "users": [{
+                        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                        "security": "chacha20-poly1305",
+                        "packetEncoding": "xudp"
+                    }]
+                }]},
+                "streamSettings": {"network": "tcp", "security": "tls"}
+            }]
+        });
+        let converted = from_xray(&input.to_string(), Some("/etc/ssl/ca.pem")).unwrap();
+        let ob = &converted.json["outbounds"][0];
+        assert_eq!(ob["cipher"], 4);
+        assert_eq!(ob["packet_encoding"], "xudp");
+
+        // 不安全 security="none" 必须显式报错。
+        let mut bad = input;
+        bad["outbounds"][0]["settings"]["vnext"][0]["users"][0]["security"] = json!("none");
+        assert!(from_xray(&bad.to_string(), Some("/etc/ssl/ca.pem")).is_err());
+    }
+
+    #[test]
     fn httpupgrade_inbound_converts_path_and_host() {
         let mut stream = certs();
         stream["network"] = json!("httpupgrade");

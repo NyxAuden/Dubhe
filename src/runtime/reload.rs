@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[derive(Clone)]
 pub struct HotReloadHandle {
     pub(super) shared: Arc<crate::forward::SharedContext>,
     pub(super) probe_stop: Arc<std::sync::Mutex<CancellationToken>>,

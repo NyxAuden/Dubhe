@@ -1,4 +1,4 @@
-use std::io;
+use std::{fmt, io};
 
 use sha2::{Digest, Sha224};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -10,6 +10,80 @@ use crate::{
 };
 
 use super::address;
+
+/// 启动时预计算的 Trojan 用户凭证（56 字节 SHA-224 十六进制摘要）。
+pub(crate) struct PreparedUsers {
+    entries: Vec<([u8; 56], String)>,
+}
+
+impl fmt::Debug for PreparedUsers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrojanPreparedUsers")
+            .field("users", &self.entries.len())
+            .field("credentials", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl PreparedUsers {
+    pub(crate) fn new(users: &[User]) -> Self {
+        let entries = users
+            .iter()
+            .map(|user| (password_digest(&user.password), user.name.clone()))
+            .collect();
+        Self { entries }
+    }
+}
+
+/// 使用预计算摘要执行 Trojan 握手，失败时关闭写方向且不发送应答。
+pub(crate) async fn handshake_prepared<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    users: &PreparedUsers,
+) -> io::Result<Request> {
+    let result = read_request_prepared(io, users).await;
+    if result.is_err() {
+        let _ = io.shutdown().await;
+    }
+    result
+}
+
+/// 使用预计算摘要读取 Trojan 请求头（全表常量时间比对）。
+pub(crate) async fn read_request_prepared<R: AsyncRead + Unpin>(
+    io: &mut R,
+    users: &PreparedUsers,
+) -> io::Result<Request> {
+    let mut supplied = [0; 56];
+    io.read_exact(&mut supplied).await?;
+    let lowercase_hex = supplied
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+    let mut accepted = Choice::from(0);
+    let mut selected = 0u64;
+    for (index, (expected, _)) in users.entries.iter().enumerate() {
+        let matches = supplied.ct_eq(expected);
+        selected = u64::conditional_select(&selected, &(index as u64), matches & !accepted);
+        accepted |= matches;
+    }
+    if !lowercase_hex || !bool::from(accepted) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Trojan 认证失败",
+        ));
+    }
+    read_crlf(io).await?;
+    let command = match io.read_u8().await? {
+        1 => Command::Connect,
+        3 => Command::UdpAssociate,
+        _ => return Err(invalid("不支持的 Trojan 命令")),
+    };
+    let target = address::read(io).await?;
+    read_crlf(io).await?;
+    Ok(Request {
+        command,
+        target,
+        user: Some(users.entries[selected as usize].1.clone()),
+    })
+}
 
 /// TLS 由运行时完成；此处只读取 Trojan 头，失败时关闭写方向且不发送应答。
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -65,7 +139,7 @@ pub(crate) async fn read_request<R: AsyncRead + Unpin>(
     })
 }
 
-fn password_digest(password: &str) -> [u8; 56] {
+pub(crate) fn password_digest(password: &str) -> [u8; 56] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha224::digest(password.as_bytes());
     let mut encoded = [0; 56];

@@ -92,6 +92,16 @@ pub(crate) fn chacha_key(input: &[u8; 16]) -> [u8; 32] {
     output
 }
 
+pub(crate) fn auth_cipher(key: &[u8; 16]) -> aes::Aes128 {
+    aes::Aes128::new(key.into())
+}
+
+pub(crate) fn auth_id_decrypt(cipher: &aes::Aes128, block: &[u8; 16]) -> [u8; 16] {
+    let mut block = (*block).into();
+    cipher.decrypt_block(&mut block);
+    block.into()
+}
+
 pub(crate) fn auth_id(key: &[u8; 16], block: &[u8; 16], encrypt: bool) -> [u8; 16] {
     let cipher = aes::Aes128::new(key.into());
     let mut block = (*block).into();

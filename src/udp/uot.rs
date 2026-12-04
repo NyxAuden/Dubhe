@@ -31,16 +31,7 @@ pub(crate) enum UotVersion {
 }
 
 /// 识别 VLESS/VMess 目标是否为 UoT 魔数地址（与 sing-box 一致，精确匹配）。
-#[cfg_attr(
-    not(any(
-        feature = "vless",
-        feature = "vmess",
-        feature = "shadowsocks",
-        feature = "anytls",
-        feature = "naive"
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "anytls"), allow(dead_code))]
 pub(crate) fn is_uot_domain(name: &str) -> bool {
     name == UOT_V2_MAGIC || name == UOT_LEGACY_MAGIC
 }
@@ -180,49 +171,13 @@ async fn read_uot_request<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Uo
     allow(dead_code)
 )]
 async fn read_socks_target<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Target> {
-    let host = match reader.read_u8().await? {
-        1 => {
-            let mut octets = [0u8; 4];
-            reader.read_exact(&mut octets).await?;
-            Host::Ip(Ipv4Addr::from(octets).into())
-        }
-        4 => {
-            let mut octets = [0u8; 16];
-            reader.read_exact(&mut octets).await?;
-            Host::Ip(Ipv6Addr::from(octets).into())
-        }
-        3 => {
-            let length = usize::from(reader.read_u8().await?);
-            if length == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "UoT 目标域名无效",
-                ));
-            }
-            let mut bytes = [0u8; 255];
-            let domain = &mut bytes[..length];
-            reader.read_exact(domain).await?;
-            if !domain.iter().all(u8::is_ascii_graphic) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "UoT 目标域名无效",
-                ));
-            }
-            let domain = std::str::from_utf8(domain)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "UoT 目标域名无效"))?;
-            Host::Domain(domain.to_ascii_lowercase())
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "UoT 目标地址类型无效",
-            ));
-        }
-    };
-    let port = reader.read_u16().await?;
+    let mut target = crate::protocol::address::read(reader).await?;
+    if let Host::Domain(domain) = &mut target.host {
+        domain.make_ascii_lowercase();
+    }
     // 与 sing-box/SOCKS 地址语义一致：端口 0 是合法占位值。非 connect 模式的
     // 初始目标仅用于元数据，实际逐包目标在后续帧中给出。
-    Ok(Target { host, port })
+    Ok(target)
 }
 
 /// 逐包地址使用 UoT 自己的类型码：0x00 IPv4、0x01 IPv6、0x02 域名。

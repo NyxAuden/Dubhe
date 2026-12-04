@@ -73,19 +73,24 @@ pub(crate) async fn serve_quic(
             Some(_) = tasks.join_next() => {}
         }
     }
-    let _ = timeout(
-        Duration::from_millis(ctx.limits.shutdown_timeout_ms),
-        async { while tasks.join_next().await.is_some() {} },
-    )
-    .await;
+    if !force.is_cancelled() {
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = timeout(
+                Duration::from_millis(ctx.limits.shutdown_timeout_ms),
+                async { while tasks.join_next().await.is_some() {} },
+            ) => {}
+        }
+    }
     tasks.abort_all();
     // 连接任务里还有流任务与 gauge；abort 只是请求取消，这里等它们 drop。
-    let _ = timeout(Duration::from_secs(3), async {
+    let _ = timeout(Duration::from_secs(2), async {
         while tasks.join_next().await.is_some() {}
     })
     .await;
     endpoint.close(quinn::VarInt::from_u32(0), b"");
-    let _ = timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+    let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
 }
 
@@ -130,11 +135,17 @@ pub(super) async fn serve_h3_connection(
         }
     }
     let _close = CloseQuic(connection.clone());
+    let max_header_bytes = match &config.transport {
+        Some(crate::config::InboundTransport::Xhttp(x)) => {
+            (x.server_max_header_bytes() as u64).max(16 * 1024)
+        }
+        _ => 16 * 1024,
+    };
+    let mut h3_builder = h3::server::builder();
+    h3_builder.max_field_section_size(max_header_bytes);
     let mut connection = timeout_at(
         absolute,
-        h3::server::Connection::<h3_quinn::Connection, Bytes>::new(h3_quinn::Connection::new(
-            connection,
-        )),
+        h3_builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
     )
     .await
     .map_err(|_| auth_timeout())?

@@ -36,6 +36,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 
 pub(crate) use dubhe_mux::{
     Chunk, Frame, OPTION_ERROR, Status, encode_data, encode_end, encode_new, is_mux_target,
@@ -109,12 +110,13 @@ where
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(QUEUE_PACKETS);
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(QUEUE_PACKETS);
 
-    let mut reader_task = AbortTask(tokio::spawn(read_loop(
+    let mut reader_task = AbortTask(ctx.children.spawn(read_loop(
         read,
         frames_tx,
         inbound_budget.clone(),
     )));
-    let mut writer_task = AbortTask(tokio::spawn(write_loop(write, out_rx, ctx.clone())));
+    let mut writer_task = AbortTask(ctx.children.spawn(write_loop(write, out_rx, ctx.clone())));
+    let shutdown = ctx.shutdown.clone();
     let mut mux = Mux {
         ctx,
         inbound,
@@ -133,7 +135,12 @@ where
     let mut writer_done = false;
 
     let result = loop {
+        if shutdown.is_cancelled() && mux.sessions.is_empty() {
+            break Ok(());
+        }
         tokio::select! {
+            biased;
+            _ = shutdown.cancelled(), if mux.sessions.is_empty() => break Ok(()),
             _ = sleep_until(last_activity + IDLE_TIMEOUT) => {
                 if mux.sessions.is_empty() {
                     break Ok(());
@@ -906,6 +913,8 @@ struct UdpInner {
     /// 计入 `max_udp_associations`，等于绕过该上限。因此槽随 `UdpInner`
     /// 存活，直到关联真正被回收。
     slot: StdMutex<Option<OwnedSemaphorePermit>>,
+    route_cache: StdMutex<HashMap<Target, (crate::route::Selected, Instant)>>,
+    last_expire: StdMutex<Instant>,
 }
 
 struct MuxRelay {
@@ -942,6 +951,8 @@ impl UdpInner {
             tasks: StdMutex::new(JoinSet::new()),
             sink: StdMutex::new(None),
             slot: StdMutex::new(None),
+            route_cache: StdMutex::new(HashMap::new()),
+            last_expire: StdMutex::new(Instant::now()),
         }
     }
 
@@ -998,7 +1009,7 @@ impl UdpInner {
         // GlobalID 的新会话续接；非 GlobalID 关联没有登记表持有，随
         // `Session` 释放时由 `UdpInner::drop` 中止任务并关闭套接字。
         if let Some(global_key) = &self.global_key {
-            release_global(global_key.clone(), owner);
+            release_global(global_key.clone(), owner, self.ctx.shutdown.clone());
         }
     }
 
@@ -1013,10 +1024,37 @@ impl UdpInner {
     async fn send(self: &Arc<Self>, target: Target, payload: &[u8]) -> io::Result<()> {
         // QUIC Initial SNI 只参与出站选择，实际发送目标保持不变。
         let route = self.ctx.udp_route_target(&self.inbound, &target, payload);
-        let selected = self
-            .ctx
-            .udp_selected_routed(&self.inbound, &route, &target)
-            .await?;
+        let now = Instant::now();
+        let selected = if route == target
+            && let Some((cached, cached_at)) = self
+                .route_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&target)
+                .filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(1))
+                .cloned()
+        {
+            let _ = cached_at;
+            cached
+        } else {
+            let selected = self
+                .ctx
+                .udp_selected_routed(&self.inbound, &route, &target)
+                .await?;
+            if route == target {
+                let mut cache = self
+                    .route_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.len() >= self.ctx.limits.max_udp_targets.max(64) {
+                    cache.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+                }
+                if cache.len() < self.ctx.limits.max_udp_targets.max(64) {
+                    cache.insert(target.clone(), (selected.clone(), now));
+                }
+            }
+            selected
+        };
         // `reverse` 出站的 proxy 为空，但它是独立上游；只判断 `.proxy`
         // 会把它当直连，把反向目标当普通目标发出去。
         selected.udp_proxied()?;
@@ -1030,7 +1068,17 @@ impl UdpInner {
             return self.send_proxy(proxy, target, payload, deadline).await;
         }
         let mut mappings = self.mappings.lock().await;
-        self.expire(&mut mappings);
+        {
+            let mut last = self
+                .last_expire
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let ttl = Duration::from_millis(self.ctx.limits.udp_idle_timeout_ms);
+            if now.duration_since(*last) >= (ttl / 2).min(Duration::from_millis(500)) {
+                *last = now;
+                self.expire(&mut mappings);
+            }
+        }
         if mappings
             .get(&target)
             .is_some_and(|mapping| !selected.allows_cached_peer(mapping.peer))
@@ -1338,7 +1386,9 @@ fn global_ids() -> &'static StdMutex<HashMap<GlobalKey, GlobalEntry>> {
 }
 
 fn context_instance(ctx: &Context) -> usize {
-    std::ptr::from_ref(ctx) as usize
+    // `stats` 跨热重载保持同一 `Arc` 实例，既确保 GlobalID 跨热重载续接，
+    // 又保证停机时 `release_instance(&self.context)` 能精准清理重载后的条目。
+    Arc::as_ptr(&ctx.stats) as usize
 }
 
 /// 停机时释放属于该服务实例的 GlobalID 宽限期关联。
@@ -1444,7 +1494,7 @@ fn acquire_global(
 }
 
 /// 最后一个会话结束后，把关联转入宽限期并安排在到期时清理。
-fn release_global(global_key: GlobalKey, owner: u64) {
+fn release_global(global_key: GlobalKey, owner: u64, shutdown: CancellationToken) {
     let expire = Instant::now() + GLOBAL_GRACE;
     let mut global = global_ids()
         .lock()
@@ -1485,17 +1535,21 @@ fn release_global(global_key: GlobalKey, owner: u64) {
     // 只删除本条目，避免虚拟时钟推进时误清理其他运行时登记的条目。
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            sleep_until(expire).await;
+            let cancelled = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => true,
+                _ = sleep_until(expire) => false,
+            };
             let mut global = global_ids()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let expired = global.get(&global_key).is_some_and(|entry| {
+            let should_remove = global.get(&global_key).is_some_and(|entry| {
                 matches!(
                     &entry.state,
-                    GlobalState::Expiring { expire: current, .. } if *current <= expire
+                    GlobalState::Expiring { expire: current, .. } if cancelled || *current <= expire
                 )
             });
-            if expired {
+            if should_remove {
                 global.remove(&global_key);
             }
         });

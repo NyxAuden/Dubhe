@@ -9,7 +9,6 @@
 use std::sync::Arc;
 #[cfg(feature = "shadowsocks")]
 use std::sync::OnceLock;
-#[cfg(any(feature = "vless", feature = "vmess", feature = "transport-http"))]
 use std::task::{Context as TaskContext, Poll};
 #[cfg(feature = "transport-http")]
 use std::time::Duration;
@@ -20,15 +19,12 @@ use base64::Engine as _;
 use futures_util::{Sink, Stream};
 #[cfg(feature = "transport-http")]
 use prost::Message as ProstMessage;
-#[cfg(feature = "trojan")]
-use sha2::{Digest, Sha224};
 #[cfg(feature = "shadowsocks")]
 use shadowsocks::{
     config::{ServerAddr, ServerConfig, ServerType},
     context::{Context as ShadowsocksContext, SharedContext},
     relay::{Address as ShadowsocksAddress, tcprelay::ProxyClientStream},
 };
-#[cfg(any(feature = "vless", feature = "vmess", feature = "transport-http"))]
 use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -159,17 +155,12 @@ pub(crate) async fn trojan_udp_connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     proxy: &ProxyOutbound,
 ) -> io::Result<()> {
-    let password = proxy
+    let digest = proxy
         .driver::<drivers::TrojanDriver>()
-        .map(|d| d.password.as_ref())
+        .map(|d| &d.digest)
         .ok_or_else(|| protocol_error("Trojan 出站缺少 password"))?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha224::digest(password.as_bytes());
     let mut header = Vec::with_capacity(64);
-    for byte in digest.iter() {
-        header.push(HEX[usize::from(byte >> 4)]);
-        header.push(HEX[usize::from(byte & 0x0f)]);
-    }
+    header.extend_from_slice(digest);
     header.extend_from_slice(b"\r\n");
     header.push(3); // UDP ASSOCIATE
     let wildcard = Target {
@@ -214,17 +205,12 @@ async fn trojan_connect<S: AsyncRead + AsyncWrite + Unpin>(
     proxy: &ProxyOutbound,
     target: &Target,
 ) -> io::Result<()> {
-    let password = proxy
+    let digest = proxy
         .driver::<drivers::TrojanDriver>()
-        .map(|d| d.password.as_ref())
+        .map(|d| &d.digest)
         .ok_or_else(|| protocol_error("Trojan 出站缺少 password"))?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha224::digest(password.as_bytes());
     let mut header = Vec::with_capacity(56 + 2 + 1 + 259 + 2);
-    for byte in digest.iter() {
-        header.push(HEX[usize::from(byte >> 4)]);
-        header.push(HEX[usize::from(byte & 0x0f)]);
-    }
+    header.extend_from_slice(digest);
     header.extend_from_slice(b"\r\n");
     header.push(1);
     header.extend_from_slice(&crate::protocol::address::encode(target)?);
@@ -269,19 +255,49 @@ pub(crate) fn shadowsocks_connect(
     Ok(Upstream::from_parts(Box::new(wrapped), local_addr, session))
 }
 
-/// 逐字节读取 HTTP 响应头，避免越过分隔符吞掉升级后的业务字节。
-#[cfg(feature = "transport-http")]
-async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
-    let mut head = Vec::new();
-    loop {
-        let byte = stream.read_u8().await?;
-        head.push(byte);
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(head);
+/// 仅当 HTTP 响应与后续协议数据在同一 TCP 段到达时前置回放剩余字节。
+pub(super) struct PrependStream<S> {
+    pub(super) prefix: Vec<u8>,
+    pub(super) offset: usize,
+    pub(super) inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrependStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.offset < this.prefix.len() {
+            let take = (this.prefix.len() - this.offset).min(buf.remaining());
+            buf.put_slice(&this.prefix[this.offset..this.offset + take]);
+            this.offset += take;
+            if this.offset == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.offset = 0;
+            }
+            return Poll::Ready(Ok(()));
         }
-        if head.len() > 8192 {
-            return Err(protocol_error("HTTPUpgrade 响应头过长"));
-        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrependStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -379,16 +395,32 @@ pub(crate) async fn wrap_transport(
                 "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
             );
             let (inner, local_addr, session) = stream.into_parts();
-            let mut stream = Upstream::from_parts(inner, local_addr, session);
-            stream.write_all(request.as_bytes()).await?;
-            stream.flush().await?;
-            let head = read_http_head(&mut stream).await?;
+            let mut inner = inner;
+            inner.write_all(request.as_bytes()).await?;
+            inner.flush().await?;
+            let (mut raw, end) =
+                crate::util::read_http_head(&mut inner, 8192, 1024, "HTTPUpgrade ").await?;
+            let leftover = raw.split_off(end);
+            let head = raw;
             if !head.starts_with(b"HTTP/1.1 101") && !head.starts_with(b"HTTP/1.0 101") {
                 return Err(protocol_error(format!(
                     "HTTPUpgrade 上游返回非 101 状态: {}",
                     String::from_utf8_lossy(&head)
                 )));
             }
+            let stream = if leftover.is_empty() {
+                Upstream::from_parts(inner, local_addr, session)
+            } else {
+                Upstream::from_parts(
+                    Box::new(PrependStream {
+                        prefix: leftover,
+                        offset: 0,
+                        inner,
+                    }),
+                    local_addr,
+                    session,
+                )
+            };
             Ok(stream)
         }
         crate::config::OutboundTransport::Grpc(grpc) => {
@@ -402,7 +434,7 @@ pub(crate) async fn wrap_transport(
                 builder.initial_window_size(size);
             }
             let (mut send_request, mut connection) = builder
-                .handshake::<_, prost::bytes::Bytes>(inner)
+                .handshake::<_, bytes::Bytes>(inner)
                 .await
                 .map_err(|error| protocol_error(format!("gRPC h2 握手失败: {error}")))?;
             let ping_pong = grpc
@@ -431,10 +463,20 @@ pub(crate) async fn wrap_transport(
                         .filter(|seconds| *seconds > 0)
                         .unwrap_or(20),
                 ));
+                let mut fail_tx = fail_tx;
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(interval).await;
-                        match tokio::time::timeout(ack, ping_pong.ping(h2::Ping::opaque())).await {
+                        tokio::select! {
+                            biased;
+                            _ = fail_tx.closed() => break,
+                            _ = tokio::time::sleep(interval) => {}
+                        }
+                        let ping = tokio::select! {
+                            biased;
+                            _ = fail_tx.closed() => break,
+                            result = tokio::time::timeout(ack, ping_pong.ping(h2::Ping::opaque())) => result,
+                        };
+                        match ping {
                             Ok(Ok(_)) => {}
                             _ => {
                                 let _ = fail_tx.send(());
@@ -594,7 +636,7 @@ mod http_transport_streams {
 
     /// h2 双向流上的 gRPC 字节流适配器。
     pub(super) struct GrpcStream {
-        send: h2::SendStream<prost::bytes::Bytes>,
+        send: h2::SendStream<bytes::Bytes>,
         /// 初始响应尚未到达；首次读取时再等待，允许先发送业务 Hunk。
         response: Option<h2::client::ResponseFuture>,
         recv: Option<h2::RecvStream>,
@@ -614,7 +656,7 @@ mod http_transport_streams {
 
     impl GrpcStream {
         pub(super) fn new(
-            send: h2::SendStream<prost::bytes::Bytes>,
+            send: h2::SendStream<bytes::Bytes>,
             response: h2::client::ResponseFuture,
             multi: bool,
             close: tokio::sync::oneshot::Sender<()>,
@@ -904,7 +946,7 @@ mod http_transport_streams {
                     }
                     let frame = grpc_frame(this.multi, &buf[..take]);
                     this.send
-                        .send_data(prost::bytes::Bytes::from(frame), false)
+                        .send_data(bytes::Bytes::from(frame), false)
                         .map_err(|error| protocol_error(format!("gRPC 写入失败: {error}")))?;
                     Poll::Ready(Ok(take))
                 }
@@ -925,7 +967,7 @@ mod http_transport_streams {
             _cx: &mut TaskContext<'_>,
         ) -> Poll<io::Result<()>> {
             self.send
-                .send_data(prost::bytes::Bytes::new(), true)
+                .send_data(bytes::Bytes::new(), true)
                 .map_err(|error| protocol_error(format!("gRPC 结束失败: {error}")))?;
             Poll::Ready(Ok(()))
         }

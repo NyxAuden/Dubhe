@@ -632,7 +632,7 @@ impl Driver {
                 if serial_lt(now, entry.next_flush) {
                     continue;
                 }
-                entry.next_flush = now + (rto / 2).max(20);
+                entry.next_flush = now.wrapping_add((rto / 2).max(20));
                 numbers.push(entry.number);
                 if timestamp < entry.timestamp {
                     timestamp = entry.timestamp;
@@ -674,7 +674,7 @@ impl Driver {
                         break;
                     }
                     if sent.transmit == 0 || !serial_lt(now, sent.timeout) {
-                        sent.timeout = now + rto;
+                        sent.timeout = now.wrapping_add(rto);
                         sent.transmit += 1;
                         flight += 1;
                         out.push(Segment::Data(DataSegment {

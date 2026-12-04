@@ -31,8 +31,8 @@ dubhe check -c dubhe.json
 | `protocol: "vless"` + `security: "reality"` | `type: "vless"` + `security: {"type": "reality", ...}` | |
 | `network: "ws"` | `transport: {"type": "ws", ...}` | 与出站、上游一致的正交结构 |
 | `network: "grpc"` | `transport: {"type": "grpc", "path": ...}` | `path` 必填完整 RPC 路径 |
-| `network: "xhttp"` | `transport: {"type": "xhttp", ...}` | 四种模式；`downloadSettings` 直接拒绝 |
-| `extra` 里的 `downloadSettings` | **拒绝转换** | 会改变下行语义，需手工配置 |
+| `network: "xhttp"` | `transport: {"type": "xhttp", ...}` | 四种模式；入站 `extra.downloadSettings` 拒绝，出站 `downloadSettings` 自动映射为 `transport.download_settings` |
+| 入站 `extra.downloadSettings` | **拒绝转换** | 属于客户端分离下行语义，仅出站侧支持 |
 | `network: "httpupgrade"` | `transport: {"type": "httpupgrade", ...}` | |
 | `network: "kcp"` | `transport: {"type": "kcp", ...}` | mKCP 自带认证层，不需 `allow_insecure_transport` |
 | `listen` + `port` | `listen: "HOST:PORT"` | 本项目是一个 SocketAddr 字符串 |
@@ -54,7 +54,7 @@ dubhe check -c dubhe.json
 | `protocol: "freedom"` | `type: "direct"` |
 | `protocol: "blackhole"` | `type: "reject"` |
 | `protocol: "vless"` + `vnext[]` | `type: "vless"` + `endpoint`/`uuid`/`flow` |
-| `protocol: "vmess"` + `vnext[]` | `type: "vmess"` + `endpoint`/`uuid`/`security` |
+| `protocol: "vmess"` + `vnext[]` | `type: "vmess"` + `endpoint`/`uuid`/`cipher`/`packet_encoding` |
 | `protocol: "trojan"` + `servers[]` | `type: "trojan"` + `endpoint`/`password` |
 | `protocol: "shadowsocks"` | `type: "shadowsocks"` + `method`/`password` |
 | `protocol: "socks"` | `type: "socks5"` + `endpoint`/`username`/`password` |
@@ -64,8 +64,8 @@ dubhe check -c dubhe.json
 | `streamSettings.network: "xhttp"` | `transport: {"type":"xhttp",...}` |
 | `streamSettings.network: "httpupgrade"` | `transport: {"type":"httpupgrade",...}` |
 | `streamSettings.network: "kcp"` | `transport: {"type":"kcp"}` |
-| `streamSettings.security: "tls"` | `tls: {"ca_file": "...", "server_name": "..."}` |
-| `streamSettings.security: "reality"` | `reality: {"public_key":...,"short_id":...,"server_name":...}` |
+| `streamSettings.security: "tls"` | `security: {"type": "tls", "ca_file": "...", "server_name": "..."}` |
+| `streamSettings.security: "reality"` | `security: {"type": "reality", "public_key":...,"short_id":...,"server_name":...}` |
 | `proxySettings.tag` 链式 | `via: "<上一跳 tag>"` |
 
 ### 路由与 DNS

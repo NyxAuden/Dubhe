@@ -712,6 +712,7 @@ mod xray_shape_tests {
             credential: Credential::Uuid {
                 uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
                 flow: None,
+                packet_encoding: None,
             },
             vless_encryption: None,
         };
@@ -1505,5 +1506,90 @@ mod default_route_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("没有可用节点"), "{error}");
+    }
+
+    #[test]
+    fn xhttp_h3_and_custom_placements_export_or_report_explicitly() {
+        let h3_node = one(serde_json::json!({
+            "type": "vless", "tag": "xhttp-h3", "listen": "0.0.0.0:443",
+            "users": [{"name": "a", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "transport": {
+                "type": "xhttp", "path": "/h3", "h3": true,
+                "headers": {"X-Test": "1"},
+                "x_padding_obfs_mode": true,
+                "session_id_placement": "header",
+                "session_id_key": "X-Session"
+            },
+            "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"}
+        }));
+        let mut report = ExportReport::default();
+        let xray = export(Target::Xray, std::slice::from_ref(&h3_node), &mut report).unwrap();
+        let out = &xray["outbounds"][0];
+        assert_eq!(out["streamSettings"]["tlsSettings"]["alpn"], json!(["h3"]));
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["extra"]["headers"]["X-Test"],
+            "1"
+        );
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["extra"]["xPaddingObfsMode"],
+            true
+        );
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["extra"]["sessionPlacement"],
+            "header"
+        );
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["extra"]["sessionKey"],
+            "X-Session"
+        );
+
+        // Mihomo 和 Anywhere 不支持 XHTTP/3，必须进入报告而不是生成静默失效配置。
+        let mut mihomo_report = ExportReport::default();
+        assert!(
+            export(
+                Target::Mihomo,
+                std::slice::from_ref(&h3_node),
+                &mut mihomo_report
+            )
+            .is_err()
+        );
+        assert!(mihomo_report.notes.iter().any(|n| n.contains("XHTTP/3")));
+
+        let mut any_report = ExportReport::default();
+        assert!(
+            export(
+                Target::Anywhere,
+                std::slice::from_ref(&h3_node),
+                &mut any_report
+            )
+            .is_err()
+        );
+        assert!(any_report.notes.iter().any(|n| n.contains("XHTTP/3")));
+    }
+
+    #[test]
+    fn vmess_export_preserves_packet_encoding_for_singbox_and_mihomo() {
+        let node = one(serde_json::json!({
+            "type": "vmess", "tag": "vm-pa", "listen": "0.0.0.0:443",
+            "users": [{"name": "a", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "xudp": false,
+            "packetaddr": true,
+            "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"}
+        }));
+        let sb = export(
+            Target::SingBox,
+            std::slice::from_ref(&node),
+            &mut ExportReport::default(),
+        )
+        .unwrap();
+        assert_eq!(sb["outbounds"][0]["packet_encoding"], "packetaddr");
+
+        let mh = export(
+            Target::Mihomo,
+            std::slice::from_ref(&node),
+            &mut ExportReport::default(),
+        )
+        .unwrap();
+        assert_eq!(mh["proxies"][0]["packet-encoding"], "packetaddr");
     }
 }

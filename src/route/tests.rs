@@ -271,16 +271,16 @@ mod geo_expand_tests {
         if let Some(rule) = router.rules.first() {
             eprintln!(
                 "rule0: domains={} suffix={} keyword={} regex={} inbounds={:?} networks={:?}",
-                rule.domains.len(),
-                rule.domain_suffix.len(),
+                rule.domain_group.exact.len(),
+                rule.domain_suffix.len,
                 rule.domain_keyword.len(),
-                rule.domain_regex.len(),
+                rule.domain_regex.as_ref().map_or(0, regex::RegexSet::len),
                 rule.inbounds,
                 rule.networks
             );
             eprintln!(
                 "rule0 含 google.com 后缀: {}",
-                rule.domain_suffix.iter().any(|s| s == "google.com")
+                rule.domain_suffix.matches("google.com")
             );
             eprintln!("rule0 destination kind = {:?}", rule.destination);
         }

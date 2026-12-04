@@ -118,6 +118,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LeasedStream<S> {
 }
 
 impl ClientPrepared {
+    pub(crate) fn close(self: &Arc<Self>) {
+        if let Ok(mut guard) = self.state.try_lock() {
+            if let Some(state) = guard.take() {
+                state.connection.close(quinn::VarInt::from_u32(0), b"");
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let me = Arc::clone(self);
+            handle.spawn(async move {
+                if let Some(state) = me.state.lock().await.take() {
+                    state.connection.close(quinn::VarInt::from_u32(0), b"");
+                }
+            });
+        }
+    }
+
     /// 按与入站同形状的 `V2rayQuic` 参数约束出站资源。
     ///
     /// `V2rayQuic` 描述的是服务端视角；出站复用同一组字段限制空闲超时、

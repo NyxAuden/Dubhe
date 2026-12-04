@@ -215,9 +215,7 @@ impl Codec {
         let padding_start = output.len();
         output.resize(padding_start + padding, 0);
         if padding != 0 {
-            rustls::crypto::ring::default_provider()
-                .secure_random
-                .fill(&mut output[padding_start..])
+            aws_lc_rs::rand::fill(&mut output[padding_start..])
                 .map_err(|_| io::Error::other("VMess 安全随机源失败"))?;
         }
         self.sequence = sequence;

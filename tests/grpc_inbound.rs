@@ -101,7 +101,7 @@ fn vless_with_uuid(uuid: Vec<u8>, command: u8, target: SocketAddr) -> Vec<u8> {
     bytes
 }
 
-fn frame(data: &[u8]) -> prost::bytes::Bytes {
+fn frame(data: &[u8]) -> bytes::Bytes {
     let payload = Hunk {
         data: data.to_vec(),
     }
@@ -110,7 +110,7 @@ fn frame(data: &[u8]) -> prost::bytes::Bytes {
     wire.push(0);
     wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     wire.extend_from_slice(&payload);
-    prost::bytes::Bytes::from(wire)
+    bytes::Bytes::from(wire)
 }
 
 struct FrameReader {
@@ -200,7 +200,7 @@ async fn plain_client(
     address: SocketAddr,
     path: &str,
 ) -> (
-    SendStream<prost::bytes::Bytes>,
+    SendStream<bytes::Bytes>,
     FrameReader,
     tokio::task::JoinHandle<Result<(), h2::Error>>,
 ) {
@@ -217,7 +217,7 @@ async fn plain_client(
 }
 
 async fn vless_tcp_round_trip(
-    stream: &mut SendStream<prost::bytes::Bytes>,
+    stream: &mut SendStream<bytes::Bytes>,
     body: &mut FrameReader,
     target: SocketAddr,
 ) {
@@ -231,7 +231,7 @@ async fn vless_tcp_round_trip(
     );
     stream.send_data(frame(b"hello-over-grpc"), false).unwrap();
     assert_eq!(body.next().await.expect("回显载荷"), b"hello-over-grpc");
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let trailers = timeout(WAIT, body.body.trailers())
         .await
         .unwrap()
@@ -329,7 +329,7 @@ async fn wrong_path_or_content_type_is_rejected_before_authentication() {
 }
 
 async fn rejected_status(
-    send_request: &mut h2::client::SendRequest<prost::bytes::Bytes>,
+    send_request: &mut h2::client::SendRequest<bytes::Bytes>,
     request: http::Request<()>,
 ) -> http::StatusCode {
     let (response, stream) = send_request.send_request(request, true).unwrap();
@@ -432,13 +432,11 @@ async fn multi_hunk_path_is_accepted_when_configured() {
     let mut wire = vec![0];
     wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     wire.extend_from_slice(&payload);
-    stream
-        .send_data(prost::bytes::Bytes::from(wire), false)
-        .unwrap();
+    stream.send_data(bytes::Bytes::from(wire), false).unwrap();
     assert_eq!(body.next().await.expect("VLESS应答"), vec![0, 0]);
     stream.send_data(frame(b"multi"), false).unwrap();
     assert_eq!(body.next().await.expect("回显"), b"multi");
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     drop(stream);
     drop(body);
     driver.abort();
@@ -560,7 +558,7 @@ async fn tls_h2(
 /// 测试端把gRPC消息流适配成字节流，供独立VMess客户端复用。
 fn client_bridge(
     response: h2::client::ResponseFuture,
-    mut send: SendStream<prost::bytes::Bytes>,
+    mut send: SendStream<bytes::Bytes>,
 ) -> DuplexStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut pump_read, mut pump_write) = tokio::io::split(bridge);
@@ -602,7 +600,7 @@ fn client_bridge(
         loop {
             let read = pump_read.read(&mut buffer).await.unwrap();
             if read == 0 {
-                let _ = send.send_data(prost::bytes::Bytes::new(), true);
+                let _ = send.send_data(bytes::Bytes::new(), true);
                 break;
             }
             let _ = send.send_data(frame(&buffer[..read]), false);
@@ -637,7 +635,7 @@ async fn trojan_grpc_plaintext_relays_tcp() {
         )
         .unwrap();
     assert_eq!(body.next().await.expect("Trojan回显"), b"trojan-over-grpc");
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let trailers = timeout(WAIT, body.body.trailers())
         .await
         .unwrap()
@@ -679,7 +677,7 @@ async fn trojan_grpc_tls_requires_and_negotiates_h2() {
         body.next().await.expect("Trojan TLS 回显"),
         b"trojan-over-grpc-tls"
     );
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let trailers = timeout(WAIT, body.body.trailers())
         .await
         .unwrap()
@@ -713,7 +711,7 @@ async fn vless_grpc_native_udp_preserves_packet_boundaries() {
     stream.send_data(frame(&third), false).unwrap();
     assert_eq!(body.vless_udp_packet().await, b"third");
 
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, body.body.trailers()).await;
     drop(stream);
     drop(body);
@@ -756,7 +754,7 @@ async fn trojan_grpc_udp_round_trip_multiple_targets() {
     assert_eq!(address, two.address);
     assert_eq!(payload, b"third");
 
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, body.body.trailers()).await;
     drop(stream);
     drop(body);
@@ -796,7 +794,7 @@ async fn vmess_grpc_tls_relays_tcp_and_preserves_half_close() {
 }
 
 /// 按对端capacity分块写一条完整gRPC消息；用于超过发送缓冲的大消息。
-async fn send_wire(stream: &mut SendStream<prost::bytes::Bytes>, wire: prost::bytes::Bytes) {
+async fn send_wire(stream: &mut SendStream<bytes::Bytes>, wire: bytes::Bytes) {
     let mut offset = 0;
     while offset < wire.len() {
         let length = (wire.len() - offset).min(16 * 1024);
@@ -852,7 +850,7 @@ async fn bad_identity_does_not_disturb_other_rpc_on_same_connection() {
 
     drop(bad);
     drop(bad_body);
-    good.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    good.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, good_body.body.trailers()).await;
     drop(good);
     drop(good_body);
@@ -944,7 +942,7 @@ async fn vless_grpc_xudp_new_keep_and_end_round_trip() {
     .await
     .expect("End后必须回收UDP关联");
 
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, body.body.trailers()).await;
     drop(stream);
     drop(body);
@@ -1116,10 +1114,7 @@ async fn rpc_without_authentication_keeps_permit_and_is_closed_at_deadline() {
         let started = tokio::time::Instant::now();
         let (mut stream, _body, driver) = plain_client(server.address, "/GunService/Tun").await;
         stream
-            .send_data(
-                prost::bytes::Bytes::from_static(&[0, 0, 0, 0, 2, 0xff]),
-                false,
-            )
+            .send_data(bytes::Bytes::from_static(&[0, 0, 0, 0, 2, 0xff]), false)
             .unwrap();
         let rejected_before = server.stats.snapshot().rejected;
         let mut denied = TcpStream::connect(server.address).await.unwrap();
@@ -1150,7 +1145,7 @@ async fn truncated_authentication_message_never_dials() {
     let (mut stream, mut body, driver) = plain_client(server.address, "/GunService/Tun").await;
     let request = vless_request(address);
     stream.send_data(frame(&request[..10]), false).unwrap();
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     if let Ok(Some(_)) = timeout(Duration::from_millis(500), body.next()).await {
         panic!("截断认证不得产生业务响应");
     }
@@ -1175,9 +1170,7 @@ async fn oversized_message_prefix_is_rejected_before_dial() {
     let mut wire = vec![0u8];
     wire.extend_from_slice(&((1u32 << 20) + 1).to_be_bytes());
     wire.extend_from_slice(&vless_request(address));
-    stream
-        .send_data(prost::bytes::Bytes::from(wire), false)
-        .unwrap();
+    stream.send_data(bytes::Bytes::from(wire), false).unwrap();
     if let Ok(Some(_)) = timeout(Duration::from_millis(500), body.next()).await {
         panic!("超过1MiB的消息不得产生业务响应");
     }
@@ -1227,7 +1220,7 @@ async fn large_messages_cross_poll_budgets_and_flow_control() {
         stream.send_data(frame(small), false).unwrap();
         expected.extend_from_slice(small);
     }
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
 
     let received = timeout(WAIT, sink)
         .await
@@ -1286,7 +1279,7 @@ async fn stop_drains_active_rpc_and_stops_admitting_new_ones() {
     };
     assert!(rejected, "stop后新RPC必须被拒绝");
 
-    first.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    first.send_data(bytes::Bytes::new(), true).unwrap();
     let trailers = timeout(WAIT, body.body.trailers())
         .await
         .expect("stop后应完成尾帧")
@@ -1326,7 +1319,7 @@ async fn target_half_close_allows_continued_uplink() {
     assert_eq!(body.next().await.expect("目标先FIN的数据"), b"early");
 
     stream.send_data(frame(b"after-target-fin"), false).unwrap();
-    stream.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    stream.send_data(bytes::Bytes::new(), true).unwrap();
     assert_eq!(
         timeout(WAIT, target).await.unwrap().unwrap(),
         b"after-target-fin"
@@ -1432,8 +1425,8 @@ async fn one_connection_muxes_multiple_identities_and_targets() {
         "同一物理TCP只计一次"
     );
 
-    first.send_data(prost::bytes::Bytes::new(), true).unwrap();
-    second.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    first.send_data(bytes::Bytes::new(), true).unwrap();
+    second.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, first_body.body.trailers()).await;
     let _ = timeout(WAIT, second_body.body.trailers()).await;
     drop(first);
@@ -1552,8 +1545,8 @@ async fn trojan_grpc_split_digest_and_second_user() {
         b"second-user"
     );
 
-    first.send_data(prost::bytes::Bytes::new(), true).unwrap();
-    second.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    first.send_data(bytes::Bytes::new(), true).unwrap();
+    second.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, first_body.body.trailers()).await;
     let _ = timeout(WAIT, second_body.body.trailers()).await;
     drop(first);
@@ -1609,12 +1602,12 @@ async fn grpc_stream_gauge_and_per_connection_limit_are_enforced() {
         "超过每连接上限的RPC不得提前完成"
     );
 
-    first.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    first.send_data(bytes::Bytes::new(), true).unwrap();
     let _ = timeout(WAIT, body.body.trailers()).await;
     let response = timeout(WAIT, response).await.unwrap().unwrap();
     assert_eq!(response.status(), 200);
     let mut second = second;
-    second.send_data(prost::bytes::Bytes::new(), true).unwrap();
+    second.send_data(bytes::Bytes::new(), true).unwrap();
     drop(second);
     drop(first);
     drop(body);
@@ -1810,9 +1803,7 @@ async fn invalid_uplink_frame_after_auth_reports_non_zero_status() {
     // 随后发送一个长度前缀超限的非法帧，上行 pump 会以 InvalidData 结束。
     let mut bad = vec![0u8];
     bad.extend_from_slice(&((1u32 << 20) + 1).to_be_bytes());
-    stream
-        .send_data(prost::bytes::Bytes::from(bad), false)
-        .unwrap();
+    stream.send_data(bytes::Bytes::from(bad), false).unwrap();
 
     let status = timeout(Duration::from_secs(15), body.final_status())
         .await

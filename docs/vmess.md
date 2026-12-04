@@ -50,7 +50,7 @@ cargo build --locked
 
 1. **原生cmd2**：固定请求目标，一个解密chunk恰一数据报，不插入VLESS数据报长度、不跨块拆并。空chunk是终止，不能表达空UDP业务。
 2. **packetaddr**：只在显式开启后接受精确保留控制域。每chunk为 `01|IPv4[4]|portBE16|payload`（7字节头）或 `02|IPv6[16]|portBE16|payload`（19字节头），没有域名类型。回程编码真实来源IP；完整地址头可携带空业务。短头/未知类型/端口0拒绝，不从下一chunk补头。关闭开关仍拦截保留域，绝不普通DNS解析；真实逐包目标走路由。
-3. **Mux.Cool/cmd3**：正文作为字节流直接接完整 Mux，不发送 VLESS 的 `00 00`；命令 3 的 TCP 与 UDP 会话都可使用。UDP New/GlobalID 默认准入，`xudp:false` 时该会话收到 `End+Error`，承载保持。多会话/逐包目标/End/Keep/KeepAlive 按 Mux 语义处理；GlobalID 为进程级去重，后到连接接管时旧会话收到 `End+Error`，最后一个会话结束后保留 1 分钟供跨承载续接。零长度 UDP 边界保留，空载荷按 0 字节计量。详见 [Mux 说明](mux.md)。
+3. **Mux.Cool/cmd3**：正文作为字节流直接接完整 Mux，不发送 VLESS 的 `00 00`；命令 3 的 TCP 与 UDP 会话都可使用。UDP New/GlobalID 默认准入，`xudp:false` 时该会话收到 `End+Error`，承载保持。多会话/逐包目标/End/Keep/KeepAlive 按 Mux 语义处理；GlobalID 为进程级去重，后到连接接管时旧会话收到 `End+Error`，最后一个会话结束后保留 1 分钟供跨承载续接。零长度 UDP 边界保留，空载荷按 0 字节计量。详见 [Mux 说明](mux.md)。出站侧同样支持配置 `packet_encoding: "packetaddr"` 或 `"xudp"`（省略则走原生逐目标 cmd2，见 `examples/vmess-udp-outbound.json`）。
 
 ### 数据报大小不是统一65507
 

@@ -157,13 +157,14 @@ pub(crate) async fn serve(
                             .remove(&key);
                     })),
                 };
-                tasks.spawn(driver.run(shared, wake));
+                let tracker = ctx.children.clone();
+                tasks.spawn(tracker.track_future(driver.run(shared, wake)));
                 let config = config.clone();
                 let tls = tls.clone();
                 let vmess = vmess.clone();
                 let ctx = ctx.clone();
                 let force = force.clone();
-                tasks.spawn(async move {
+                tasks.spawn(tracker.track_future(async move {
                     let _slot = slot;
                     let _gauge = ctx.stats.enter(Gauge::Connection);
                     let result = tokio::select! {
@@ -181,12 +182,21 @@ pub(crate) async fn serve(
                             reason = ?error.kind()
                         );
                     }
-                });
+                }));
                 let _ = sender.try_send(segments);
             }
         }
     }
-    // stop 已取消：driver 收到信号后发送 Terminate 并释放会话；协议任务随流关闭结束。
+    // stop 已取消：driver 收到信号后发送 Terminate 并释放会话；若触发 force 则立即中止。
+    if force.is_cancelled() {
+        tasks.abort_all();
+    } else {
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => tasks.abort_all(),
+            _ = async { while tasks.join_next().await.is_some() {} } => {}
+        }
+    }
     while tasks.join_next().await.is_some() {}
     Ok(())
 }

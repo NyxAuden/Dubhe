@@ -426,7 +426,7 @@ impl Device for DeviceState {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ip;
         capabilities.max_transmission_unit = self.mtu;
-        capabilities.max_burst_size = Some(1);
+        capabilities.max_burst_size = Some(64);
         capabilities
     }
 }
@@ -457,6 +457,7 @@ struct NatEntry {
     spawned: bool,
     last_activity: Instant,
     cancel: CancellationToken,
+    udp_notify: Option<Arc<Notify>>,
 }
 
 struct PeerRuntime {
@@ -477,6 +478,7 @@ struct Inner {
     tcp_flows: usize,
     udp_flows: usize,
     wakers: Vec<Waker>,
+    scratch: Vec<u8>,
     closed: bool,
     last_cleanup: Instant,
 }
@@ -490,6 +492,8 @@ struct HandshakeWindow {
     started: Instant,
     count: u32,
 }
+
+const MAX_HANDSHAKE_IPS: usize = 4096;
 
 /// 已绑定 UdpSocket 上的 WireGuard 服务端。
 ///
@@ -522,7 +526,7 @@ pub struct WireguardServer {
     outgoing: Mutex<VecDeque<Outgoing>>,
     notify: Notify,
     shutdown: Notify,
-    handshake_window: Mutex<HandshakeWindow>,
+    handshake_windows: Mutex<HashMap<IpAddr, HandshakeWindow>>,
     relays: Mutex<JoinSet<()>>,
     stats: Stats,
 }
@@ -559,7 +563,7 @@ impl WireguardServer {
             let slot = (index + 1) as u32;
             peer_slots.insert(peer.public_key, index);
             peers.push(PeerRuntime {
-                tunn: new_tunn(&config, peer, slot, Arc::clone(&rate_limiter)),
+                tunn: new_tunn(&config, peer, slot),
                 endpoint: None,
                 last_activity: Instant::now(),
             });
@@ -625,16 +629,14 @@ impl WireguardServer {
                 tcp_flows: 0,
                 udp_flows: 0,
                 wakers: Vec::new(),
+                scratch: vec![0u8; DATAGRAM],
                 closed: false,
                 last_cleanup: Instant::now(),
             }),
             outgoing: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
             shutdown: Notify::new(),
-            handshake_window: Mutex::new(HandshakeWindow {
-                started: Instant::now(),
-                count: 0,
-            }),
+            handshake_windows: Mutex::new(HashMap::new()),
             relays: Mutex::new(JoinSet::new()),
             stats: Stats::default(),
         })
@@ -688,13 +690,25 @@ impl WireguardServer {
                 _ = self.shutdown.notified() => return Ok(()),
                 _ = self.notify.notified() => {}
                 result = self.socket.recv_from(&mut buffer) => {
-                    let (length, sender) = result.map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("WireGuard 服务端 UDP 接收失败: {error}"),
-                        )
-                    })?;
-                    self.handle_datagram(&buffer[..length], sender);
+                    match result {
+                        Ok((length, sender)) => self.handle_datagram(&buffer[..length], sender),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                                    | io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            tracing::debug!(?error, "WireGuard 服务端 UDP 瞬时接收错误");
+                        }
+                        Err(error) => {
+                            return Err(io::Error::new(
+                                error.kind(),
+                                format!("WireGuard 服务端 UDP 接收失败: {error}"),
+                            ));
+                        }
+                    }
                 }
                 _ = ticker.tick() => {
                     self.tick();
@@ -771,22 +785,37 @@ impl WireguardServer {
             let Some(item) = next else {
                 return Ok(());
             };
-            self.socket
-                .send_to(&item.datagram, item.endpoint)
-                .await
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("WireGuard 服务端 UDP 发送失败: {error}"),
-                    )
-                })?;
-            self.stats.sent.fetch_add(1, Ordering::Relaxed);
+            match self.socket.send_to(&item.datagram, item.endpoint).await {
+                Ok(_) => {
+                    self.stats.sent.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    // 单个对端不可达/瞬时 EMSGSIZE/ENETUNREACH 仅丢包，不终止整个服务端。
+                    tracing::debug!(
+                        ?error,
+                        endpoint = %item.endpoint,
+                        "WireGuard 服务端 UDP 发送失败"
+                    );
+                    self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
-    fn allow_handshake(&self) -> bool {
-        let mut window = self.handshake_window.lock().unwrap_or_else(poisoned);
+    fn allow_handshake(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let mut windows = self.handshake_windows.lock().unwrap_or_else(poisoned);
         let now = Instant::now();
+        if windows.len() >= MAX_HANDSHAKE_IPS && !windows.contains_key(&ip) {
+            windows.retain(|_, window| now.duration_since(window.started) < Duration::from_secs(1));
+            if windows.len() >= MAX_HANDSHAKE_IPS {
+                return false;
+            }
+        }
+        let window = windows.entry(ip).or_insert(HandshakeWindow {
+            started: now,
+            count: 0,
+        });
         if now.duration_since(window.started) >= Duration::from_secs(1) {
             window.started = now;
             window.count = 0;
@@ -798,25 +827,41 @@ impl WireguardServer {
         true
     }
 
+    fn prune_handshake_windows(&self, now: Instant) {
+        let mut windows = self.handshake_windows.lock().unwrap_or_else(poisoned);
+        windows.retain(|_, window| now.duration_since(window.started) < Duration::from_secs(2));
+    }
+
     fn handle_datagram(self: &Arc<Self>, datagram: &[u8], sender: SocketAddr) {
         self.stats.received.fetch_add(1, Ordering::Relaxed);
-        match Tunn::parse_incoming_packet(datagram) {
+        // 先经 boringtun RateLimiter 验证 MAC1（轻量 Blake2s，无 X25519）；
+        // 过载时直接发送无状态 CookieReply，彻底消除 pre-MAC1 全局配额 DoS。
+        let mut cookie_buf = [0u8; 64];
+        match self
+            .rate_limiter
+            .verify_packet(Some(sender.ip()), datagram, &mut cookie_buf)
+        {
             Ok(Packet::HandshakeInit(init)) => self.handle_handshake(&init, datagram, sender),
             Ok(Packet::PacketData(packet)) => {
-                self.handle_data(packet.receiver_idx, datagram, sender)
+                self.handle_data(packet.receiver_idx, datagram, sender, true)
             }
             // 服务端通常只作为 responder；但 boringtun 在无会话时可能由
             // `encapsulate` 主动发起握手，此路径用于接收对应 response。
             Ok(Packet::HandshakeResponse(packet)) => {
-                self.handle_data(packet.receiver_idx, datagram, sender)
+                self.handle_data(packet.receiver_idx, datagram, sender, true)
             }
-            // 仅当服务端因无会话而主动发起握手时才会收到 cookie reply；
-            // 其 receiver_index 同样落在本端 slot 空间内，交给 Tunn 校验。
+            // CookieReply 不携带 peer 身份认证；绝不能借此覆盖 peer.endpoint 造成漫游劫持。
             Ok(Packet::PacketCookieReply(packet)) => {
-                self.handle_data(packet.receiver_idx, datagram, sender)
+                self.handle_data(packet.receiver_idx, datagram, sender, false)
             }
-            Err(error) => {
-                tracing::debug!(?error, "WireGuard 服务端丢弃无法解析的报文");
+            Err(TunnResult::WriteToNetwork(cookie_reply)) => {
+                self.queue_datagram(sender, cookie_reply.to_vec());
+            }
+            Err(TunnResult::Err(error)) => {
+                tracing::debug!(?error, "WireGuard 服务端拒绝无效或 MAC1 失败报文");
+                self.reject(RejectKind::Invalid);
+            }
+            Err(_) => {
                 self.reject(RejectKind::Invalid);
             }
         }
@@ -828,11 +873,11 @@ impl WireguardServer {
         datagram: &[u8],
         sender: SocketAddr,
     ) {
-        if !self.allow_handshake() {
+        if !self.allow_handshake(sender.ip()) {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // 只解析静态公钥，不做任何信任决定；真正的 MAC1/时间戳重放校验在
+        // 只解析静态公钥，不做任何信任决定；真正的静态密钥与 TAI64N 时间戳重放校验在
         // `Tunn::decapsulate` 中完成。
         let half = match parse_handshake_anon(&self.private, &self.public, init) {
             Ok(half) => half,
@@ -852,17 +897,15 @@ impl WireguardServer {
             if inner.closed {
                 return;
             }
-            let mut scratch = vec![0u8; DATAGRAM];
             let mut sends = Vec::new();
             let mut plain = Vec::new();
             let mut new_udp = Vec::new();
             let mut accepted = false;
             let mut failed = false;
             {
-                let peer = &mut inner.peers[index];
-                let mut result = peer
-                    .tunn
-                    .decapsulate(Some(sender.ip()), datagram, &mut scratch);
+                let Inner { peers, scratch, .. } = &mut *inner;
+                let peer = &mut peers[index];
+                let mut result = peer.tunn.decapsulate(Some(sender.ip()), datagram, scratch);
                 loop {
                     match result {
                         TunnResult::Done => break,
@@ -879,12 +922,12 @@ impl WireguardServer {
                                 accepted = true;
                             }
                             sends.push(data.to_vec());
-                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], &mut scratch);
+                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], scratch);
                         }
                         TunnResult::WriteToTunnelV4(data, _)
                         | TunnResult::WriteToTunnelV6(data, _) => {
                             plain.push(data.to_vec());
-                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], &mut scratch);
+                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], scratch);
                         }
                     }
                 }
@@ -907,17 +950,21 @@ impl WireguardServer {
             (sends, spawns, new_udp)
         };
         for datagram in sends {
-            self.queue_datagram(sender, &datagram);
+            self.queue_datagram(sender, datagram);
         }
-        for key in spawns {
-            self.spawn_tcp_relay(key);
-        }
+        self.spawn_tcp_relays(spawns);
         for key in new_udp {
             self.spawn_udp_relay(key);
         }
     }
 
-    fn handle_data(self: &Arc<Self>, receiver_index: u32, datagram: &[u8], sender: SocketAddr) {
+    fn handle_data(
+        self: &Arc<Self>,
+        receiver_index: u32,
+        datagram: &[u8],
+        sender: SocketAddr,
+        allow_roaming: bool,
+    ) {
         // slot = 24 位 peer 分片，低 8 位是 boringtun 的会话计数器。
         let slot = (receiver_index >> 8) as usize;
         if slot == 0 || slot > self.config.peers.len() {
@@ -926,12 +973,11 @@ impl WireguardServer {
         }
         let index = slot - 1;
 
-        let (sends, spawns, new_udp) = {
+        let (sends, spawns, new_udp, endpoint) = {
             let mut inner = self.inner.lock().unwrap_or_else(poisoned);
             if inner.closed {
                 return;
             }
-            let mut scratch = vec![0u8; DATAGRAM];
             let mut sends = Vec::new();
             let mut plain = Vec::new();
             let mut new_udp = Vec::new();
@@ -939,15 +985,15 @@ impl WireguardServer {
             let mut accepted = false;
             let mut first = true;
             {
-                let peer = &mut inner.peers[index];
-                let mut result = peer
-                    .tunn
-                    .decapsulate(Some(sender.ip()), datagram, &mut scratch);
+                let Inner { peers, scratch, .. } = &mut *inner;
+                let peer = &mut peers[index];
+                let mut result = peer.tunn.decapsulate(Some(sender.ip()), datagram, scratch);
                 loop {
                     match result {
                         TunnResult::Done => {
-                            // 空载荷 keepalive 也经过完整认证；刷新 endpoint 与活跃时间。
-                            if first {
+                            // 仅已认证的空载荷 keepalive 可刷新 endpoint 与活跃时间；
+                            // PacketCookieReply 不允许刷新 endpoint。
+                            if first && allow_roaming {
                                 accepted = true;
                             }
                             break;
@@ -959,14 +1005,16 @@ impl WireguardServer {
                         }
                         TunnResult::WriteToNetwork(data) => {
                             sends.push(data.to_vec());
-                            accepted = true;
-                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], &mut scratch);
+                            if allow_roaming {
+                                accepted = true;
+                            }
+                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], scratch);
                         }
                         TunnResult::WriteToTunnelV4(data, _)
                         | TunnResult::WriteToTunnelV6(data, _) => {
                             plain.push(data.to_vec());
                             accepted = true;
-                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], &mut scratch);
+                            result = peer.tunn.decapsulate(Some(sender.ip()), &[], scratch);
                         }
                     }
                     first = false;
@@ -985,22 +1033,13 @@ impl WireguardServer {
                 }
             }
             let spawns = self.pump_stack(&mut inner);
-            (sends, spawns, new_udp)
+            let endpoint = inner.peers[index].endpoint.unwrap_or(sender);
+            (sends, spawns, new_udp, endpoint)
         };
-        let endpoint = self
-            .inner
-            .lock()
-            .unwrap_or_else(poisoned)
-            .peers
-            .get(index)
-            .and_then(|peer| peer.endpoint)
-            .unwrap_or(sender);
         for datagram in sends {
-            self.queue_datagram(endpoint, &datagram);
+            self.queue_datagram(endpoint, datagram);
         }
-        for key in spawns {
-            self.spawn_tcp_relay(key);
-        }
+        self.spawn_tcp_relays(spawns);
         for key in new_udp {
             self.spawn_udp_relay(key);
         }
@@ -1021,9 +1060,14 @@ impl WireguardServer {
             self.reject(RejectKind::Invalid);
             return None;
         };
-        if info.destination.ip().is_unspecified()
-            || info.destination.ip().is_multicast()
-            || info.destination.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
+        let src_ip = info.source.ip().to_canonical();
+        let dst_ip = info.destination.ip().to_canonical();
+        if src_ip.is_unspecified()
+            || src_ip.is_multicast()
+            || src_ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+            || dst_ip.is_unspecified()
+            || dst_ip.is_multicast()
+            || dst_ip == IpAddr::V4(Ipv4Addr::BROADCAST)
             || info.destination.port() == 0
             || info.source.port() == 0
         {
@@ -1033,7 +1077,7 @@ impl WireguardServer {
         let allowed = self.config.peers[peer_index]
             .allowed_ips
             .iter()
-            .any(|network| network.contains(&info.source.ip()));
+            .any(|network| network.contains(&src_ip));
         if !allowed {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1086,6 +1130,7 @@ impl WireguardServer {
                             spawned: false,
                             last_activity: Instant::now(),
                             cancel: CancellationToken::new(),
+                            udp_notify: None,
                         },
                     );
                     (port, NatKind::Tcp, false)
@@ -1131,6 +1176,7 @@ impl WireguardServer {
                             spawned: true,
                             last_activity: Instant::now(),
                             cancel: CancellationToken::new(),
+                            udp_notify: Some(Arc::new(Notify::new())),
                         },
                     );
                     (port, NatKind::Udp, true)
@@ -1163,6 +1209,8 @@ impl WireguardServer {
     }
 
     /// 推进 smoltcp；返回刚刚完成握手、需要派生 relay 任务的 TCP flow。
+    /// 调用方必须释放 `inner` 锁后立即调用 `spawn_tcp_relays`。
+    #[must_use]
     fn pump_stack(&self, inner: &mut Inner) -> Vec<FlowKey> {
         if inner.closed {
             return Vec::new();
@@ -1180,15 +1228,26 @@ impl WireguardServer {
         {
             let Inner { flows, sockets, .. } = inner;
             for (key, entry) in flows.iter_mut() {
-                if entry.kind != NatKind::Tcp || entry.spawned {
-                    continue;
-                }
-                if matches!(
-                    sockets.get::<tcp::Socket>(entry.handle).state(),
-                    tcp::State::Established | tcp::State::CloseWait
-                ) {
-                    entry.spawned = true;
-                    spawns.push(key.clone());
+                match entry.kind {
+                    NatKind::Tcp => {
+                        if entry.spawned {
+                            continue;
+                        }
+                        if matches!(
+                            sockets.get::<tcp::Socket>(entry.handle).state(),
+                            tcp::State::Established | tcp::State::CloseWait
+                        ) {
+                            entry.spawned = true;
+                            spawns.push(key.clone());
+                        }
+                    }
+                    NatKind::Udp => {
+                        if let Some(notify) = &entry.udp_notify
+                            && sockets.get::<udp::Socket>(entry.handle).can_recv()
+                        {
+                            notify.notify_one();
+                        }
+                    }
                 }
             }
         }
@@ -1198,6 +1257,12 @@ impl WireguardServer {
             waker.wake();
         }
         spawns
+    }
+
+    fn spawn_tcp_relays(self: &Arc<Self>, spawns: Vec<FlowKey>) {
+        for key in spawns {
+            self.spawn_tcp_relay(key);
+        }
     }
 
     /// 将 smoltcp 产生的 IP 报文还原为原始源地址并封装进对应 peer 的隧道。
@@ -1220,15 +1285,14 @@ impl WireguardServer {
             self.reject(RejectKind::Invalid);
             return;
         }
-        let peer = &mut inner.peers[key.peer];
+        let Inner { peers, scratch, .. } = inner;
+        let peer = &mut peers[key.peer];
         let Some(endpoint) = peer.endpoint else {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let mut scratch = vec![0u8; DATAGRAM];
-        if let TunnResult::WriteToNetwork(data) = peer.tunn.encapsulate(&packet, &mut scratch) {
-            let datagram = data.to_vec();
-            self.queue_datagram(endpoint, &datagram);
+        if let TunnResult::WriteToNetwork(data) = peer.tunn.encapsulate(&packet, scratch) {
+            self.queue_datagram(endpoint, data.to_vec());
         } else {
             // 无会话时 boringtun 会把报文放入其有界队列；队列满则静默丢弃，
             // 这里只把本轮未能发送计入统计。
@@ -1236,51 +1300,44 @@ impl WireguardServer {
         }
     }
 
-    fn queue_datagram(&self, endpoint: SocketAddr, datagram: &[u8]) {
+    fn queue_datagram(&self, endpoint: SocketAddr, datagram: Vec<u8>) {
         let mut queue = self.outgoing.lock().unwrap_or_else(poisoned);
         if queue.len() >= self.config.max_queued_datagrams {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        queue.push_back(Outgoing {
-            endpoint,
-            datagram: datagram.to_vec(),
-        });
+        queue.push_back(Outgoing { endpoint, datagram });
         drop(queue);
         self.notify.notify_one();
     }
 
     fn tick(self: &Arc<Self>) {
-        // boringtun 的共享限速器需要外部周期性重置计数。
-        self.rate_limiter.reset_count();
-        let spawns;
-        {
+        let mut cleanup_now = None;
+        let spawns = {
             let mut inner = self.inner.lock().unwrap_or_else(poisoned);
             if inner.closed {
                 return;
             }
 
             let mut reset = Vec::new();
-            for index in 0..inner.peers.len() {
-                let endpoint = inner.peers[index].endpoint;
-                if endpoint.is_none() {
-                    continue;
-                }
-                let mut scratch = vec![0u8; DATAGRAM];
-                match inner.peers[index].tunn.update_timers(&mut scratch) {
-                    TunnResult::WriteToNetwork(data) => {
-                        if let Some(endpoint) = endpoint {
-                            let datagram = data.to_vec();
-                            self.queue_datagram(endpoint, &datagram);
+            {
+                let Inner { peers, scratch, .. } = &mut *inner;
+                for (index, peer) in peers.iter_mut().enumerate() {
+                    let Some(endpoint) = peer.endpoint else {
+                        continue;
+                    };
+                    match peer.tunn.update_timers(scratch) {
+                        TunnResult::WriteToNetwork(data) => {
+                            self.queue_datagram(endpoint, data.to_vec());
                         }
+                        TunnResult::Err(error) => {
+                            tracing::debug!(?error, "WireGuard 服务端 peer 会话过期");
+                            reset.push(index);
+                        }
+                        TunnResult::Done
+                        | TunnResult::WriteToTunnelV4(_, _)
+                        | TunnResult::WriteToTunnelV6(_, _) => {}
                     }
-                    TunnResult::Err(error) => {
-                        tracing::debug!(?error, "WireGuard 服务端 peer 会话过期");
-                        reset.push(index);
-                    }
-                    TunnResult::Done
-                    | TunnResult::WriteToTunnelV4(_, _)
-                    | TunnResult::WriteToTunnelV6(_, _) => {}
                 }
             }
             for index in reset {
@@ -1291,6 +1348,7 @@ impl WireguardServer {
             let now = Instant::now();
             if now.duration_since(inner.last_cleanup) >= CLEANUP_INTERVAL {
                 inner.last_cleanup = now;
+                cleanup_now = Some(now);
                 let stale: Vec<FlowKey> = inner
                     .flows
                     .iter()
@@ -1325,11 +1383,14 @@ impl WireguardServer {
                 }
             }
 
-            spawns = self.pump_stack(&mut inner);
+            self.pump_stack(&mut inner)
+        };
+        if let Some(now) = cleanup_now {
+            // boringtun 共享限速器与每 IP 窗口均以 1 秒为周期重置。
+            self.rate_limiter.reset_count();
+            self.prune_handshake_windows(now);
         }
-        for key in spawns {
-            self.spawn_tcp_relay(key);
-        }
+        self.spawn_tcp_relays(spawns);
     }
 
     fn reset_peer(&self, inner: &mut Inner, index: usize) {
@@ -1338,7 +1399,7 @@ impl WireguardServer {
         inner.peers[index].tunn.set_static_private(
             x25519::StaticSecret::from(self.config.private_key),
             self.public,
-            Some(Arc::clone(&self.rate_limiter)),
+            None,
         );
         inner.peers[index].endpoint = None;
         inner.peers[index].last_activity = Instant::now();
@@ -1389,6 +1450,11 @@ impl WireguardServer {
         };
         let handle = entry.handle;
         let cancel = entry.cancel.clone();
+        let udp_notify = entry
+            .udp_notify
+            .clone()
+            .unwrap_or_else(|| Arc::new(Notify::new()));
+        drop(inner);
         let server = Arc::clone(self);
         let mut tasks = self.relays.lock().unwrap_or_else(poisoned);
         while tasks.try_join_next().is_some() {}
@@ -1396,7 +1462,7 @@ impl WireguardServer {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                _ = run_udp_relay(server, key, handle) => {}
+                _ = run_udp_relay(server, key, handle, udp_notify) => {}
             }
         });
     }
@@ -1407,14 +1473,16 @@ impl WireguardServer {
             return Err(());
         }
         let socket = inner.sockets.get_mut::<udp::Socket>(handle);
-        let mut buffer = vec![0u8; UDP_BUFFER];
-        match socket.recv_slice(&mut buffer) {
-            Ok((length, _metadata)) => {
-                buffer.truncate(length);
+        if !socket.can_recv() {
+            return Ok(None);
+        }
+        match socket.recv() {
+            Ok((payload, _metadata)) => {
+                let bytes = payload.to_vec();
                 if let Some(entry) = inner.flows.get_mut(key) {
                     entry.last_activity = Instant::now();
                 }
-                Ok(Some(buffer))
+                Ok(Some(bytes))
             }
             Err(_) => Ok(None),
         }
@@ -1443,9 +1511,7 @@ impl WireguardServer {
         }
         let spawns = self.pump_stack(&mut inner);
         drop(inner);
-        for key in spawns {
-            self.spawn_tcp_relay(key);
-        }
+        self.spawn_tcp_relays(spawns);
         Ok(())
     }
 
@@ -1455,19 +1521,14 @@ impl WireguardServer {
     }
 }
 
-fn new_tunn(
-    config: &WireguardServerConfig,
-    peer: &WireguardPeerConfig,
-    slot: u32,
-    rate_limiter: Arc<RateLimiter>,
-) -> Tunn {
+fn new_tunn(config: &WireguardServerConfig, peer: &WireguardPeerConfig, slot: u32) -> Tunn {
     Tunn::new(
         x25519::StaticSecret::from(config.private_key),
         x25519::PublicKey::from(peer.public_key),
         peer.preshared_key,
         peer.keepalive_secs.filter(|seconds| *seconds != 0),
         slot,
-        Some(rate_limiter),
+        None,
     )
 }
 
@@ -1523,7 +1584,12 @@ async fn run_tcp_relay(server: Arc<WireguardServer>, key: FlowKey, cancel: Cance
     }
 }
 
-async fn run_udp_relay(server: Arc<WireguardServer>, key: FlowKey, handle: SocketHandle) {
+async fn run_udp_relay(
+    server: Arc<WireguardServer>,
+    key: FlowKey,
+    handle: SocketHandle,
+    udp_notify: Arc<Notify>,
+) {
     let target = key.destination;
     let relay = match server.dialer.dial_udp(target).await {
         Ok(relay) => relay,
@@ -1538,6 +1604,9 @@ async fn run_udp_relay(server: Arc<WireguardServer>, key: FlowKey, handle: Socke
         if server.is_closed() {
             break;
         }
+        let notified = udp_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         loop {
             match server.take_udp(&key, handle) {
                 Ok(Some(payload)) => {
@@ -1550,17 +1619,22 @@ async fn run_udp_relay(server: Arc<WireguardServer>, key: FlowKey, handle: Socke
                 Err(()) => return,
             }
         }
-        match tokio::time::timeout(Duration::from_millis(5), relay.recv(&mut buffer)).await {
-            Ok(Ok(length)) => {
-                if server.udp_reply(&key, &buffer[..length]).is_err() {
-                    break;
+        tokio::select! {
+            biased;
+            _ = notified => {}
+            result = relay.recv(&mut buffer) => {
+                match result {
+                    Ok(length) => {
+                        if server.udp_reply(&key, &buffer[..length]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, %target, "WireGuard UDP relay 接收失败");
+                        break;
+                    }
                 }
             }
-            Ok(Err(error)) => {
-                tracing::debug!(?error, %target, "WireGuard UDP relay 接收失败");
-                break;
-            }
-            Err(_) => {}
         }
     }
     server.release_flow(&key);
@@ -1577,7 +1651,7 @@ struct TunnelTcpStream {
 
 impl TunnelTcpStream {
     fn wait(&self, context: &mut TaskContext<'_>, write: bool) -> Poll<io::Result<()>> {
-        {
+        let spawns = {
             let mut inner = self.server.inner.lock().unwrap_or_else(poisoned);
             if inner.closed || self.cancel.is_cancelled() {
                 return Poll::Ready(Err(io::Error::new(
@@ -1596,12 +1670,22 @@ impl TunnelTcpStream {
                 socket.can_recv() || !socket.may_recv()
             };
             if ready {
-                drop(inner);
-                let mut inner = self.server.inner.lock().unwrap_or_else(poisoned);
-                let _ = self.server.pump_stack(&mut inner);
-                return Poll::Ready(Ok(()));
+                Some(self.server.pump_stack(&mut inner))
+            } else {
+                let waker = context.waker();
+                if !inner
+                    .wakers
+                    .iter()
+                    .any(|existing| existing.will_wake(waker))
+                {
+                    inner.wakers.push(waker.clone());
+                }
+                None
             }
-            inner.wakers.push(context.waker().clone());
+        };
+        if let Some(spawns) = spawns {
+            self.server.spawn_tcp_relays(spawns);
+            return Poll::Ready(Ok(()));
         }
         // 驱动 tick/收包会唤醒等待者；不能在 Pending 路径自唤醒造成忙轮询。
         Poll::Pending
@@ -1686,19 +1770,39 @@ impl AsyncWrite for TunnelTcpStream {
                         if let Some(entry) = inner.flows.get_mut(&this.key) {
                             entry.last_activity = Instant::now();
                         }
-                        let _ = this.server.pump_stack(&mut inner);
-                        if length == 0 && !buffer.is_empty() {
-                            inner.wakers.push(context.waker().clone());
+                        let spawns = this.server.pump_stack(&mut inner);
+                        let pending = length == 0 && !buffer.is_empty();
+                        if pending {
+                            let waker = context.waker();
+                            if !inner
+                                .wakers
+                                .iter()
+                                .any(|existing| existing.will_wake(waker))
+                            {
+                                inner.wakers.push(waker.clone());
+                            }
+                        }
+                        drop(inner);
+                        this.server.spawn_tcp_relays(spawns);
+                        if pending {
                             Poll::Pending
                         } else {
                             Poll::Ready(Ok(length))
                         }
                     }
                     Err(_) => {
-                        // 缓冲区满：注册 waker 后返回 Pending，由驱动重试。
-                        inner.wakers.push(context.waker().clone());
+                        // 缓冲区满：先推进协议栈腾出缓冲，再在注册 waker 后返回 Pending。
+                        let spawns = this.server.pump_stack(&mut inner);
+                        let waker = context.waker();
+                        if !inner
+                            .wakers
+                            .iter()
+                            .any(|existing| existing.will_wake(waker))
+                        {
+                            inner.wakers.push(waker.clone());
+                        }
                         drop(inner);
-                        this.server.pump();
+                        this.server.spawn_tcp_relays(spawns);
                         Poll::Pending
                     }
                 }
@@ -1715,14 +1819,17 @@ impl AsyncWrite for TunnelTcpStream {
         let this = self.get_mut();
         if !this.write_closed {
             this.write_closed = true;
-            let mut inner = this.server.inner.lock().unwrap_or_else(poisoned);
-            if !this.cancel.is_cancelled()
-                && let Some(entry) = inner.flows.get(&this.key)
-            {
-                let handle = entry.handle;
-                inner.sockets.get_mut::<tcp::Socket>(handle).close();
-            }
-            let _ = this.server.pump_stack(&mut inner);
+            let spawns = {
+                let mut inner = this.server.inner.lock().unwrap_or_else(poisoned);
+                if !this.cancel.is_cancelled()
+                    && let Some(entry) = inner.flows.get(&this.key)
+                {
+                    let handle = entry.handle;
+                    inner.sockets.get_mut::<tcp::Socket>(handle).close();
+                }
+                this.server.pump_stack(&mut inner)
+            };
+            this.server.spawn_tcp_relays(spawns);
         }
         Poll::Ready(Ok(()))
     }
@@ -1739,9 +1846,12 @@ impl Drop for TunnelTcpStream {
 
 impl WireguardServer {
     /// 推动一次协议栈（重传定时器、smoltcp、加密）。测试与 relay 内部使用。
-    fn pump(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(poisoned);
-        let _ = self.pump_stack(&mut inner);
+    fn pump(self: &Arc<Self>) {
+        let spawns = {
+            let mut inner = self.inner.lock().unwrap_or_else(poisoned);
+            self.pump_stack(&mut inner)
+        };
+        self.spawn_tcp_relays(spawns);
     }
 }
 

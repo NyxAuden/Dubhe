@@ -228,7 +228,7 @@ pub struct ShadowsocksInbound {
     pub users: Option<Vec<User>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VlessInbound {
     pub users: Vec<VlessUser>,
@@ -241,6 +241,21 @@ pub struct VlessInbound {
     pub decryption: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_transport: bool,
+}
+
+impl fmt::Debug for VlessInbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VlessInbound")
+            .field("users", &self.users)
+            .field("xudp", &self.xudp)
+            .field("fallbacks", &self.fallbacks)
+            .field(
+                "decryption",
+                &self.decryption.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_insecure_transport", &self.allow_insecure_transport)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

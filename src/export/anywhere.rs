@@ -27,7 +27,7 @@ pub(super) fn anywhere_proxy(node: &Node, index: usize) -> std::result::Result<V
     out.insert("port".into(), json!(node.port));
 
     match (&node.protocol, &node.credential) {
-        (Protocol::Vless, Credential::Uuid { uuid, flow }) => {
+        (Protocol::Vless, Credential::Uuid { uuid, flow, .. }) => {
             out.insert("protocol".into(), json!("vless"));
             out.insert("uuid".into(), json!(uuid));
             if let Some(flow) = flow {
@@ -115,7 +115,23 @@ pub(super) fn anywhere_proxy(node: &Node, index: usize) -> std::result::Result<V
                 }
                 Some(up)
             }
-            Transport::Xhttp { path, host, mode } => {
+            Transport::Xhttp {
+                path,
+                host,
+                mode,
+                h3,
+                headers,
+                non_default_placements,
+                ..
+            } => {
+                if *h3 {
+                    return Err("Anywhere 不支持 XHTTP/3（QUIC/HTTP3）".to_owned());
+                }
+                if *non_default_placements || !headers.is_empty() {
+                    return Err(
+                        "Anywhere AJSON 不支持 XHTTP 自定义 headers/placement/obfs".to_owned()
+                    );
+                }
                 let mut xhttp = json!({"type": "xhttp", "path": path, "mode": mode});
                 if let Some(host) = host {
                     xhttp["host"] = json!(host);

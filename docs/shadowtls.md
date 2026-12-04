@@ -40,9 +40,7 @@ Shadowsocks 入站。必须先替换随机密码；仓库不附带生产凭据�
   该连接只用于完成真实 TLS 握手，不承载内层业务。
 - `strict_mode` 为真时，若伪装服务器的 ServerHello 未声明 TLS 1.3，则不再
   认证内层流量，而是退化为透明双向复制。
-- `detour` 必须引用同配置内的明文 TCP 入站：`shadowsocks`、`snell`、
-  `socks5`、`http`、`mixed`，或不带证书的 `vmess`。指向自身、TLS 入站或
-  其他类型会在配置校验阶段拒绝。
+- `detour` 必须引用同配置内未启用 `security`（无 TLS/REALITY）的明文 TCP 入站：`shadowsocks`、`snell`、`socks5`、`http`、`mixed` 或明文 `vmess`。指向自身、带 TLS/REALITY 安全层的入站或其他类型会在配置校验阶段拒绝。
 
 ## 线协议要点
 

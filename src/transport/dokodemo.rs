@@ -225,13 +225,30 @@ pub(crate) async fn serve_udp(
     let mut sessions: HashMap<SocketAddr, Session> = HashMap::new();
     let mut tasks = JoinSet::new();
 
+    let mut failure: Option<io::Error> = None;
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
             _ = force.cancelled() => break,
             received = socket.recv_from(&mut buffer) => {
-                let (length, peer) = received?;
+                let (length, peer) = match received {
+                    Ok(value) => value,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
                 if length > ctx.limits.max_udp_payload {
                     ctx.stats.drop_packet();
                     continue;
@@ -297,7 +314,8 @@ pub(crate) async fn serve_udp(
                 let task_ctx = ctx.clone();
                 let task_last = last_used.clone();
                 let task_target = target.clone();
-                tasks.spawn(async move {
+                let tracker = ctx.children.clone();
+                tasks.spawn(tracker.track_future(async move {
                     let _slot = slot;
                     let _gauge = task_ctx.stats.enter(Gauge::Udp);
                     run_session(
@@ -310,7 +328,7 @@ pub(crate) async fn serve_udp(
                         task_last,
                     )
                     .await;
-                });
+                }));
                 if tx
                     .try_send(Datagram {
                         payload,
@@ -335,7 +353,10 @@ pub(crate) async fn serve_udp(
     sessions.clear();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    Ok(())
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 enum Upstream {

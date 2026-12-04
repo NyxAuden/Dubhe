@@ -116,7 +116,7 @@ Egress 与 Portal 一样是独立子系统：**不经过本内核 route/outbound
 }
 ```
 
-完整闭环由两部分组成：Portal 以 `out=egress` 运行，另有一个 Egress（可以是本内核同一配置里的顶层 `nw3_egress`，也可以是远端 Nowhere 实例）用同一共享密钥连接该 Portal 并注册。注册成功后，Portal 按 FIFO 把 Flow 交给可用 Egress；Egress 断开时由 `Registration` 的 `Drop` 自动摘除。
+完整闭环由两部分组成：Portal 以 `out=egress` 运行，另有一个 Egress（可以是本内核同一配置 `services` 里的 `nw3_egress`，也可以是远端 Nowhere 实例）用同一共享密钥连接该 Portal 并注册。注册成功后，Portal 按 FIFO 把 Flow 交给可用 Egress；Egress 断开时由 `Registration` 的 `Drop` 自动摘除。
 
 - **不回落直连**：`out=egress` 且没有可用 Egress 时，Flow 在 Nowhere 的 `flow_setup_timeout`（`NOW_FLOW_SETUP_TIMEOUT`）后失败，不会改用 `direct`。
 - **不经过本内核**：被分配的 Flow 由 Egress 侧拨出，仍**不经过本内核的 route/outbounds、统计与限额**；本内核只负责把 `out` 写进 URL。
@@ -147,7 +147,7 @@ Egress 与 Portal 一样是独立子系统：**不经过本内核 route/outbound
 Nowhere Portal 是同进程中的独立子系统；业务流量是否进入 Dubhe 转发链取决于出口模式：
 
 - **自行绑定端口**：TCP 与 UDP 都在 `run()` 阶段由 Portal 绑定，不在 `Server::bind` 阶段。因此 `local_addr` 返回的是配置值；端口被占用、证书不可读等问题会在启动进入 `ready` 之后才暴露为监听任务失败，而不是绑定阶段失败。
-- **独立出口的配置护栏**：仅 `out=direct` 经内部 relay；缺少 relay 时拒绝构造 Portal。Portal `out=egress`、显式 SOCKS 上游及顶层 `nw3_egress` 不能执行内核业务路由。配置含其中任何一个时，只允许 `route.rules` 为空且 `route.default` 指向 direct 类型（可声明但不使用 reject 出站）。已有混合部署须拆分进程；不要通过删除保护规则来迁移。放行配置不表示独立出口有 DNS、限额或统计保障，仍需进程外策略。
+- **独立出口的配置护栏**：仅 `out=direct` 经内部 relay；缺少 relay 时拒绝构造 Portal。Portal `out=egress`、显式 SOCKS 上游及 `services` 中的 `nw3_egress` 不能执行内核业务路由。配置含其中任何一个时，只允许 `route.rules` 为空且 `route.default` 指向 direct 类型（可声明但不使用 reject 出站）。已有混合部署须拆分进程；不要通过删除保护规则来迁移。放行配置不表示独立出口有 DNS、限额或统计保障，仍需进程外策略。
 - **独立日志**：`nowhere::Logger` 直接按自己的格式写 stdout/stderr，不经 `tracing` 结构化输出，也不受本内核日志配置控制。
 - **本地 IPC**：Portal 会在 `$TMPDIR/nowhere-telemetry-<uid>`（权限 0700）下建立每实例的 Unix 套接字与注册表文件，供 Nowhere 自带的 `status`/telemetry 访问。多个 NW3 入站各有独立实例 ID。IPC 建立失败只记录一行错误，不影响服务。
 - **运行时调优**：`NOW_*` 环境变量（握手超时、UDP 空闲、关闭超时、证书重载间隔等）由 Nowhere 自行读取，本内核配置不覆盖它们。

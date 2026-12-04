@@ -63,10 +63,13 @@ pub(crate) fn dual_stack_socket() -> io::Result<UdpSocket> {
 
 #[cfg(any(feature = "shadowsocks", feature = "anytls"))]
 fn shadowsocks_uot_target() -> Target {
-    Target {
-        host: Host::Domain("sp.v2.udp-over-tcp.arpa".to_owned()),
-        port: 0,
-    }
+    static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+    TARGET
+        .get_or_init(|| Target {
+            host: Host::Domain("sp.v2.udp-over-tcp.arpa".to_owned()),
+            port: 0,
+        })
+        .clone()
 }
 
 #[cfg(feature = "shadowsocks")]
@@ -472,34 +475,65 @@ impl UdpReader {
                 vmess::decode_packetaddr(bytes)
             }
             #[cfg(feature = "vmess")]
-            Self::VmessXudp(reader) => loop {
-                let Some(frame) = dubhe_mux::read_frame(&mut reader.read, &reader.budget).await?
-                else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "VMess XUDP 隧道已关闭",
-                    ));
-                };
-                match frame.status {
-                    dubhe_mux::Status::End => {
+            Self::VmessXudp(reader) => {
+                let mut empty_frames = 0u32;
+                loop {
+                    let Some(frame) =
+                        dubhe_mux::read_frame(&mut reader.read, &reader.budget).await?
+                    else {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "VMess XUDP 会话结束",
+                            "VMess XUDP 隧道已关闭",
+                        ));
+                    };
+                    if frame.id != 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "VMess XUDP 非法会话 ID",
                         ));
                     }
-                    dubhe_mux::Status::KeepAlive => continue,
-                    dubhe_mux::Status::New | dubhe_mux::Status::Keep => {
-                        if let Some(target) = frame.target {
-                            reader.last_target = Some(target);
+                    match frame.status {
+                        dubhe_mux::Status::End => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "VMess XUDP 会话结束",
+                            ));
                         }
-                        if let (Some(chunk), Some(target)) =
-                            (frame.payload, reader.last_target.clone())
-                        {
-                            return Ok((target, chunk.payload));
+                        dubhe_mux::Status::KeepAlive => {
+                            empty_frames += 1;
+                            if empty_frames > 64 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "VMess XUDP 连续空控制帧超限",
+                                ));
+                            }
+                        }
+                        dubhe_mux::Status::New | dubhe_mux::Status::Keep => {
+                            if let Some(target) = frame.target {
+                                if target.port == 0 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "VMess XUDP 目标端口不得为 0",
+                                    ));
+                                }
+                                reader.last_target = Some(target);
+                            }
+                            if let (Some(chunk), Some(target)) =
+                                (frame.payload, reader.last_target.clone())
+                            {
+                                return Ok((target, chunk.payload));
+                            }
+                            empty_frames += 1;
+                            if empty_frames > 64 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "VMess XUDP 连续无载荷帧超限",
+                                ));
+                            }
                         }
                     }
                 }
-            },
+            }
         }
     }
 }
@@ -526,6 +560,10 @@ struct Association {
     fixed: Option<Fixed>,
     /// 已认证用户的累计字节；未认证路径为 None。
     traffic: Option<Arc<crate::telemetry::UserCounters>>,
+    /// 单目标短周期路由缓存（1 秒），附带生成时的 `Context` 指针，
+    /// 避免高包率 UDP 逐包重跑全表选路，同时在上下文替换或 TTL 到期时立即失效。
+    route_cache: HashMap<Target, (Selected, Instant, usize)>,
+    last_expire: Instant,
 }
 /// AEAD-2022 UDP 的客户端会话标识：非零随机值，服务端按它隔离关联。
 #[cfg(feature = "shadowsocks")]
@@ -575,6 +613,8 @@ impl Association {
             lease,
             fixed: None,
             traffic: None,
+            route_cache: HashMap::new(),
+            last_expire: Instant::now(),
         }
     }
     fn failure_guard(&self) -> Option<DropGuard> {
@@ -586,7 +626,15 @@ impl Association {
         if self.fixed.is_some() {
             return;
         } // 固定请求只能随HTTP结束，不单独空闲回收后重建。
+        let now = Instant::now();
         let ttl = Duration::from_millis(self.ctx.limits.udp_idle_timeout_ms);
+        let interval = (ttl / 2).min(Duration::from_millis(500));
+        if now.duration_since(self.last_expire) < interval {
+            return;
+        }
+        self.last_expire = now;
+        self.route_cache
+            .retain(|_, (_, cached_at, _)| now.duration_since(*cached_at) < Duration::from_secs(1));
         self.mappings.retain(|_, mapping| {
             if mapping.task.is_finished()
                 || mapping
@@ -652,10 +700,28 @@ impl Association {
             fixed.selected.clone()
         } else {
             let route = crate::sniff::udp_route_target(&self.ctx, &self.inbound, &target, payload);
-            // 非固定入口保持首包嗅探/按报文选路，不因预备接口改变。
-            self.ctx
-                .udp_selected_routed(&self.inbound, &route, &target)
-                .await?
+            let now = Instant::now();
+            let ctx_id = Arc::as_ptr(&self.ctx) as usize;
+            if route == target
+                && let Some((cached, cached_at, cached_ctx)) = self.route_cache.get(&target)
+                && *cached_ctx == ctx_id
+                && now.duration_since(*cached_at) < Duration::from_secs(1)
+            {
+                cached.clone()
+            } else {
+                // 非固定入口保持首包嗅探/按报文选路，不因预备接口改变。
+                let selected = self
+                    .ctx
+                    .udp_selected_routed(&self.inbound, &route, &target)
+                    .await?;
+                if route == target
+                    && self.route_cache.len() < self.ctx.limits.max_udp_targets.max(64)
+                {
+                    self.route_cache
+                        .insert(target.clone(), (selected.clone(), now, ctx_id));
+                }
+                selected
+            }
         };
         self.expire();
         if let Some(tag) = selected.reverse {
@@ -682,7 +748,7 @@ impl Association {
         // 直接传递 `Arc`：此前每包都深拷贝一份出站配置，高包率下等于给
         // 每个数据报额外做若干次字符串/结构分配。
         if let Some(proxy) = selected.proxy.clone() {
-            return self.send_proxy(proxy, &target, payload).await;
+            return self.send_proxy(&selected, proxy, &target, payload).await;
         }
         self.prepare_direct(&selected, &target).await?;
         let mapping = self
@@ -868,6 +934,7 @@ impl Association {
             Some(Uplink::Vless(tunnels)) => tunnels.len(),
             #[cfg(feature = "vmess")]
             Some(Uplink::Vmess(tunnels)) => tunnels.len(),
+            Some(Uplink::Datagrams(targets)) => targets.len(),
             _ => 0,
         };
         self.mappings.len() + tunnels
@@ -950,6 +1017,7 @@ impl Association {
 
     async fn send_proxy(
         &mut self,
+        selected: &Selected,
         proxy: Arc<ProxyOutbound>,
         target: &Target,
         payload: &[u8],
@@ -957,6 +1025,8 @@ impl Association {
         self.prepare_proxy(proxy, target).await?;
         #[cfg(feature = "vmess")]
         let dns = self.ctx.dns.clone();
+        #[cfg(not(feature = "vmess"))]
+        let _ = selected;
         let relay = self
             .relay
             .as_mut()
@@ -1017,10 +1087,25 @@ impl Association {
             #[cfg(feature = "vmess")]
             Uplink::VmessPacketAddr(writer) => {
                 let resolved_target = match &target.host {
-                    Host::Ip(_) => target.clone(),
+                    Host::Ip(ip) => {
+                        if !selected.allows_direct_ip(*ip) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "VMess packetaddr 目标 IP 被出口策略拒绝",
+                            ));
+                        }
+                        target.clone()
+                    }
                     Host::Domain(_) => {
-                        let addresses = dns.resolve(target).await?;
-                        let first = addresses.first().copied().ok_or_else(|| {
+                        let first = if let Some(addresses) = selected.dial_addresses() {
+                            addresses.into_iter().next()
+                        } else {
+                            dns.resolve(target)
+                                .await?
+                                .into_iter()
+                                .find(|address| selected.allows_direct_ip(address.ip()))
+                        }
+                        .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::AddrNotAvailable,
                                 "VMess packetaddr 目标域名无可用 IP",
@@ -1572,7 +1657,7 @@ impl Association {
                             state.iv,
                         )?;
                         let (read, writer) = tokio::io::split(body);
-                        let budget = Arc::new(tokio::sync::Semaphore::new(256 * 1024));
+                        let budget = self.ctx.udp_bytes.clone();
                         self.relay = Some(Relay {
                             proxy,
                             uplink: Uplink::VmessXudp {

@@ -765,9 +765,11 @@ async fn websocket_vmess_udp_and_vless_vmess_xudp_blocked_dns_bound_queues_and_f
                         // 不占用全局 udp_queue_bytes；只断言任务数与业务计数有界。
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         assert_eq!(ctx.udp_bytes.available_permits(), 4096);
+                        // Mux 承载固定跟踪 reader + writer 两个任务，再加上既有 UDP 映射读任务，
+                        // 共最多 3 个固定任务，绝不按后续 16 帧线性增长。
                         assert!(
-                            ctx.children.len() <= 2,
-                            "固定承载reader与既有映射，不按帧创建任务"
+                            ctx.children.len() <= 3,
+                            "固定承载 reader/writer 与既有映射，不按帧创建任务"
                         );
                     } else {
                         wait(|| {

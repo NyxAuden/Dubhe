@@ -11,6 +11,7 @@
 //! 通过 `UpdatePaddingScheme` 帧原样下发方案字符串，供客户端后续会话使用。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
@@ -27,7 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::{CancellationToken, PollSender};
 
-use crate::config::{Inbound, User};
+use crate::config::{Fallback, Inbound};
 use crate::forward::{self, Context};
 use crate::session::{Host, Target};
 
@@ -69,15 +70,65 @@ const COMMAND_HEART_RESPONSE: u8 = 9;
 const MAX_PSH: usize = 65_535;
 const COMMAND_SERVER_SETTINGS: u8 = 10;
 
+/// AnyTLS 预计算入站状态：启动时完成用户摘要哈希与 padding scheme 解析，
+/// 避免每次握手重复 SHA-256 与方案解析。
+pub(crate) struct Prepared {
+    tag: String,
+    users: Vec<([u8; PASSWORD_LEN], String)>,
+    scheme: super::anytls_padding::Scheme,
+    fallbacks: Vec<Fallback>,
+    idle_session_timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Prepared {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnyTlsPrepared")
+            .field("tag", &self.tag)
+            .field("users", &self.users.len())
+            .field("fallbacks", &self.fallbacks.len())
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .finish()
+    }
+}
+
+impl Prepared {
+    pub(crate) fn from_inbound(config: &Inbound) -> io::Result<Self> {
+        let crate::config::InboundSpec::AnyTls(anytls) = &config.spec else {
+            return Err(io::Error::other("入口不是 AnyTLS"));
+        };
+        let raw_scheme = anytls
+            .padding_scheme
+            .as_deref()
+            .unwrap_or(DEFAULT_PADDING_SCHEME);
+        let scheme = super::anytls_padding::Scheme::parse(raw_scheme)?;
+        let users = anytls
+            .users
+            .iter()
+            .map(|user| {
+                let digest: [u8; PASSWORD_LEN] = Sha256::digest(user.password.as_bytes()).into();
+                (digest, user.name.clone())
+            })
+            .collect();
+        Ok(Self {
+            tag: config.tag.clone(),
+            users,
+            scheme,
+            fallbacks: anytls.fallbacks.clone(),
+            idle_session_timeout: anytls.idle_session_timeout_ms.map(Duration::from_millis),
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
-    config: Arc<Inbound>,
+    prepared: Arc<Prepared>,
     tls: Option<crate::tls::ServerTls>,
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
-    _stop: CancellationToken,
-    _force: CancellationToken,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let peer = stream.peer_addr()?;
@@ -93,25 +144,11 @@ pub(crate) async fn serve(
         .alpn_protocol()
         .map(<[u8]>::to_vec)
         .and_then(|value| String::from_utf8(value).ok());
-    // 不再在认证前 `users.clone()`：`config` 已是 `Arc<Inbound>`，直接借用
-    // 用户表即可，避免每次握手按「账户数 × 2 个 String」做一次深复制。
-    let (tag, users, raw_scheme, fallbacks, idle_session_timeout) = match &config.spec {
-        crate::config::InboundSpec::AnyTls(anytls) => (
-            config.tag.clone(),
-            anytls.users.as_slice(),
-            anytls
-                .padding_scheme
-                .as_deref()
-                .unwrap_or(DEFAULT_PADDING_SCHEME),
-            anytls.fallbacks.as_slice(),
-            anytls.idle_session_timeout_ms.map(Duration::from_millis),
-        ),
-        _ => return Err(io::Error::other("入口不是 AnyTLS")),
-    };
+    let fallbacks = prepared.fallbacks.as_slice();
     let mut recording = crate::fallback::Recording::new(accepted);
     let auth_attempt = timeout_at(deadline, read_password(&mut recording)).await;
     let user = match auth_attempt {
-        Ok(Ok(password)) => authenticate(&password, users).map(|u| u.name.clone()),
+        Ok(Ok(password)) => authenticate(&password, &prepared.users).map(str::to_owned),
         Ok(Err(error)) if fallbacks.is_empty() => return Err(error),
         Err(_) if fallbacks.is_empty() => {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"));
@@ -149,9 +186,18 @@ pub(crate) async fn serve(
     timeout_at(deadline, read_handshake_padding(&mut accepted))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"))??;
-    let scheme = super::anytls_padding::Scheme::parse(raw_scheme)?;
     drop(handshake);
-    session(accepted, &tag, &ctx, &scheme, user, idle_session_timeout).await
+    session(
+        accepted,
+        &prepared.tag,
+        &ctx,
+        &prepared.scheme,
+        user,
+        prepared.idle_session_timeout,
+        stop,
+        force,
+    )
+    .await
 }
 
 /// 读取 32 字节 `sha256(password)`。
@@ -174,30 +220,26 @@ async fn read_handshake_padding<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<
     Ok(())
 }
 
-/// 对所有用户执行常量时间比较，不因命中顺序提前返回。
-/// 常量时间比对后返回命中的用户；找不到返回 None。
-fn authenticate<'a>(received: &[u8; PASSWORD_LEN], users: &'a [User]) -> Option<&'a User> {
+/// 对所有预计算用户摘要执行常量时间比较，不因命中顺序提前返回。
+/// 常量时间比对后返回命中的用户名；找不到返回 None。
+fn authenticate<'a>(
+    received: &[u8; PASSWORD_LEN],
+    users: &'a [([u8; PASSWORD_LEN], String)],
+) -> Option<&'a str> {
     let mut matched = 0u8;
     let mut index = 0usize;
-    for (position, user) in users.iter().enumerate() {
-        let digest: [u8; PASSWORD_LEN] = Sha256::digest(user.password.as_bytes()).into();
+    for (position, (digest, _)) in users.iter().enumerate() {
         let hit = digest.ct_eq(received).unwrap_u8();
-        // 只在首次命中时记录，且不改变比较次数。
-        index = position
-            .checked_sub(position)
-            .map(|_| {
-                if hit == 1 && matched == 0 {
-                    position
-                } else {
-                    index
-                }
-            })
-            .unwrap_or(index);
+        // 无分支常量时间记录首次命中位置，且始终遍历全部用户。
+        let take = (hit & (matched ^ 1)) as usize;
+        let mask = 0usize.wrapping_sub(take);
+        index = (index & !mask) | (position & mask);
         matched |= hit;
     }
-    (matched == 1).then(|| &users[index])
+    (matched == 1).then(|| users[index].1.as_str())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<S>(
     io: S,
     tag: &str,
@@ -205,6 +247,8 @@ async fn session<S>(
     scheme: &super::anytls_padding::Scheme,
     user: String,
     idle_session_timeout: Option<Duration>,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -230,8 +274,13 @@ where
         scheme,
         user,
         idle_session_timeout,
+        stop,
+        force.clone(),
     )
     .await;
+    if force.is_cancelled() {
+        writer.abort();
+    }
     let _ = writer.await;
     result
 }
@@ -371,6 +420,7 @@ where
     write.shutdown().await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<R>(
     read: &mut BufReader<R>,
     frames: mpsc::Sender<Outgoing>,
@@ -379,6 +429,8 @@ async fn read_loop<R>(
     scheme: &super::anytls_padding::Scheme,
     user: String,
     idle_session_timeout: Option<Duration>,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -387,9 +439,10 @@ where
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut settings_received = false;
     let mut peer_version = 0u32;
+    let frame_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     loop {
         // 先用 cancel-safe 的 `BufReader::fill_buf()` 等到至少有帧头首字节到达，
-        // 同时回收已结束子流任务并在无活跃子流时执行 `idle_session_timeout`。
+        // 同时回收已结束子流任务、响应停机信号并在无活跃子流时执行 `idle_session_timeout`。
         // 真正进入 `read_header` 后不再被 select 取消，确保帧边界绝不错位。
         loop {
             while let Some(result) = tasks.try_join_next() {
@@ -398,46 +451,69 @@ where
                 }
             }
             streams.retain(|_, handle| !handle.data.is_closed());
+            if force.is_cancelled() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Ok(());
+            }
+            if stop.is_cancelled() && streams.is_empty() && tasks.is_empty() {
+                return Ok(());
+            }
             if !read.buffer().is_empty() {
                 break;
             }
-            let Some(idle) = idle_session_timeout else {
-                break;
-            };
-            if streams.is_empty() && tasks.is_empty() {
-                tokio::select! {
-                    biased;
-                    ready = read.fill_buf() => {
-                        if ready?.is_empty() {
-                            return Ok(());
-                        }
-                        break;
-                    }
-                    _ = tokio::time::sleep(idle) => return Ok(()),
+            let idle = streams.is_empty() && tasks.is_empty();
+            tokio::select! {
+                biased;
+                _ = force.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Ok(());
                 }
-            } else {
-                tokio::select! {
-                    biased;
-                    ready = read.fill_buf() => {
-                        if ready?.is_empty() {
-                            return Ok(());
-                        }
-                        break;
+                _ = stop.cancelled(), if idle => return Ok(()),
+                ready = read.fill_buf() => {
+                    if ready?.is_empty() {
+                        return Ok(());
                     }
-                    finished = tasks.join_next(), if !tasks.is_empty() => {
-                        if let Some(Err(_)) = finished {
-                            return Err(io::Error::other("AnyTLS 流任务异常"));
-                        }
+                    break;
+                }
+                finished = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(_)) = finished {
+                        return Err(io::Error::other("AnyTLS 流任务异常"));
                     }
                 }
+                _ = async {
+                    match idle_session_timeout {
+                        Some(duration) if idle => tokio::time::sleep(duration).await,
+                        _ => std::future::pending().await,
+                    }
+                } => return Ok(()),
             }
         }
-        let Some((command, id, length)) = read_header(read).await? else {
+        // 首字节到达后限时完成帧头与帧体读取，防止发送 1 字节半帧永久绕过空闲超时。
+        let header_timeout = idle_session_timeout
+            .map(|idle| idle.min(frame_timeout))
+            .unwrap_or(frame_timeout);
+        let Some((command, id, length)) = (tokio::select! {
+            biased;
+            _ = force.cancelled() => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Ok(());
+            }
+            result = tokio::time::timeout(header_timeout, read_header(read)) => {
+                result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧头读取超时"))??
+            }
+        }) else {
             return Ok(());
         };
         match command {
             COMMAND_SYN => {
-                skip(read, length).await?;
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 if !settings_received {
                     let _ = frames
                         .send(control(COMMAND_ALERT, 0, b"settings required"))
@@ -446,6 +522,10 @@ where
                         io::ErrorKind::InvalidData,
                         "AnyTLS 客户端未先发送 Settings",
                     ));
+                }
+                if stop.is_cancelled() {
+                    let _ = frames.send(control(COMMAND_FIN, id, &[])).await;
+                    continue;
                 }
                 if streams.contains_key(&id) {
                     continue;
@@ -482,7 +562,11 @@ where
                     continue;
                 }
                 let mut payload = vec![0u8; length];
-                read.read_exact(&mut payload).await?;
+                tokio::time::timeout(frame_timeout, read.read_exact(&mut payload))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 if let Some(sender) = streams.get(&id).map(|handle| handle.data.clone())
                     && sender.send(payload).await.is_err()
                 {
@@ -490,7 +574,11 @@ where
                 }
             }
             COMMAND_FIN => {
-                skip(read, length).await?;
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 // 上游 closeByPeer：FIN 关闭整条流且不再回送 FIN。取消令牌让
                 // 桥接任务立即结束并释放上游连接。
                 if let Some(handle) = streams.remove(&id) {
@@ -499,7 +587,11 @@ where
             }
             COMMAND_SETTINGS => {
                 let mut payload = vec![0u8; length];
-                read.read_exact(&mut payload).await?;
+                tokio::time::timeout(frame_timeout, read.read_exact(&mut payload))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 if payload.is_empty() {
                     continue;
                 }
@@ -566,9 +658,10 @@ async fn serve_stream(
     user: String,
 ) {
     let mut incoming = Incoming::new(incoming);
-    let target = match read_target(&mut incoming).await {
-        Ok(target) => target,
-        Err(_) => {
+    let target_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let target = match tokio::time::timeout(target_timeout, read_target(&mut incoming)).await {
+        Ok(Ok(target)) => target,
+        Ok(Err(_)) | Err(_) => {
             // 上游 acceptStream 读取目标地址失败时走 HandshakeFailure：协议版本
             // >= 2 先回带错误文本的 SYNACK，再关闭流。
             if synack {

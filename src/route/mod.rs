@@ -83,48 +83,194 @@ fn canonical_cidr(net: IpNet) -> IpNet {
     net
 }
 
-/// 地理展开项的运行期形态：正则在此预编译。
-///
-/// 真实 geosite.dat 含正则条目；每次选路重新 `Regex::new` 会在热路径上
-/// 重复编译（实测 1000 次约 400 ms，预编译后约 30 μs）。
-#[cfg(feature = "geo")]
-#[derive(Clone, Debug)]
-enum CompiledGeoDomain {
-    Full(String),
-    Suffix(String),
-    /// 仅子域（sing-box 的 `domain_suffix: [".a.test"]` 写法）。
-    Subdomain(String),
-    Keyword(String),
-    Regex(regex::Regex),
+/// 反转标签域名后缀前缀树：O(域名标签数) 匹配，零堆分配。
+/// 同时支持「自身及子域」（`Suffix`）与「仅严格子域」（`Subdomain`）。
+#[derive(Clone, Debug, Default)]
+struct SuffixNode {
+    children: HashMap<Box<str>, SuffixNode>,
+    match_self_and_sub: bool,
+    match_sub_only: bool,
 }
 
-#[cfg(feature = "geo")]
-impl CompiledGeoDomain {
-    fn compile(item: &crate::geo::DomainMatcher) -> Result<Self> {
-        Ok(match item {
-            crate::geo::DomainMatcher::Full(value) => Self::Full(value.clone()),
-            crate::geo::DomainMatcher::Suffix(value) => Self::Suffix(value.clone()),
-            crate::geo::DomainMatcher::Subdomain(value) => Self::Subdomain(value.clone()),
-            crate::geo::DomainMatcher::Keyword(value) => Self::Keyword(value.clone()),
-            crate::geo::DomainMatcher::Regex(value) => Self::Regex(
-                regex::Regex::new(value)
-                    .map_err(|error| anyhow::anyhow!("地理数据里的正则 {value:?} 无效: {error}"))?,
-            ),
-        })
+#[derive(Clone, Debug, Default)]
+struct SuffixTrie {
+    root: SuffixNode,
+    len: usize,
+}
+
+impl SuffixTrie {
+    fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    /// 语义与 `geo::DomainMatcher::matches` 一致。
-    fn matches(&self, domain: &str) -> bool {
-        match self {
-            Self::Full(value) => domain == value,
-            Self::Suffix(value) => matches_domain_suffix(domain, value),
-            Self::Subdomain(value) => domain
-                .strip_suffix(value.as_str())
-                .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1),
-            Self::Keyword(value) => domain.contains(value.as_str()),
-            Self::Regex(pattern) => pattern.is_match(domain),
+    fn insert_suffix(&mut self, raw: &str) {
+        let core = raw.trim_start_matches('.');
+        if core.is_empty() {
+            return;
+        }
+        let mut node = &mut self.root;
+        for label in core.rsplit('.') {
+            node = node.children.entry(Box::<str>::from(label)).or_default();
+        }
+        if !node.match_self_and_sub {
+            node.match_self_and_sub = true;
+            self.len += 1;
         }
     }
+
+    #[cfg(feature = "geo")]
+    fn insert_subdomain(&mut self, raw: &str) {
+        let core = raw.trim_start_matches('.');
+        if core.is_empty() {
+            return;
+        }
+        let mut node = &mut self.root;
+        for label in core.rsplit('.') {
+            node = node.children.entry(Box::<str>::from(label)).or_default();
+        }
+        if !node.match_sub_only {
+            node.match_sub_only = true;
+            self.len += 1;
+        }
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let mut node = &self.root;
+        let mut remaining = domain.len();
+        for label in domain.rsplit('.') {
+            let Some(next) = node.children.get(label) else {
+                return false;
+            };
+            node = next;
+            let remaining_before = remaining.saturating_sub(label.len());
+            if node.match_self_and_sub {
+                return true;
+            }
+            // Subdomain 语义：`prefix.ends_with('.') && prefix.len() > 1`，
+            // 即在当前匹配后缀前至少存在 1 字节非空标签加 1 字节 '.'。
+            if node.match_sub_only && remaining_before > 1 {
+                return true;
+            }
+            remaining = remaining_before.saturating_sub(1);
+        }
+        false
+    }
+}
+
+/// 排序合并后的无重叠闭区间 IPv4/IPv6 前缀表：O(log N) 二分查找，无移位溢出。
+#[derive(Clone, Debug, Default)]
+struct IpSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl IpSet {
+    fn from_nets(nets: impl IntoIterator<Item = IpNet>) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for net in nets {
+            match canonical_cidr(net) {
+                IpNet::V4(net) => v4.push((u32::from(net.network()), u32::from(net.broadcast()))),
+                IpNet::V6(net) => v6.push((u128::from(net.network()), u128::from(net.broadcast()))),
+            }
+        }
+        Self {
+            v4: merge_u32_ranges(v4),
+            v6: merge_u128_ranges(v6),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let addr = u32::from(v4);
+                let pos = self.v4.partition_point(|&(start, _)| start <= addr);
+                pos > 0 && addr <= self.v4[pos - 1].1
+            }
+            IpAddr::V6(v6) => {
+                let addr = u128::from(v6);
+                let pos = self.v6.partition_point(|&(start, _)| start <= addr);
+                pos > 0 && addr <= self.v6[pos - 1].1
+            }
+        }
+    }
+}
+
+fn merge_u32_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// 索引化的域名 OR 匹配组（承载 `domains` 及其展开出的 `geosite:` / `rule_set:` 条目）。
+#[derive(Clone, Debug, Default)]
+struct DomainGroup {
+    exact: HashSet<Box<str>>,
+    suffixes: SuffixTrie,
+    keywords: Vec<Box<str>>,
+    regex: Option<regex::RegexSet>,
+}
+
+impl DomainGroup {
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+            && self.suffixes.is_empty()
+            && self.keywords.is_empty()
+            && self.regex.is_none()
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        self.exact.contains(domain)
+            || self.suffixes.matches(domain)
+            || self
+                .keywords
+                .iter()
+                .any(|keyword| domain.contains(keyword.as_ref()))
+            || self.regex.as_ref().is_some_and(|set| set.is_match(domain))
+    }
+}
+
+/// 单趟选路结果：要么已经决定，要么遇到首个因缺 IP 无法判定的规则下标。
+pub(crate) enum InitialRoute {
+    Decided(Selected),
+    NeedDns { from_rule: usize },
 }
 
 /// 一条规则的求值结果。
@@ -164,30 +310,25 @@ enum IpOutcome {
 
 #[derive(Clone, Debug)]
 struct CompiledRule {
-    inbounds: Vec<String>,
+    inbounds: Vec<Box<str>>,
     networks: Vec<Network>,
-    domains: Vec<String>,
-    domain_suffix: Vec<String>,
-    domain_keyword: Vec<String>,
-    /// 配置期已编译；非法正则在校验阶段就被拒绝。
-    domain_regex: Vec<regex::Regex>,
-    ip_cidrs: Vec<IpNet>,
+    /// `domains` 与地理展开项的合并索引 OR 组。
+    domain_group: DomainGroup,
+    domain_suffix: SuffixTrie,
+    domain_keyword: Vec<Box<str>>,
+    /// 配置期已编译为单个 `RegexSet`；非法正则在校验阶段就被拒绝。
+    domain_regex: Option<regex::RegexSet>,
+    ip_set: IpSet,
     ip_is_private: bool,
-    /// 地理数据集展开出的域名项（正则已预编译）。
-    ///
-    /// 与 `domains` 组成**同一个 OR 组**：它们都来自配置的 `domains` 数组，
-    /// 而 Xray 的 domain 数组内部是并集。曾经把展开项独立成 AND 字段，
-    /// 导致「普通域名 + geosite」同写时两者互相要求成立、任何目标都不命中。
-    #[cfg(feature = "geo")]
-    geo_domains: Vec<CompiledGeoDomain>,
     #[cfg(feature = "geo")]
     geo_domain_used: bool,
     #[cfg(feature = "geo")]
-    mmdb_codes: Vec<String>,
+    mmdb_codes: Vec<Box<str>>,
     #[cfg(feature = "geo")]
     geo_ip_used: bool,
+    /// 仅保留轻量的 `Arc<Mmdb>` 句柄；展开完成后整个原始 `GeoData` 立即释放。
     #[cfg(feature = "geo")]
-    geo: Option<std::sync::Arc<crate::geo::GeoData>>,
+    mmdb: Option<Arc<crate::geo::Mmdb>>,
     ports: Vec<PortRange>,
     /// 反转本条规则的匹配结果。
     invert: bool,
@@ -311,6 +452,7 @@ pub(crate) struct XhttpDownloadPrepared {
     pub headers: std::collections::BTreeMap<String, String>,
     pub x_padding: Option<crate::config::XhttpPadding>,
     pub tls: Option<Arc<crate::tls::ClientTls>>,
+    pub(crate) tls_connector: Option<tokio_rustls::TlsConnector>,
     pub reality: Option<Arc<crate::tls::reality_client::RealityClient>>,
     #[cfg(feature = "quic")]
     pub quic: Option<Arc<crate::transport::v2ray_quic_client::ClientPrepared>>,
@@ -331,6 +473,8 @@ pub struct ProxyOutbound {
     pub(crate) quic: Option<Arc<crate::transport::v2ray_quic_client::ClientPrepared>>,
     /// 到上游的 TLS；配置在启动时构建，连接只克隆 `Arc`。
     pub tls: Option<Arc<crate::tls::ClientTls>>,
+    /// 预烘焙 ALPN 的上游 TLS 连接器；避免每次拨号克隆 `ClientConfig` 与根证书池。
+    pub(crate) tls_connector: Option<tokio_rustls::TlsConnector>,
     /// REALITY 客户端；与 `tls` 互斥。
     pub(crate) reality: Option<Arc<crate::tls::reality_client::RealityClient>>,
     /// 链式出站的上一跳；先经它建立到本跳的连接。
@@ -524,12 +668,15 @@ impl Router {
         let mut resolve = |tag: &str| {
             resolve_outbound(tag, &outbounds, &proxies, &mut groups, &mut HashSet::new())
         };
-        // 数据集只加载一次，由所有规则共享（Arc）。
+        // 数据集只在构建阶段临时加载；规则展开完成后仅保留轻量的 `Arc<Mmdb>`，
+        // 原始 `geosite`/`geoip` 词表随局部变量离开作用域立即释放。
         #[cfg(feature = "geo")]
         let geo_data = match config.geo.as_ref() {
-            Some(geo) => Some(std::sync::Arc::new(crate::geo::load(geo)?)),
+            Some(geo) => Some(crate::geo::load(geo)?),
             None => None,
         };
+        #[cfg(feature = "geo")]
+        let mmdb_handle = geo_data.as_ref().and_then(crate::geo::GeoData::mmdb);
         #[cfg(not(feature = "geo"))]
         if config.geo.is_some() {
             anyhow::bail!("当前构建未启用 geo 功能（编译时需启用 --features geo）");
@@ -562,42 +709,72 @@ impl Router {
                 }
                 // `geosite:` / `geoip:` 在此展开成具体项；`mmdb:` 留到运行期。
                 #[cfg(feature = "geo")]
-                let expanded = expand_geo(geo_data.as_deref(), rule, rule_index, &mut expansion)?;
-                let domains: Vec<String> = rule
-                    .domains
-                    .iter()
-                    .filter(|value| dubhe_core::geo_config::code_of(value).is_none())
-                    .map(|domain| normalize_domain(domain))
-                    .collect();
-                let domain_suffix: Vec<String> = rule
-                    .domain_suffix
-                    .iter()
-                    .map(|suffix| normalize_domain(suffix))
-                    .collect();
-                let domain_keyword: Vec<String> = rule
+                let expanded = expand_geo(geo_data.as_ref(), rule, rule_index, &mut expansion)?;
+                let mut domain_group = DomainGroup::default();
+                for value in &rule.domains {
+                    if dubhe_core::geo_config::code_of(value).is_none() {
+                        domain_group
+                            .exact
+                            .insert(Box::<str>::from(normalize_domain(value)));
+                    }
+                }
+                #[cfg(feature = "geo")]
+                {
+                    let mut geo_regex_patterns = Vec::new();
+                    for item in &expanded.domains {
+                        match item {
+                            crate::geo::DomainMatcher::Full(value) => {
+                                domain_group.exact.insert(Box::<str>::from(value.as_str()));
+                            }
+                            crate::geo::DomainMatcher::Suffix(value) => {
+                                domain_group.suffixes.insert_suffix(value);
+                            }
+                            crate::geo::DomainMatcher::Subdomain(value) => {
+                                domain_group.suffixes.insert_subdomain(value);
+                            }
+                            crate::geo::DomainMatcher::Keyword(value) => {
+                                domain_group.keywords.push(Box::<str>::from(value.as_str()));
+                            }
+                            crate::geo::DomainMatcher::Regex(value) => {
+                                // 先单条验证，保留具体失败正则的错误信息。
+                                regex::Regex::new(value).map_err(|error| {
+                                    anyhow::anyhow!("地理数据里的正则 {value:?} 无效: {error}")
+                                })?;
+                                geo_regex_patterns.push(value.as_str());
+                            }
+                        }
+                    }
+                    if !geo_regex_patterns.is_empty() {
+                        domain_group.regex = Some(
+                            regex::RegexSet::new(geo_regex_patterns).map_err(|error| {
+                                anyhow::anyhow!("地理数据里的正则集合编译失败: {error}")
+                            })?,
+                        );
+                    }
+                }
+                let mut domain_suffix = SuffixTrie::default();
+                for suffix in &rule.domain_suffix {
+                    domain_suffix.insert_suffix(&normalize_domain(suffix));
+                }
+                let domain_keyword: Vec<Box<str>> = rule
                     .domain_keyword
                     .iter()
-                    .map(|keyword| keyword.to_ascii_lowercase())
+                    .map(|keyword| Box::<str>::from(keyword.to_ascii_lowercase()))
                     .collect();
-                let domain_regex: Vec<regex::Regex> = rule
-                    .domain_regex
-                    .iter()
-                    .map(|pattern| {
+                let domain_regex = if rule.domain_regex.is_empty() {
+                    None
+                } else {
+                    for pattern in &rule.domain_regex {
                         regex::Regex::new(pattern).map_err(|error| {
                             anyhow::anyhow!("route.rules 的 domain_regex {pattern:?} 无效: {error}")
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // 展开项的域名与 `domains` 属于同一个 OR 组（都来自配置的
-                // `domains` 数组）；正则在这里预编译一次。
-                #[cfg(feature = "geo")]
-                let geo_domains = expanded
-                    .domains
-                    .iter()
-                    .map(CompiledGeoDomain::compile)
-                    .collect::<Result<Vec<_>>>()?;
+                        })?;
+                    }
+                    Some(regex::RegexSet::new(&rule.domain_regex).map_err(|error| {
+                        anyhow::anyhow!("route.rules 的 domain_regex 集合编译失败: {error}")
+                    })?)
+                };
                 #[cfg_attr(not(feature = "geo"), allow(unused_mut))]
-                let mut ip_cidrs: Vec<IpNet> = rule
+                let mut ip_nets: Vec<IpNet> = rule
                     .ip_cidrs
                     .iter()
                     .filter_map(|entry| match entry {
@@ -607,27 +784,40 @@ impl Router {
                     .collect();
                 #[cfg(feature = "geo")]
                 for cidr in expanded.ips {
-                    ip_cidrs.push(canonical_cidr(ipnet_of(cidr)?));
+                    ip_nets.push(canonical_cidr(ipnet_of(cidr)?));
                 }
+                let ip_set = IpSet::from_nets(ip_nets);
+                #[cfg(feature = "geo")]
+                let mmdb_codes: Vec<Box<str>> = expanded
+                    .mmdb_codes
+                    .into_iter()
+                    .map(|code| Box::<str>::from(code.to_ascii_lowercase()))
+                    .collect();
+                #[cfg(feature = "geo")]
+                let mmdb = (!mmdb_codes.is_empty())
+                    .then(|| mmdb_handle.clone())
+                    .flatten();
                 Ok(CompiledRule {
-                    inbounds: rule.inbounds.clone(),
+                    inbounds: rule
+                        .inbounds
+                        .iter()
+                        .map(|tag| Box::<str>::from(tag.as_str()))
+                        .collect(),
                     networks: rule.networks.clone(),
-                    domains,
+                    domain_group,
                     domain_suffix,
                     domain_keyword,
                     domain_regex,
-                    ip_cidrs,
+                    ip_set,
                     ip_is_private: rule.ip_is_private,
-                    #[cfg(feature = "geo")]
-                    geo_domains,
                     #[cfg(feature = "geo")]
                     geo_domain_used: expanded.domain_used,
                     #[cfg(feature = "geo")]
-                    mmdb_codes: expanded.mmdb_codes,
+                    mmdb_codes,
                     #[cfg(feature = "geo")]
                     geo_ip_used: expanded.ip_used,
                     #[cfg(feature = "geo")]
-                    geo: geo_data.clone(),
+                    mmdb,
                     ports: rule.ports.clone(),
                     invert: rule.invert,
                     destination,
@@ -657,6 +847,10 @@ impl Router {
     pub(crate) fn close_outbound_pools(&self) {
         for proxy in self.proxies.values() {
             proxy.driver.close_pools();
+            #[cfg(feature = "quic")]
+            if let Some(quic) = &proxy.quic {
+                quic.close();
+            }
         }
     }
 
@@ -690,6 +884,37 @@ impl Router {
         )
     }
 
+    /// 单趟选路入口：无 IP 时首次命中即短路，遇首个需要 IP 的规则返回断点继续，
+    /// 避免每次连接先全表扫 `has_ip_candidates` 再全表扫 `select_for_target`。
+    pub(crate) fn select_initial(
+        &self,
+        inbound: &str,
+        network: Network,
+        route: &Target,
+        port: u16,
+        ips: Option<&[IpAddr]>,
+    ) -> InitialRoute {
+        if ips.is_some() {
+            return InitialRoute::Decided(
+                self.select_for_target_from(inbound, network, route, port, ips, 0),
+            );
+        }
+        let domain = match &route.host {
+            Host::Domain(domain) => Some(normalize_domain(domain)),
+            Host::Ip(_) => None,
+        };
+        for (index, rule) in self.rules.iter().enumerate() {
+            match rule.evaluate(inbound, network, port, domain.as_deref(), None) {
+                RuleMatch::Hit => {
+                    return InitialRoute::Decided(resolved_select(&rule.destination, true));
+                }
+                RuleMatch::NeedIp => return InitialRoute::NeedDns { from_rule: index },
+                RuleMatch::Miss => {}
+            }
+        }
+        InitialRoute::Decided(resolved_select(&self.default, false))
+    }
+
     pub(crate) fn select_for_target(
         &self,
         inbound: &str,
@@ -698,29 +923,64 @@ impl Router {
         port: u16,
         ips: Option<&[IpAddr]>,
     ) -> Selected {
+        self.select_for_target_from(inbound, network, route, port, ips, 0)
+    }
+
+    pub(crate) fn select_for_target_from(
+        &self,
+        inbound: &str,
+        network: Network,
+        route: &Target,
+        port: u16,
+        ips: Option<&[IpAddr]>,
+        start_rule: usize,
+    ) -> Selected {
         let domain = match &route.host {
             Host::Domain(domain) => Some(normalize_domain(domain)),
             Host::Ip(_) => None,
         };
-        let first_match = |ips: Option<&[IpAddr]>| {
-            self.rules.iter().position(|rule| {
-                rule.evaluate(inbound, network, port, domain.as_deref(), ips) == RuleMatch::Hit
-            })
-        };
-        let matched = first_match(ips);
+        let mut matched = None;
+        let mut first_need_ip = None;
+        for (index, rule) in self.rules.iter().enumerate().skip(start_rule) {
+            if first_need_ip.is_none()
+                && rule.evaluate(inbound, network, port, domain.as_deref(), None)
+                    == RuleMatch::NeedIp
+            {
+                first_need_ip = Some(index);
+            }
+            if rule.evaluate(inbound, network, port, domain.as_deref(), ips) == RuleMatch::Hit {
+                matched = Some(index);
+                break;
+            }
+        }
         let destination = matched.map_or(&self.default, |index| &self.rules[index].destination);
         let mut selected = resolved_select(destination, matched.is_some());
-        // 保留整组地址的选路结果；每个直连地址还必须独立命中同一规则（或同一默认）。
+        // 保留整组地址的选路结果；仅当至少有一条已扫描规则依赖 IP 且存在多个地址时，
+        // 才从首个 NeedIp 规则开始逐地址复核，避免对纯域名规则做 N 遍无意义重扫。
         if let Some(addresses) = ips.filter(|ips| ips.len() > 1)
-            && self.rules.iter().any(|rule| {
-                rule.evaluate(inbound, network, port, domain.as_deref(), None) == RuleMatch::NeedIp
-            })
+            && let Some(check_from) = first_need_ip
         {
+            let upper = matched.map_or(self.rules.len(), |idx| idx + 1);
             selected.permitted = Some(
                 addresses
                     .iter()
                     .copied()
-                    .filter(|ip| first_match(Some(std::slice::from_ref(ip))) == matched)
+                    .filter(|ip| {
+                        let single = std::slice::from_ref(ip);
+                        let per_ip = self.rules[check_from..upper]
+                            .iter()
+                            .position(|rule| {
+                                rule.evaluate(
+                                    inbound,
+                                    network,
+                                    port,
+                                    domain.as_deref(),
+                                    Some(single),
+                                ) == RuleMatch::Hit
+                            })
+                            .map(|offset| check_from + offset);
+                        per_ip == matched
+                    })
                     .collect(),
             );
         }
@@ -967,17 +1227,6 @@ impl CompiledRule {
         }
     }
 
-    fn has_geo_domains(&self) -> bool {
-        #[cfg(feature = "geo")]
-        {
-            !self.geo_domains.is_empty()
-        }
-        #[cfg(not(feature = "geo"))]
-        {
-            false
-        }
-    }
-
     fn has_geo_domain_used(&self) -> bool {
         #[cfg(feature = "geo")]
         {
@@ -989,20 +1238,8 @@ impl CompiledRule {
         }
     }
 
-    fn geo_domain_hit(&self, domain: &str) -> bool {
-        #[cfg(feature = "geo")]
-        {
-            self.geo_domains.iter().any(|item| item.matches(domain))
-        }
-        #[cfg(not(feature = "geo"))]
-        {
-            let _ = domain;
-            false
-        }
-    }
-
     fn ip_outcome(&self, resolved: Option<&[IpAddr]>) -> IpOutcome {
-        let has_group = !self.ip_cidrs.is_empty() || self.has_mmdb_codes();
+        let has_group = !self.ip_set.is_empty() || self.has_mmdb_codes();
         if !self.ip_is_private && !has_group {
             // 完全没有 IP 条件；但如果引用过地理集合且展开为空，
             // 那是「有条件且永远不成立」，不能当成「没有条件」。
@@ -1026,23 +1263,17 @@ impl CompiledRule {
     /// 单个地址是否满足本规则的 IP 条件；`invert` 在整条规则上处理。
     fn permits_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        let has_group =
-            !self.ip_cidrs.is_empty() || self.has_mmdb_codes() || self.has_geo_ip_used();
+        let has_group = !self.ip_set.is_empty() || self.has_mmdb_codes() || self.has_geo_ip_used();
         (!self.ip_is_private || is_private_ip(&ip))
-            && (!has_group
-                || self.ip_cidrs.iter().any(|cidr| cidr.contains(&ip))
-                || self.mmdb_hit(ip))
+            && (!has_group || self.ip_set.contains(ip) || self.mmdb_hit(ip))
     }
 
     fn mmdb_hit(&self, ip: IpAddr) -> bool {
         #[cfg(feature = "geo")]
         {
-            let Some(geo) = self.geo.as_deref() else {
-                return false;
-            };
-            self.mmdb_codes
-                .iter()
-                .any(|code| geo.mmdb_matches(code, ip) == Some(true))
+            self.mmdb
+                .as_deref()
+                .is_some_and(|mmdb| mmdb.matches_any(ip, &self.mmdb_codes))
         }
         #[cfg(not(feature = "geo"))]
         {
@@ -1061,36 +1292,32 @@ impl CompiledRule {
     ) -> bool {
         // 空字段不限制；不同字段取交集，同字段的多个值取并集。
         (self.inbounds.is_empty()
-            || self.inbounds.iter().any(|tag| tag == inbound_tag(inbound)))
+            || self
+                .inbounds
+                .iter()
+                .any(|tag| tag.as_ref() == inbound_tag(inbound)))
             && (self.networks.is_empty() || self.networks.contains(&network))
-            // `domains` 与地理展开项是同一个 OR 组：两者都来自配置的
-            // `domains` 数组，而 Xray 的 domain 数组内部是并集。
-            && if self.domains.is_empty() && !self.has_geo_domains() {
+            // `domains` 与地理展开项已合并入 `domain_group`（同一 OR 组）。
+            && if self.domain_group.is_empty() {
                 // 配了 geo 却展开为空（例如空分类）时，必须视为「永不匹配」，
                 // 不能退化成「没有条件」。
                 !self.has_geo_domain_used()
             } else {
-                domain.is_some_and(|domain| {
-                    self.domains.iter().any(|item| item == domain) || self.geo_domain_hit(domain)
-                })
+                domain.is_some_and(|domain| self.domain_group.matches(domain))
             }
             && (self.domain_suffix.is_empty()
-                || domain.is_some_and(|domain| {
-                    self.domain_suffix
-                        .iter()
-                        .any(|suffix| matches_domain_suffix(domain, suffix))
-                }))
+                || domain.is_some_and(|domain| self.domain_suffix.matches(domain)))
             && (self.domain_keyword.is_empty()
                 || domain.is_some_and(|domain| {
                     self.domain_keyword
                         .iter()
-                        .any(|keyword| domain.contains(keyword.as_str()))
+                        .any(|keyword| domain.contains(keyword.as_ref()))
                 }))
-            && (self.domain_regex.is_empty()
+            && (self.domain_regex.is_none()
                 || domain.is_some_and(|domain| {
                     self.domain_regex
-                        .iter()
-                        .any(|pattern| pattern.is_match(domain))
+                        .as_ref()
+                        .is_some_and(|set| set.is_match(domain))
                 }))
             && (self.ports.is_empty()
                 || self

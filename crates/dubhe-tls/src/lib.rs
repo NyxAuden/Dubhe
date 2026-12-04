@@ -266,23 +266,74 @@ fn apply_alpn(loaded: Arc<ServerConfig>, alpn: &[Vec<u8>]) -> Arc<ServerConfig> 
     Arc::new(next)
 }
 
+/// 动态证书解析器：供 QUIC/HTTP3 与 mKCP 等在构造时固定 `ServerConfig` 的
+/// 监听端点在运行期原子轮换证书，消除 TCP 与 QUIC/H3 的证书裂脑。
+#[derive(Debug)]
+struct DynamicCertResolver {
+    current: RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl rustls::server::ResolvesServerCert for DynamicCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(
+            self.current
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+    }
+}
+
+/// 可原子替换的单个证书槽位。
+#[derive(Clone)]
+pub struct CertSlot {
+    resolver: Arc<DynamicCertResolver>,
+}
+
+impl CertSlot {
+    pub fn replace(&self, certified: Arc<rustls::sign::CertifiedKey>) {
+        *self
+            .resolver
+            .current
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = certified;
+    }
+}
+
 struct ReloadEntry {
     certificate: PathBuf,
     private_key: PathBuf,
     tls: ServerTls,
 }
 
+struct CertReloadEntry {
+    certificate: PathBuf,
+    private_key: PathBuf,
+    slot: CertSlot,
+}
+
 /// 证书轮换句柄：只替换证书和私钥文件当前的内容。
 ///
-/// 句柄不重新读取配置，也不改变监听或路由；调用方必须先确认配置本身未变。
+/// 句柄不重新读取配置，也不改变监听或路由；覆盖 TCP/TLS、QUIC/H3 与 mKCP TLS 入口。
 /// 全部文件都加载成功后才一次性替换，任一文件失败时保持旧证书继续服务。
 #[derive(Clone, Default)]
 pub struct ReloadHandle {
     entries: Arc<Vec<ReloadEntry>>,
+    cert_slots: Arc<Vec<CertReloadEntry>>,
 }
 
 impl ReloadHandle {
     pub fn new(entries: Vec<(PathBuf, PathBuf, ServerTls)>) -> Self {
+        Self::with_slots(entries, Vec::new())
+    }
+
+    pub fn with_slots(
+        entries: Vec<(PathBuf, PathBuf, ServerTls)>,
+        cert_slots: Vec<(PathBuf, PathBuf, CertSlot)>,
+    ) -> Self {
         Self {
             entries: Arc::new(
                 entries
@@ -294,24 +345,86 @@ impl ReloadHandle {
                     })
                     .collect(),
             ),
+            cert_slots: Arc::new(
+                cert_slots
+                    .into_iter()
+                    .map(|(certificate, private_key, slot)| CertReloadEntry {
+                        certificate,
+                        private_key,
+                        slot,
+                    })
+                    .collect(),
+            ),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.cert_slots.is_empty()
     }
 
-    /// 重新加载所有 TCP/TLS 入口的证书；返回替换的入口数量。
+    /// 重新加载所有支持热轮换的 TLS/QUIC 入口证书；返回替换的入口数量。
     pub fn reload(&self) -> Result<usize> {
         let mut loaded = Vec::with_capacity(self.entries.len());
         for entry in self.entries.iter() {
             loaded.push((&entry.tls, load(&entry.certificate, &entry.private_key)?));
         }
+        let mut loaded_slots = Vec::with_capacity(self.cert_slots.len());
+        for entry in self.cert_slots.iter() {
+            loaded_slots.push((
+                &entry.slot,
+                load_certified_key(&entry.certificate, &entry.private_key)?,
+            ));
+        }
         for (tls, config) in &loaded {
             tls.replace(config.clone());
         }
-        Ok(loaded.len())
+        for (slot, certified) in &loaded_slots {
+            slot.replace(certified.clone());
+        }
+        Ok(loaded.len() + loaded_slots.len())
     }
+}
+
+fn load_certified_key(
+    certificate: &Path,
+    private_key: &Path,
+) -> Result<Arc<rustls::sign::CertifiedKey>> {
+    let private_key = std::fs::File::open(private_key).map_err(|_| anyhow!("无法读取 TLS 私钥"))?;
+    check_private_key_permissions(&private_key)?;
+    let certificates = CertificateDer::pem_file_iter(certificate)
+        .map_err(|_| anyhow!("无法读取 TLS 证书"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow!("无法解析 TLS 证书"))?;
+    if certificates.is_empty() {
+        return Err(anyhow!("TLS 证书链为空"));
+    }
+    let key =
+        PrivateKeyDer::from_pem_reader(private_key).map_err(|_| anyhow!("无法解析 TLS 私钥"))?;
+    let provider = rustls::crypto::ring::default_provider();
+    let certified = rustls::sign::CertifiedKey::from_der(certificates, key, &provider)
+        .map_err(|_| anyhow!("TLS 证书或私钥无效，或两者不匹配"))?;
+    certified
+        .keys_match()
+        .map_err(|_| anyhow!("TLS 证书或私钥无效，或两者不匹配"))?;
+    Ok(Arc::new(certified))
+}
+
+/// 加载支持运行期无重建证书轮换的 `ServerConfig` 与对应的 `CertSlot`。
+pub fn load_reloadable(
+    certificate: &Path,
+    private_key: &Path,
+) -> Result<(Arc<ServerConfig>, CertSlot)> {
+    let certified = load_certified_key(certificate, private_key)?;
+    let resolver = Arc::new(DynamicCertResolver {
+        current: RwLock::new(certified),
+    });
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| anyhow!("无法配置 TLS 版本"))?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver.clone());
+    Ok((Arc::new(config), CertSlot { resolver }))
 }
 
 #[cfg(unix)]

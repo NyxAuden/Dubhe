@@ -1,0 +1,48 @@
+{
+  "version": 2,
+  "inbounds": [
+    {
+      "type": "socks5",
+      "tag": "local",
+      "listen": "127.0.0.1:1080"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "xhttp-split-up",
+      "endpoint": "203.0.113.10:443",
+      "uuid": "REPLACE_WITH_A_RANDOM_VLESS_UUID",
+      "transport": {
+        "type": "xhttp",
+        "path": "/xhttp",
+        "host": "up.example.com",
+        "mode": "stream-up",
+        "http_version": "2",
+        "download_settings": {
+          "endpoint": "203.0.113.20:443",
+          "path": "/xhttp",
+          "host": "down.example.com",
+          "http_version": "2",
+          "security": {
+            "type": "tls",
+            "ca_file": "/absolute/path/to/trusted-ca.pem",
+            "server_name": "down.example.com"
+          }
+        }
+      },
+      "security": {
+        "type": "tls",
+        "ca_file": "/absolute/path/to/trusted-ca.pem",
+        "server_name": "up.example.com"
+      }
+    },
+    {
+      "type": "reject",
+      "tag": "reject"
+    }
+  ],
+  "route": {
+    "default": "xhttp-split-up"
+  }
+}

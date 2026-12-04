@@ -896,7 +896,6 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "url",
- "x509-parser",
  "yasna 0.5.2",
 ]
 
@@ -918,7 +917,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dubhe-core",
- "ipnet",
  "maxminddb",
  "prost",
  "regex",
@@ -950,7 +948,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",

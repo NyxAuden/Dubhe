@@ -113,92 +113,31 @@ async fn socks5_authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 pub(super) fn socks5_request(target: &Target) -> io::Result<Vec<u8>> {
-    let mut request = vec![0x05, 0x01, 0x00];
-    match &target.host {
-        Host::Ip(IpAddr::V4(ip)) => {
-            request.push(0x01);
-            request.extend_from_slice(&ip.octets());
-        }
-        Host::Ip(IpAddr::V6(ip)) => {
-            request.push(0x04);
-            request.extend_from_slice(&ip.octets());
-        }
-        Host::Domain(domain) => {
-            let bytes = domain.as_bytes();
-            if bytes.is_empty() || bytes.len() > u8::MAX as usize {
-                return Err(protocol_error("SOCKS5 目标域名长度无效"));
-            }
-            request.push(0x03);
-            request.push(bytes.len() as u8);
-            request.extend_from_slice(bytes);
-        }
-    }
-    request.extend_from_slice(&target.port.to_be_bytes());
+    let encoded = crate::protocol::address::encode(target)?;
+    let mut request = Vec::with_capacity(3 + encoded.len());
+    request.extend_from_slice(&[0x05, 0x01, 0x00]);
+    request.extend_from_slice(&encoded);
     Ok(request)
 }
 
 /// 读取 SOCKS5 应答：`VER REP RSV ATYP BND.ADDR BND.PORT`。
 async fn socks5_read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(u8, Host, u16)> {
-    let mut head = [0u8; 4];
+    let mut head = [0u8; 3];
     stream.read_exact(&mut head).await?;
     if head[0] != 0x05 {
         return Err(protocol_error("SOCKS5 应答版本不匹配"));
     }
-    let host = match head[3] {
-        0x01 => {
-            let mut octets = [0u8; 4];
-            stream.read_exact(&mut octets).await?;
-            Host::Ip(std::net::Ipv4Addr::from(octets).into())
-        }
-        0x04 => {
-            let mut octets = [0u8; 16];
-            stream.read_exact(&mut octets).await?;
-            Host::Ip(std::net::Ipv6Addr::from(octets).into())
-        }
-        0x03 => {
-            let length = stream.read_u8().await? as usize;
-            let mut domain = vec![0u8; length];
-            stream.read_exact(&mut domain).await?;
-            let domain = String::from_utf8(domain)
-                .map_err(|_| protocol_error("SOCKS5 应答域名不是 UTF-8"))?;
-            Host::Domain(domain)
-        }
-        other => {
-            return Err(protocol_error(format!(
-                "SOCKS5 应答地址类型未知 {other:#04x}"
-            )));
-        }
-    };
-    let mut port = [0u8; 2];
-    stream.read_exact(&mut port).await?;
-    Ok((head[1], host, u16::from_be_bytes(port)))
+    let target = crate::protocol::address::read(stream).await?;
+    Ok((head[1], target.host, target.port))
 }
 
 /// 编码 SOCKS5 UDP 请求：`RSV(2) FRAG(1) ATYP ADDR PORT DATA`。
 pub fn socks5_udp_encode(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let mut datagram = Vec::with_capacity(3 + 1 + 16 + 2 + payload.len());
+    let encoded = crate::protocol::address::encode(target)?;
+    let mut datagram = Vec::with_capacity(3 + encoded.len() + payload.len());
     // 不使用分片：FRAG 固定为 0。
     datagram.extend_from_slice(&[0x00, 0x00, 0x00]);
-    match &target.host {
-        Host::Ip(IpAddr::V4(ip)) => {
-            datagram.push(0x01);
-            datagram.extend_from_slice(&ip.octets());
-        }
-        Host::Ip(IpAddr::V6(ip)) => {
-            datagram.push(0x04);
-            datagram.extend_from_slice(&ip.octets());
-        }
-        Host::Domain(domain) => {
-            let bytes = domain.as_bytes();
-            if bytes.is_empty() || bytes.len() > u8::MAX as usize {
-                return Err(protocol_error("SOCKS5 UDP 目标域名长度无效"));
-            }
-            datagram.push(0x03);
-            datagram.push(bytes.len() as u8);
-            datagram.extend_from_slice(bytes);
-        }
-    }
-    datagram.extend_from_slice(&target.port.to_be_bytes());
+    datagram.extend_from_slice(&encoded);
     datagram.extend_from_slice(payload);
     Ok(datagram)
 }
@@ -210,42 +149,15 @@ pub fn socks5_udp_parse(datagram: &[u8]) -> Option<(Target, &[u8])> {
     if datagram.len() < 4 || datagram[0] != 0 || datagram[1] != 0 || datagram[2] != 0 {
         return None;
     }
-    let mut offset = 3;
-    let atyp = *datagram.get(offset)?;
-    offset += 1;
-    let host = match atyp {
-        0x01 => {
-            let octets: [u8; 4] = datagram.get(offset..offset + 4)?.try_into().ok()?;
-            offset += 4;
-            Host::Ip(std::net::Ipv4Addr::from(octets).into())
-        }
-        0x04 => {
-            let octets: [u8; 16] = datagram.get(offset..offset + 16)?.try_into().ok()?;
-            offset += 16;
-            Host::Ip(std::net::Ipv6Addr::from(octets).into())
-        }
-        0x03 => {
-            let length = *datagram.get(offset)? as usize;
-            offset += 1;
-            let domain = std::str::from_utf8(datagram.get(offset..offset + length)?).ok()?;
-            if domain.is_empty() {
-                return None;
-            }
-            offset += length;
-            Host::Domain(domain.to_owned())
-        }
-        _ => return None,
-    };
-    let port = u16::from_be_bytes([*datagram.get(offset)?, *datagram.get(offset + 1)?]);
-    offset += 2;
-    Some((Target { host, port }, datagram.get(offset..)?))
+    let (target, used) = crate::protocol::address::decode(&datagram[3..]).ok()?;
+    Some((target, datagram.get(3 + used..)?))
 }
 
 pub(super) async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     proxy: &ProxyOutbound,
     target: &Target,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let authority = authority(target);
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some((username, password)) = proxy
@@ -260,20 +172,10 @@ pub(super) async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
 
-    // 逐字节读取，避免把 CONNECT 之后的首批数据一起吞进缓冲区。
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        stream.read_exact(&mut byte).await?;
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > MAX_HTTP_HEADER {
-            return Err(protocol_error("HTTP CONNECT 响应头过长"));
-        }
-    }
-    let head = std::str::from_utf8(&head)
+    let (mut raw, end) =
+        crate::util::read_http_head(stream, MAX_HTTP_HEADER, 1024, "HTTP CONNECT ").await?;
+    let leftover = raw.split_off(end);
+    let head = std::str::from_utf8(&raw)
         .map_err(|_| protocol_error("HTTP CONNECT 响应头不是有效的 UTF-8"))?;
     let status = head
         .split("\r\n")
@@ -282,7 +184,7 @@ pub(super) async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| protocol_error("HTTP CONNECT 响应缺少状态码"))?;
     if (200..300).contains(&status) {
-        Ok(())
+        Ok(leftover)
     } else {
         Err(denied(format!("HTTP CONNECT 失败，状态码 {status}")))
     }

@@ -397,14 +397,8 @@ pub fn encode_udp_body(
 
 /// 常量时间字节比较；长度不同直接返回 false（长度不是秘密）。
 pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right.iter()) {
-        difference |= left ^ right;
-    }
-    difference == 0
+    use subtle::ConstantTimeEq as _;
+    left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
 /// 在已知 UUID 表中查找；遍历全部条目，不因命中提前返回。

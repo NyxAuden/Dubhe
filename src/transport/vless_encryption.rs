@@ -17,7 +17,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
@@ -174,17 +174,6 @@ fn derive_aead(context: &[u8], material: &[u8], use_aes: bool) -> io::Result<Cip
     Cipher::new(use_aes, &derive_key(context, material))
 }
 
-fn current_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
-fn current_minute() -> i64 {
-    (current_seconds() / 60) as i64
-}
-
 // --------------------------------------------------------------------------
 // 服务端预置状态
 // --------------------------------------------------------------------------
@@ -323,6 +312,7 @@ struct Session {
     pfs_key: [u8; 64],
     /// 已用过的 nfsKey，用于阻止 0-RTT 重放。
     used: HashSet<[u8; 32]>,
+    expires_at: std::time::Instant,
 }
 
 enum TicketLookup {
@@ -331,56 +321,62 @@ enum TicketLookup {
     Replayed,
 }
 
-/// 0-RTT 票据与会话；与上游相同的分钟桶惰性清理。
+/// 0-RTT 票据与会话；使用单调时钟防止墙钟回拨，并以全局重放条目上限防止内存乘法放大。
 struct Sessions {
     sessions: HashMap<[u8; TICKET_LEN], Session>,
     tickets: VecDeque<[u8; TICKET_LEN]>,
-    lasts: HashMap<i64, [u8; TICKET_LEN]>,
-    last_purged: i64,
+    total_used: usize,
 }
 
 impl Sessions {
-    fn new(now_minute: i64) -> Self {
+    fn new() -> Self {
         Self {
             sessions: HashMap::new(),
             tickets: VecDeque::new(),
-            lasts: HashMap::new(),
-            last_purged: now_minute,
+            total_used: 0,
         }
     }
 
-    /// 与上游每分钟清理协程等价：按分钟桶删除会话。
-    fn purge(&mut self, minute: i64) {
-        while self.last_purged < minute {
-            let target = self.last_purged + 1;
-            let last = self.lasts.remove(&target);
-            self.lasts.remove(&(target - 1));
-            if let Some(last) = last {
-                while let Some(ticket) = self.tickets.pop_front() {
-                    self.sessions.remove(&ticket);
-                    if ticket == last {
-                        break;
-                    }
-                }
+    fn remove_ticket(&mut self, ticket: &[u8; TICKET_LEN]) {
+        if let Some(removed) = self.sessions.remove(ticket) {
+            self.total_used = self.total_used.saturating_sub(removed.used.len());
+        }
+    }
+
+    fn purge(&mut self, now: std::time::Instant) {
+        while let Some(front) = self.tickets.front().copied() {
+            let expired = self
+                .sessions
+                .get(&front)
+                .is_none_or(|session| session.expires_at <= now);
+            if expired {
+                self.tickets.pop_front();
+                self.remove_ticket(&front);
+            } else {
+                break;
             }
-            self.last_purged = target;
         }
     }
 
-    fn remember(&mut self, ticket: [u8; TICKET_LEN], pfs_key: [u8; 64], minute: i64) {
+    fn remember(
+        &mut self,
+        ticket: [u8; TICKET_LEN],
+        pfs_key: [u8; 64],
+        expires_at: std::time::Instant,
+    ) {
+        self.remove_ticket(&ticket);
         self.sessions.insert(
             ticket,
             Session {
                 pfs_key,
                 used: HashSet::new(),
+                expires_at,
             },
         );
         self.tickets.push_back(ticket);
-        self.lasts.insert(minute, ticket);
-        // 上限与重放池一致；超出时淘汰最旧票据，客户端可回退到完整握手。
         while self.tickets.len() > MAX_SESSIONS {
             if let Some(oldest) = self.tickets.pop_front() {
-                self.sessions.remove(&oldest);
+                self.remove_ticket(&oldest);
             }
         }
     }
@@ -389,16 +385,22 @@ impl Sessions {
         &mut self,
         ticket: &[u8; TICKET_LEN],
         nfs_key: &[u8; 32],
+        now: std::time::Instant,
         replay_limit: usize,
     ) -> TicketLookup {
         let Some(session) = self.sessions.get_mut(ticket) else {
             return TicketLookup::Expired;
         };
-        if session.used.contains(nfs_key) || session.used.len() >= replay_limit {
+        if session.expires_at <= now {
+            self.remove_ticket(ticket);
+            return TicketLookup::Expired;
+        }
+        if session.used.contains(nfs_key) || self.total_used >= replay_limit {
             // 无法再安全记录重放时失败关闭。
             return TicketLookup::Replayed;
         }
         session.used.insert(*nfs_key);
+        self.total_used += 1;
         TicketLookup::Valid(session.pfs_key)
     }
 }
@@ -433,7 +435,7 @@ impl Prepared {
             seconds_from: config.seconds_from,
             seconds_to: config.seconds_to,
             padding: Padding::new(&config.padding_lens, &config.padding_gaps),
-            sessions: Mutex::new(Sessions::new(current_minute())),
+            sessions: Mutex::new(Sessions::new()),
             replay_limit: replay_limit.max(1),
         })
     }
@@ -653,8 +655,9 @@ impl Prepared {
                 .sessions
                 .lock()
                 .map_err(|_| io::Error::other("VLESS Encryption 会话锁失效"))?;
-            sessions.purge(current_minute());
-            sessions.lookup(&ticket, &nfs_key, self.replay_limit)
+            let now = std::time::Instant::now();
+            sessions.purge(now);
+            sessions.lookup(&ticket, &nfs_key, now, self.replay_limit)
         };
         let pfs_key = match lookup {
             TicketLookup::Valid(key) => {
@@ -745,11 +748,13 @@ impl Prepared {
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
-        sessions.purge(current_minute());
-        let keep = self.seconds_from.max(self.seconds_to);
-        // 与上游相同的分钟桶：票据在 now + 有效期 之后再多保留两个桶。
-        let target = current_seconds().saturating_add(keep) / 60 + 2;
-        sessions.remember(*ticket, *pfs_key, target as i64);
+        let now = std::time::Instant::now();
+        sessions.purge(now);
+        let keep = self.seconds_from.max(self.seconds_to).saturating_add(120);
+        let expires_at = now
+            .checked_add(Duration::from_secs(keep))
+            .unwrap_or(now + Duration::from_secs(3600));
+        sessions.remember(*ticket, *pfs_key, expires_at);
     }
 }
 

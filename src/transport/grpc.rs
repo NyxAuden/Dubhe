@@ -404,10 +404,7 @@ impl<S> FrameGuard<S> {
                     }
                 }
                 if kind == 0x3 {
-                    self.heads
-                        .lock()
-                        .expect("stream起点记录锁未中毒")
-                        .remove(&stream);
+                    crate::sync::locked(&self.heads).remove(&stream);
                 }
             }
         }
@@ -507,13 +504,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FrameGuard<S> {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-type ServerConnection = Connection<FrameGuard<Box<dyn Io>>, prost::bytes::Bytes>;
+type ServerConnection = Connection<FrameGuard<Box<dyn Io>>, bytes::Bytes>;
 
 /// 每轮driver外层poll重置一次共享IO预算；h2内部重入不重置。
 async fn accept_budgeted(
     connection: &mut ServerConnection,
     budget: &IoBudget,
-) -> Option<Result<(Request<RecvStream>, SendResponse<prost::bytes::Bytes>), h2::Error>> {
+) -> Option<Result<(Request<RecvStream>, SendResponse<bytes::Bytes>), h2::Error>> {
     poll_fn(|cx| {
         budget.reset();
         connection.poll_accept(cx)
@@ -586,8 +583,8 @@ pub(crate) async fn serve(
     let mut builder = h2::server::Builder::new();
     builder
         .max_concurrent_streams(per_connection as u32)
-        .initial_window_size(65_535)
-        .initial_connection_window_size(65_535)
+        .initial_window_size(1024 * 1024)
+        .initial_connection_window_size(4 * 1024 * 1024)
         .max_frame_size(16_384)
         .header_table_size(4_096)
         .max_header_list_size(8_192)
@@ -619,7 +616,7 @@ pub(crate) async fn serve(
     // `accept_rpc` → `dispatch`，由各协议握手成功处调用 `release()`。
     let auth = crate::admission::AuthSlot::new(handshake);
     // 物理准备完成前pipeline的合法RPC先有界持有，不进入协议业务。
-    let mut pending: Vec<(Request<RecvStream>, SendResponse<prost::bytes::Bytes>)> = Vec::new();
+    let mut pending: Vec<(Request<RecvStream>, SendResponse<bytes::Bytes>)> = Vec::new();
 
     // handshake Ready只到preface；必须观察到本端SETTINGS ACK完整写出。
     while !*ack_rx.borrow() {
@@ -773,15 +770,12 @@ pub(crate) async fn serve(
 
 /// 首HEADERS起点tH到完整认证的共享绝对期限；记录缺失时退回本RPC的局部上限。
 fn rpc_deadline(
-    respond: &SendResponse<prost::bytes::Bytes>,
+    respond: &SendResponse<bytes::Bytes>,
     heads: &Arc<Mutex<BTreeMap<u32, StdInstant>>>,
     duration: Duration,
 ) -> Instant {
     let stream = u32::from(respond.stream_id());
-    let started = heads
-        .lock()
-        .expect("stream起点记录锁未中毒")
-        .remove(&stream);
+    let started = crate::sync::locked(heads).remove(&stream);
     let remaining = started
         .map(|started| duration.saturating_sub(started.elapsed()))
         .unwrap_or(duration);
@@ -847,7 +841,7 @@ impl RpcScope {
 #[allow(clippy::too_many_arguments)]
 fn accept_rpc(
     request: Request<RecvStream>,
-    respond: SendResponse<prost::bytes::Bytes>,
+    respond: SendResponse<bytes::Bytes>,
     auth: &crate::admission::AuthSlot,
     deadline: Instant,
     inbound: &Inbound,
@@ -991,7 +985,7 @@ fn parse_timeout(value: &HeaderValue) -> Result<Duration, ()> {
     Ok(duration)
 }
 
-async fn reject(mut respond: SendResponse<prost::bytes::Bytes>, status: StatusCode) {
+async fn reject(mut respond: SendResponse<bytes::Bytes>, status: StatusCode) {
     let response = Response::builder()
         .status(status)
         .header("content-type", "application/grpc")
@@ -1005,7 +999,7 @@ async fn reject(mut respond: SendResponse<prost::bytes::Bytes>, status: StatusCo
 #[allow(clippy::too_many_arguments)]
 async fn run_rpc(
     body: RecvStream,
-    mut respond: SendResponse<prost::bytes::Bytes>,
+    mut respond: SendResponse<bytes::Bytes>,
     inbound: Inbound,
     multi: bool,
     deadline: Instant,
@@ -1181,7 +1175,7 @@ fn decode_payload(payload: &[u8], multi: bool) -> io::Result<Vec<u8>> {
 }
 
 fn scan_fields(payload: &[u8]) -> io::Result<()> {
-    use prost::bytes::Buf;
+    use bytes::Buf;
     use prost::encoding::{DecodeContext, decode_key, skip_field};
 
     let mut cursor = payload;
@@ -1203,7 +1197,7 @@ fn scan_fields(payload: &[u8]) -> io::Result<()> {
 
 async fn pump_out(
     mut input: tokio::io::ReadHalf<DuplexStream>,
-    mut send: SendStream<prost::bytes::Bytes>,
+    mut send: SendStream<bytes::Bytes>,
     multi: bool,
     upstream_failure: Arc<Mutex<Option<&'static str>>>,
 ) -> io::Result<()> {
@@ -1234,7 +1228,7 @@ async fn pump_out(
         frame.push(0);
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(&payload);
-        if let Err(error) = send_message(&mut send, prost::bytes::Bytes::from(frame)).await {
+        if let Err(error) = send_message(&mut send, bytes::Bytes::from(frame)).await {
             send_failure_trailers(&mut send, grpc_status_for(&error));
             return Err(error);
         }
@@ -1252,7 +1246,7 @@ async fn pump_out(
 }
 
 /// 尽力把失败状态发给对端；发送本身失败时只能放弃。
-fn send_failure_trailers(send: &mut SendStream<prost::bytes::Bytes>, status: &'static str) {
+fn send_failure_trailers(send: &mut SendStream<bytes::Bytes>, status: &'static str) {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static(status));
     let _ = send.send_trailers(trailers);
@@ -1273,10 +1267,7 @@ fn grpc_status_for(error: &io::Error) -> &'static str {
     }
 }
 
-async fn send_message(
-    send: &mut SendStream<prost::bytes::Bytes>,
-    data: prost::bytes::Bytes,
-) -> io::Result<()> {
+async fn send_message(send: &mut SendStream<bytes::Bytes>, data: bytes::Bytes) -> io::Result<()> {
     let length = data.len();
     send.reserve_capacity(length);
     let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx))

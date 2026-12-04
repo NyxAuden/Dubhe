@@ -324,11 +324,17 @@ impl OutboundTransport {
                         "outbounds[{index}].transport.download_settings 不支持 stream-one 模式"
                     );
                     if let Some(endpoint) = &dl.endpoint {
+                        let ambiguous_ipv6 =
+                            !endpoint.starts_with('[') && endpoint.matches(':').count() > 1;
                         ensure!(
-                            crate::session::parse_endpoint(endpoint).is_some(),
-                            "outbounds[{index}].transport.download_settings.endpoint 必须是合法 host:port"
+                            !ambiguous_ipv6 && crate::session::parse_endpoint(endpoint).is_some(),
+                            "outbounds[{index}].transport.download_settings.endpoint 必须是合法 HOST:PORT 或 [IPv6]:PORT"
                         );
                     }
+                    ensure!(
+                        !(has_tls && dl.endpoint.is_some() && dl.security.is_none()),
+                        "outbounds[{index}].transport.download_settings 覆盖 endpoint 且主出站启用了安全层时，必须显式配置 security（避免静默降级为明文）"
+                    );
                     validate_path(dl.path.as_deref(), false, index)?;
                     validate_host(dl.host.as_deref(), index)?;
                     validate_xhttp_headers(
@@ -358,12 +364,17 @@ impl OutboundTransport {
                     let dl_has_tls = match &dl.security {
                         Some(OutboundSecurity::Tls(tls)) => {
                             ensure!(
-                                !tls.ca_file.trim().is_empty(),
-                                "outbounds[{index}].transport.download_settings.security.ca_file 不得为空"
+                                !tls.ca_file.trim().is_empty()
+                                    && !tls.ca_file.chars().any(|ch| ch.is_control()),
+                                "outbounds[{index}].transport.download_settings.security.ca_file 无效"
                             );
                             if let Some(name) = &tls.server_name {
                                 ensure!(
-                                    !name.trim().is_empty() && name.is_ascii(),
+                                    (1..=253).contains(&name.len())
+                                        && name.is_ascii()
+                                        && !name
+                                            .chars()
+                                            .any(|ch| ch.is_ascii_whitespace() || ch.is_control()),
                                     "outbounds[{index}].transport.download_settings.security.server_name 无效"
                                 );
                             }
@@ -826,7 +837,7 @@ pub struct Hysteria2Outbound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<String>,
     /// 禁用 Brutal 丢包补偿（默认 false）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub disable_loss_compensation: bool,
 }
 
@@ -839,6 +850,8 @@ impl fmt::Debug for Hysteria2Outbound {
             .field("obfs", &self.obfs)
             .field("up_mbps", &self.up_mbps)
             .field("down_mbps", &self.down_mbps)
+            .field("congestion_control", &self.congestion_control)
+            .field("disable_loss_compensation", &self.disable_loss_compensation)
             .finish()
     }
 }

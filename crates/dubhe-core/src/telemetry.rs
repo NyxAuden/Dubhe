@@ -13,6 +13,17 @@ use std::{
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// 64 字节缓存行填充，隔离高频并发写的热点原子计数器，避免伪共享。
+#[allow(dead_code)]
+struct CachePad([u8; 56]);
+
+impl Default for CachePad {
+    fn default() -> Self {
+        Self([0; 56])
+    }
+}
+
+#[repr(C)]
 #[derive(Default)]
 pub struct Stats {
     pub connections: AtomicUsize,
@@ -20,15 +31,18 @@ pub struct Stats {
     pub udp_associations: AtomicUsize,
     pub grpc_streams: AtomicUsize,
     pub xhttp_sessions: AtomicUsize,
+    _pad_gauges: CachePad,
     pub uplink: AtomicU64,
+    _pad_uplink: CachePad,
     pub downlink: AtomicU64,
+    _pad_downlink: CachePad,
     pub dropped: AtomicU64,
     pub rejected: AtomicU64,
     /// TCP 中继的双向空闲超时（毫秒）；`0` 表示不限制。
     /// 对齐 Xray `policy.levels.*.connIdle`（默认 300 秒）。
     pub idle_timeout_ms: AtomicU64,
-    /// 按 (入口 tag, 用户标识) 归集的业务载荷字节；未认证入口不产生条目。
-    users: RwLock<HashMap<(String, String), Arc<UserCounters>>>,
+    /// 按入口 tag → 用户标识两级归集的业务载荷字节；读路径直接按 `&str` 借用查找零分配。
+    users: RwLock<HashMap<String, HashMap<String, Arc<UserCounters>>>>,
 }
 
 /// 单个用户的累计字节。只统计已接入归因的协议路径。
@@ -112,7 +126,7 @@ impl UserCounters {
         }
         let quota = self.quota_bytes.load(Ordering::Relaxed);
         if quota != 0 {
-            let used = self.uplink() + self.downlink();
+            let used = self.uplink().saturating_add(self.downlink());
             if used >= quota {
                 return false;
             }
@@ -292,17 +306,22 @@ impl Stats {
     }
     /// 取（或创建）某入口某用户的累计计数器。
     pub fn user_counter(self: &Arc<Self>, inbound: &str, user: &str) -> Arc<UserCounters> {
-        let key = (inbound.to_owned(), user.to_owned());
-        if let Ok(users) = self.users.read()
-            && let Some(counter) = users.get(&key)
         {
-            return counter.clone();
+            let users = self.users.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(counter) = users.get(inbound).and_then(|by_user| by_user.get(user)) {
+                return counter.clone();
+            }
         }
         let mut users = self
             .users
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        users.entry(key).or_default().clone()
+        users
+            .entry(inbound.to_owned())
+            .or_default()
+            .entry(user.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// 按入口与用户返回累计字节；顺序按入口、用户排序，便于稳定输出。
@@ -310,14 +329,16 @@ impl Stats {
         let users = self.users.read().unwrap_or_else(|error| error.into_inner());
         let mut items: Vec<UserSnapshot> = users
             .iter()
-            .map(|((inbound, user), counter)| UserSnapshot {
-                inbound: inbound.clone(),
-                user: user.clone(),
-                uplink: counter.uplink(),
-                downlink: counter.downlink(),
-                since_ms: counter.since_ms(),
-                quota_bytes: counter.quota_bytes.load(Ordering::Relaxed),
-                expires_at_ms: counter.expires_at_ms.load(Ordering::Relaxed),
+            .flat_map(|(inbound, by_user)| {
+                by_user.iter().map(move |(user, counter)| UserSnapshot {
+                    inbound: inbound.clone(),
+                    user: user.clone(),
+                    uplink: counter.uplink(),
+                    downlink: counter.downlink(),
+                    since_ms: counter.since_ms(),
+                    quota_bytes: counter.quota_bytes.load(Ordering::Relaxed),
+                    expires_at_ms: counter.expires_at_ms.load(Ordering::Relaxed),
+                })
             })
             .collect();
         items.sort_by(|left, right| {
@@ -335,15 +356,17 @@ impl Stats {
     pub fn reset_users(&self, inbound: Option<&str>, user: Option<&str>) -> usize {
         let users = self.users.read().unwrap_or_else(|error| error.into_inner());
         let mut count = 0;
-        for ((entry_inbound, entry_user), counter) in users.iter() {
+        for (entry_inbound, by_user) in users.iter() {
             if inbound.is_some_and(|value| value != entry_inbound) {
                 continue;
             }
-            if user.is_some_and(|value| value != entry_user) {
-                continue;
+            for (entry_user, counter) in by_user.iter() {
+                if user.is_some_and(|value| value != entry_user) {
+                    continue;
+                }
+                counter.reset();
+                count += 1;
             }
-            counter.reset();
-            count += 1;
         }
         count
     }
@@ -360,12 +383,13 @@ impl Stats {
         // 静默返回 updated: 0，限额根本没被保存，准入自然也不生效。
         let target = match (inbound, user) {
             (Some(inbound), Some(user)) => {
-                let key = (inbound.to_owned(), user.to_owned());
                 let counter = self
                     .users
                     .write()
                     .unwrap_or_else(|error| error.into_inner())
-                    .entry(key)
+                    .entry(inbound.to_owned())
+                    .or_default()
+                    .entry(user.to_owned())
                     .or_default()
                     .clone();
                 Some(counter)
@@ -374,20 +398,22 @@ impl Stats {
         };
         let users = self.users.read().unwrap_or_else(|error| error.into_inner());
         let mut count = 0;
-        for ((entry_inbound, entry_user), counter) in users.iter() {
+        for (entry_inbound, by_user) in users.iter() {
             if inbound.is_some_and(|value| value != entry_inbound) {
                 continue;
             }
-            if user.is_some_and(|value| value != entry_user) {
-                continue;
+            for (entry_user, counter) in by_user.iter() {
+                if user.is_some_and(|value| value != entry_user) {
+                    continue;
+                }
+                if let Some(quota) = quota_bytes {
+                    counter.set_quota(quota);
+                }
+                if let Some(expires) = expires_at_ms {
+                    counter.set_expires_at(expires);
+                }
+                count += 1;
             }
-            if let Some(quota) = quota_bytes {
-                counter.set_quota(quota);
-            }
-            if let Some(expires) = expires_at_ms {
-                counter.set_expires_at(expires);
-            }
-            count += 1;
         }
         if count == 0
             && let Some(counter) = target
@@ -415,7 +441,8 @@ impl Stats {
         };
         let users = self.users.read().unwrap_or_else(|error| error.into_inner());
         users
-            .get(&(inbound.to_owned(), user.to_owned()))
+            .get(inbound)
+            .and_then(|by_user| by_user.get(user))
             .is_none_or(|counter| counter.admits_new_connection())
     }
 
@@ -433,26 +460,62 @@ impl Stats {
 
     /// 准入版本：配额用尽或已到期时拒绝**新连接**，返回 `PermissionDenied`。
     ///
-    /// 单独一个方法而不是让 `count_user` 返回 `Result`：UDP/Mux 等路径在
-    /// 认证后还有自己的错误语义，混在一起会改变既有行为。这里只给每个
-    /// 已认证业务的入口用，语义与 Xray/sing-box 的准入控制一致——既有连接
-    /// 不因配额变化被强制中断。
+    /// 单次读锁完成「查表 + 准入校验 + 获取计数器」，已存在用户零堆分配。
     pub fn admit_counter<S>(
         self: &Arc<Self>,
         inbound: &str,
         user: Option<&str>,
         inner: S,
     ) -> io::Result<UserCounted<S>> {
-        if let Some(user) = user
-            && !self.admit_user(inbound, Some(user))
-        {
+        let Some(user) = user else {
+            return Ok(UserCounted {
+                inner,
+                counters: None,
+            });
+        };
+        let existing = {
+            let users = self.users.read().unwrap_or_else(|error| error.into_inner());
+            users
+                .get(inbound)
+                .and_then(|by_user| by_user.get(user))
+                .cloned()
+        };
+        if let Some(counter) = existing {
+            if !counter.admits_new_connection() {
+                self.reject();
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "账户配额已用尽或已到期",
+                ));
+            }
+            return Ok(UserCounted {
+                inner,
+                counters: Some(counter),
+            });
+        }
+        let counter = {
+            let mut users = self
+                .users
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            users
+                .entry(inbound.to_owned())
+                .or_default()
+                .entry(user.to_owned())
+                .or_default()
+                .clone()
+        };
+        if !counter.admits_new_connection() {
             self.reject();
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "账户配额已用尽或已到期",
             ));
         }
-        Ok(self.count_user(inbound, user, inner))
+        Ok(UserCounted {
+            inner,
+            counters: Some(counter),
+        })
     }
 
     pub fn drop_packet(&self) {
@@ -521,6 +584,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UserCounted<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &result
+            && let Some(counters) = &self.counters
+        {
+            counters.add(false, *n);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 // 只统计实际成功写出的载荷，错误或部分写入不会被高估。
@@ -560,6 +641,25 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &result {
+            let counter = if self.uplink {
+                &self.stats.uplink
+            } else {
+                &self.stats.downlink
+            };
+            counter.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        result
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 

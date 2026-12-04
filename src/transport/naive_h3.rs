@@ -57,9 +57,9 @@ pub(crate) async fn serve(
         ctx.limits.max_grpc_streams_per_connection as u32,
     ));
     transport.max_concurrent_uni_streams(3u32.into());
-    transport.stream_receive_window((64u32 * 1024).into());
-    transport.receive_window((1024u32 * 1024).into());
-    transport.send_window(1024 * 1024);
+    transport.stream_receive_window((2u32 * 1024 * 1024).into());
+    transport.receive_window((8u32 * 1024 * 1024).into());
+    transport.send_window(8 * 1024 * 1024);
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(Duration::from_millis(ctx.limits.udp_idle_timeout_ms))
             .map_err(error)?,
@@ -99,16 +99,18 @@ pub(crate) async fn serve(
         }
     }
     endpoint.close(0u32.into(), b"shutdown");
-    if timeout(
-        Duration::from_millis(ctx.limits.shutdown_timeout_ms),
-        async { while connections.join_next().await.is_some() {} },
-    )
-    .await
-    .is_err()
-    {
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+    if !force.is_cancelled() {
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = timeout(
+                Duration::from_millis(ctx.limits.shutdown_timeout_ms),
+                async { while connections.join_next().await.is_some() {} },
+            ) => {}
+        }
     }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
     let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
 }

@@ -894,21 +894,6 @@ impl fmt::Debug for WireguardServerPeerOptions {
     }
 }
 
-/// Hysteria2 出站参数。
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Hysteria2ClientOptions {
-    /// UDP 层混淆；与入站配置语法相同。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub obfs: Option<Hysteria2Obfs>,
-    /// 客户端上行锁定速率（Mbps）；用于请求服务端下发的 Brutal 速率。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub up_mbps: Option<u64>,
-    /// 客户端下行能力（Mbps）；通过 `Hysteria-CC-RX` 告知服务端。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub down_mbps: Option<u64>,
-}
-
 /// TUIC 出站参数。
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

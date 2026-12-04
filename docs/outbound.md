@@ -70,8 +70,8 @@
 | `username` / `password` | 否 | `socks5`/`http` 必须成对；`trojan`/`shadowsocks` 只用 `password`；非空、各不超过 255 字节、不含 `\0`/CR/LF；Naive Basic 用户名不得含冒号；Naive用户名和密码均必需 |
 | `uuid` | `vless`/`vmess` 必需 | 标准 UUID |
 | `encryption` | 否 | `vless` 的 VLESS Encryption 客户端配置；仅 32 字节 X25519 公钥或 1184 字节 ML-KEM-768 公钥，支持 `native`/`xorpub`/`random` 与 `1rtt`/`0rtt` |
-| `security` | 否 | `vmess` 正文安全类型，缺省 3；只允许 3（AES-128-GCM）或 4（ChaCha20-Poly1305） |
-| `transport` | 否 | 仅 `vless`/`vmess`/`trojan`：`ws`、`grpc`、`httpupgrade`、`xhttp`、`kcp`、`quic`；QUIC 与 XHTTP/3 必须配置 `tls`，REALITY 不能与 QUIC/UDP 底层承载组合。`xhttp` 支持 `http_version`（1.1/2/3，默认 2）、`mode`（auto/stream-one/stream-up/packet-up）、`headers`、`x_padding`、`max_post_bytes` 与 `download_settings`（分离上/下行独立端点、安全层与 HTTP 版本）；`kcp`/`quic` 复用入站参数对象 |
+| `cipher` / `packet_encoding` | 否 | `vmess` 正文安全类型（缺省 3，只允许 3 AES-128-GCM 或 4 ChaCha20-Poly1305）与 UDP 编码模式（`packetaddr` / `xudp`） |
+| `transport` | 否 | 仅 `vless`/`vmess`/`trojan`：`ws`、`grpc`、`httpupgrade`、`xhttp`、`kcp`、`quic`；QUIC 与 XHTTP/3 必须配置 `security: {"type": "tls", ...}`，REALITY 不能与 QUIC/UDP 底层承载组合。`xhttp` 支持 `http_version`（1.1/2/3，默认 2）、`mode`（auto/stream-one/stream-up/packet-up）、`headers`、`x_padding`、`max_post_bytes` 与 `download_settings`（分离上/下行独立端点、安全层与 HTTP 版本，禁止与 `via` 组合）；`kcp`/`quic` 复用入站参数对象 |
 | `reality` | 否 | 仅 `vless`/`vmess`/`trojan`：服务端静态 X25519 公钥、SNI 与 shortId，见下节；与 `tls` 互斥，只可与 RAW、gRPC、XHTTP 组合；VLESS Vision 可与 REALITY 组合，但不能与 WebSocket、HTTPUpgrade、QUIC 或 mKCP 组合 |
 | `transport.path` | 否 | WebSocket 路径，缺省 `/`，必须以 `/` 开头 |
 | `transport.host` | 否 | WebSocket `Host` 头，缺省使用 `endpoint` 主机名；gRPC 禁止配置 |

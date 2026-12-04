@@ -159,3 +159,74 @@ fn routing_fields_example_rejects_bad_regex() {
     let error = dubhe::Config::from_json(&text).expect_err("非法正则应被拒绝");
     assert!(format!("{error}").contains("domain_regex"), "{error}");
 }
+
+fn replace_placeholders(key: Option<&str>, value: &mut Value, seq: &mut u8) {
+    match value {
+        Value::Object(map) => {
+            for (k, item) in map.iter_mut() {
+                replace_placeholders(Some(k.as_str()), item, seq);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                replace_placeholders(None, item, seq);
+            }
+        }
+        Value::String(text) => {
+            if text.is_empty() && key == Some("password") {
+                *seq = seq.wrapping_add(1).max(1);
+                *text = format!("replaced-empty-password-{:02x}", *seq);
+                return;
+            }
+            if !text.starts_with("REPLACE_WITH_") {
+                return;
+            }
+            *seq = seq.wrapping_add(1).max(1);
+            let n = *seq;
+            if text.contains("BASE64_OF_16_RANDOM") {
+                use base64::Engine as _;
+                *text = base64::engine::general_purpose::STANDARD.encode([n; 16]);
+            } else if text.contains("BASE64_OF_32_RANDOM") {
+                use base64::Engine as _;
+                *text = base64::engine::general_purpose::STANDARD.encode([n; 32]);
+            } else if text.contains("UNPADDED_BASE64URL_32_BYTE") {
+                use base64::Engine as _;
+                *text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([n; 32]);
+            } else if text.contains("HEX_SHORT_ID") {
+                *text = format!("{n:02x}{n:02x}{n:02x}{n:02x}");
+            } else if text.contains("UUID") {
+                *text = format!("{n:02x}111111-1111-1111-1111-1111111111{n:02x}");
+            } else {
+                *text = format!("replaced-secret-value-{n:02x}-padding");
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_example_template_parses_and_validates() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("读取 examples 目录")
+        .map(|entry| entry.expect("读取目录项").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    assert!(
+        files.len() >= 60,
+        "预期至少 60 份示例模板，实际 {}",
+        files.len()
+    );
+    for path in files {
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()));
+        let mut value: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("解析 JSON {} 失败: {error}", path.display()));
+        let mut seq = 0u8;
+        replace_placeholders(None, &mut value, &mut seq);
+        dubhe::Config::from_json(&value.to_string()).unwrap_or_else(|error| {
+            panic!("校验示例 {} 失败: {error}", path.display());
+        });
+    }
+}

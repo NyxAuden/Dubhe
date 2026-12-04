@@ -104,6 +104,36 @@ path = "fuzz_targets/tuic_wire.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "masquerade_h1"
+path = "fuzz_targets/masquerade_h1.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "xhttp_client_h1"
+path = "fuzz_targets/xhttp_client_h1.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vmess_packetaddr"
+path = "fuzz_targets/vmess_packetaddr.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wireguard_lpm"
+path = "fuzz_targets/wireguard_lpm.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sniff"
+path = "fuzz_targets/sniff.rs"
+test = false
+doc = false
+
 # 与根 workspace 保持相同的 vendored 补丁；fuzz 包有独立 lock。
 [patch.crates-io]
 blake3 = { path = "../vendor/blake3" }

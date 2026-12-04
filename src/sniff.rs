@@ -16,7 +16,7 @@ use aes_gcm::{
     Aes128Gcm,
     aead::{Aead, Payload},
 };
-use cryptoxide::{hmac::Hmac, mac::Mac, sha2::Sha256};
+use aws_lc_rs::hmac;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     time::{Instant, timeout_at},
@@ -507,12 +507,14 @@ fn varint(input: &[u8], offset: &mut usize) -> Option<u64> {
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = Hmac::new(Sha256::new(), key);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&key);
     for part in parts {
-        mac.input(part);
+        ctx.update(part);
     }
+    let tag = ctx.sign();
     let mut output = [0u8; 32];
-    mac.raw_result(&mut output);
+    output.copy_from_slice(tag.as_ref());
     output
 }
 

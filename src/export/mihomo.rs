@@ -35,7 +35,7 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
     out.insert("server".into(), json!(node.host));
     out.insert("port".into(), json!(node.port));
     match (&node.protocol, &node.credential) {
-        (Protocol::Vless, Credential::Uuid { uuid, flow }) => {
+        (Protocol::Vless, Credential::Uuid { uuid, flow, .. }) => {
             out.insert("type".into(), json!("vless"));
             out.insert("uuid".into(), json!(uuid));
             if let Some(flow) = flow {
@@ -45,11 +45,21 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
                 out.insert("encryption".into(), json!(encryption));
             }
         }
-        (Protocol::Vmess, Credential::Uuid { uuid, .. }) => {
+        (
+            Protocol::Vmess,
+            Credential::Uuid {
+                uuid,
+                packet_encoding,
+                ..
+            },
+        ) => {
             out.insert("type".into(), json!("vmess"));
             out.insert("uuid".into(), json!(uuid));
             out.insert("alterId".into(), json!(0));
             out.insert("cipher".into(), json!("auto"));
+            if let Some(encoding) = packet_encoding {
+                out.insert("packet-encoding".into(), json!(encoding));
+            }
         }
         (Protocol::Trojan, Credential::Password { password }) => {
             // Mihomo 的 trojan 实现无条件 TLS（TrojanOption 没有 tls 开关），
@@ -178,11 +188,24 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
             ref path,
             ref host,
             ref mode,
+            h3,
+            ref headers,
+            non_default_placements,
+            ..
         } => {
+            if h3 {
+                return Err("Mihomo 不支持 XHTTP/3（QUIC/HTTP3）".to_owned());
+            }
+            if non_default_placements {
+                return Err("Mihomo 不支持 XHTTP 自定义 placement 或 xPaddingObfsMode".to_owned());
+            }
             out.insert("network".into(), json!("xhttp"));
             let mut opts = json!({"path": path, "mode": mode});
             if let Some(host) = host {
                 opts["host"] = json!(host);
+            }
+            if !headers.is_empty() {
+                opts["headers"] = json!(headers);
             }
             out.insert("xhttp-opts".into(), opts);
         }

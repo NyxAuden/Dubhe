@@ -237,19 +237,10 @@ quinn/TLS 自行处理。
    `auto`/0 时保持回退控制器。`ignoreClientBandwidth` 为真时返回 `auto` 并
    回退常规拥塞控制。
    已通过直接依赖同版本 `quinn-proto 0.11.19` 对齐：`on_ack` 逐包计数、
-   ACK 回调直接读取平滑 RTT、速率 0 时委托 quinn 内置 Cubic；不再做 100ms
-   RTT 采样或用字节推算 ACK。仍保留“半窗”以抵消 quinn 由窗口推导 pacer 的
-   1.25 倍补充，长期速率等于上游，但突发/pacing 时机不等价；丢包只有批量
-   字节，按 MTU 折算包数。`disableLossCompensation` 配置未接入，始终启用
-   损失补偿。出站已与官方 sing-box v1.14.4 服务端本机互通，但完整官方客户端
-   矩阵仍未集中验收。精确阻塞、证据与最小补丁见
+   ACK 回调直接读取平滑 RTT、速率 0 时委托回退拥塞控制（`congestion_control`：`cubic` / `new_reno` / `bbr`）。已接入独立 `bps / ackRate` 令牌桶 pacer、2 BDP 窗口、逐包丢包回调与 `disable_loss_compensation` 配置开关。出站已与官方 sing-box v1.14.4 服务端本机互通，但完整官方客户端矩阵仍未集中验收。精确核查与最小补丁见
    [对齐核查](hysteria2-brutal-alignment.md)。
-2. **BBR / bbr_profile / brutal_debug 不实现**。非 Brutal 路径使用 quinn 默认
-   拥塞控制。
-3. **masquerade 只实现 `string` 与 `file`**。`string` 返回固定正文（可选
-   `status_code`），`file` 以目录为站点根提供静态文件（4 MiB 上限、
-   `..`/NUL 路径拒绝、未知文件 404）。`proxy` 类型（反向代理）不支持；未配置
-   masquerade 时认证失败仍返回 404。
+2. **`bbr_profile` / `brutal_debug` 不实现**。常规回退拥塞控制支持通过 `congestion_control` 选择 `cubic`（默认）、`new_reno` 或 `bbr`。
+3. **masquerade 支持 `string`、`file` 与 `proxy`**。`string` 返回固定正文（上限 4 MiB，可选 `status_code`），`file` 以目录为站点根提供静态文件（4 MiB 上限、`..`/NUL/符号链接越界拒绝、未知文件 404），`proxy` 仅允许 `GET`/`HEAD` 反代到配置上游（拒绝回环/私网/元数据/自身 `api.listen` 地址，默认关闭 `insecure`）。未配置 masquerade 时认证失败仍返回 404。
 5. **realm 不支持**。realm 是客户端与服务端的 NAT 打洞协调机制，需要额外的
    HTTP 控制面和 STUN；本服务端只接受普通 UDP/QUIC。
 6. **端口跳跃（server_ports / hop_interval）不涉及服务端**，服务端只监听一个
@@ -300,7 +291,7 @@ quinn/TLS 自行处理。
 
 - sing-box 的嵌套 `tls` 配置对象（本仓库配置风格使用扁平
   `certificate` / `private_key`，需要配置层转换）；
-- `realm`、`bbr_profile`、`brutal_debug`、masquerade 的 `proxy` 类型；
+- `realm`、`bbr_profile`、`brutal_debug`；
 - 依赖 Brutal 固定带宽语义的客户端策略。
 
 ## 11. 整合点

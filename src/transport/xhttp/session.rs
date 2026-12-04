@@ -11,15 +11,36 @@ pub(crate) struct Pool {
     /// 被下行读走即归还。此前只有「条数」上限，未认证流量可以按
     /// 会话数 × 条数 × 单条上限累积到 GiB 级。
     pub(super) buffer_bytes: Arc<Semaphore>,
+    pub(super) shutdown: CancellationToken,
+    pub(super) children: Option<tokio_util::task::TaskTracker>,
 }
 
 impl Pool {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         xhttp: &Xhttp,
         limits: &Limits,
         // 进程级共享的排队字节预算；由 `Context` 持有并注入所有入口。
         buffer_bytes: Arc<Semaphore>,
         stats: Arc<crate::telemetry::Stats>,
+    ) -> Arc<Self> {
+        Self::new_with_lifecycle(
+            xhttp,
+            limits,
+            buffer_bytes,
+            stats,
+            CancellationToken::new(),
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_lifecycle(
+        xhttp: &Xhttp,
+        limits: &Limits,
+        buffer_bytes: Arc<Semaphore>,
+        stats: Arc<crate::telemetry::Stats>,
+        shutdown: CancellationToken,
+        children: Option<tokio_util::task::TaskTracker>,
     ) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
@@ -28,6 +49,8 @@ impl Pool {
             max_buffered: xhttp.sc_max_buffered_posts,
             ttl: Duration::from_millis(xhttp.session_ttl_ms),
             buffer_bytes,
+            shutdown,
+            children,
         })
     }
 
@@ -68,11 +91,7 @@ impl Pool {
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Arc<Session>> {
-        self.sessions
-            .lock()
-            .expect("会话表锁未中毒")
-            .get(id)
-            .cloned()
+        crate::sync::locked(&self.sessions).get(id).cloned()
     }
 
     pub(super) fn remove(&self, lane: &Session) {
@@ -92,17 +111,20 @@ impl Pool {
         let pool = Arc::downgrade(self);
         let ttl = self.ttl;
         let closed = session.reader_closed.clone();
+        let shutdown = self.shutdown.clone();
         let session = Arc::downgrade(session);
-        tokio::spawn(async move {
+        let task = async move {
             tokio::select! {
-                _ = closed.cancelled() => {},
+                biased;
+                _ = shutdown.cancelled() => {}
+                _ = closed.cancelled() => {}
                 _ = tokio::time::sleep(ttl) => {}
             }
             let Some(session) = session.upgrade() else {
                 return;
             };
             let mut state = crate::sync::locked(&session.state);
-            if state.connected {
+            if state.connected && !shutdown.is_cancelled() {
                 return;
             }
             session.close(&mut state);
@@ -110,7 +132,12 @@ impl Pool {
             if let Some(pool) = pool.upgrade() {
                 pool.remove(&session);
             }
-        });
+        };
+        if let Some(children) = &self.children {
+            children.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
     }
 }
 

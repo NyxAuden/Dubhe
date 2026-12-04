@@ -106,8 +106,8 @@ impl Limits {
             "limits.max_xhttp_sessions 超出允许的非零资源范围"
         );
         ensure!(
-            (1..=max_permits).contains(&self.xhttp_buffer_bytes),
-            "limits.xhttp_buffer_bytes 超出允许的非零资源范围"
+            (1..=(1 << 30).min(max_permits)).contains(&self.xhttp_buffer_bytes),
+            "limits.xhttp_buffer_bytes 超出允许的非零字节范围"
         );
         for (field, value) in [
             ("handshake_timeout_ms", self.handshake_timeout_ms),

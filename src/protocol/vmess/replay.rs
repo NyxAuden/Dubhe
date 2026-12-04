@@ -37,16 +37,25 @@ impl ReplayPool {
         }
     }
     pub(crate) fn now(&self) -> io::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("VMess 重放状态不可用"))?;
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| invalid("VMess 系统时间无效"))?;
-        self.now_at(wall, Instant::now())
+        let instant = Instant::now();
+        Self::now_at_locked(&mut state, wall, instant)
     }
+    #[cfg(test)]
     fn now_at(&self, wall: Duration, instant: Instant) -> io::Result<u64> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("VMess 重放状态不可用"))?;
+        Self::now_at_locked(&mut state, wall, instant)
+    }
+    fn now_at_locked(state: &mut State, wall: Duration, instant: Instant) -> io::Result<u64> {
         let effective = if let Some((previous, anchor)) = state.clock {
             let delta = instant
                 .checked_duration_since(anchor)

@@ -7,17 +7,17 @@
 use std::{
     collections::HashSet,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use bytes::Buf;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::timeout,
+    sync::Semaphore,
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -29,14 +29,24 @@ use crate::{
 
 use super::{H3Connection, H3RequestStream, invalid};
 
-/// 单个伪装文件或反代请求/响应体的上限（4 MiB）。
+/// 单个伪装文件或反代响应体的上限（4 MiB）。
 const MAX_MASQUERADE_BODY: usize = 4 * 1024 * 1024;
 /// 反代响应头上限（32 KiB）。
 const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 /// 反代响应头条目上限。
 const MAX_RESPONSE_HEADERS: usize = 128;
+/// 转发到上游的客户端请求头数量与总字节上限。
+const MAX_FORWARDED_REQUEST_HEADERS: usize = 64;
+const MAX_FORWARDED_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 /// 单次伪装请求处理总超时。
 const MASQUERADE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// 伪装连接空闲超时（覆盖 QUIC keepalive 防止未认证连接永久驻留）。
+const MASQUERADE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单条伪装连接的最大总存活时长与最大请求数。
+const MAX_MASQUERADE_CONN_LIFETIME: Duration = Duration::from_secs(30);
+const MAX_MASQUERADE_REQUESTS: usize = 32;
+/// 单个 `masquerade.proxy` 后端允许的并发上游拨号上限。
+pub(crate) const MAX_MASQUERADE_UPSTREAM_CONCURRENCY: usize = 32;
 
 /// 预构造的 `masquerade.proxy` 上游目标。
 #[derive(Clone)]
@@ -44,9 +54,11 @@ pub(crate) struct ProxyBackend {
     pub url: MasqueradeProxyUrl,
     pub rewrite_host: bool,
     pub tls: Option<(
-        Arc<rustls::ClientConfig>,
+        tokio_rustls::TlsConnector,
         rustls::pki_types::ServerName<'static>,
     )>,
+    pub permits: Arc<Semaphore>,
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for ProxyBackend {
@@ -62,7 +74,7 @@ impl std::fmt::Debug for ProxyBackend {
 /// 预构造的 masquerade 响应；路径、内容与反代上游在启动时固定。
 #[derive(Clone, Debug)]
 pub(crate) enum Masquerade {
-    String { status: u16, content: Vec<u8> },
+    String { status: u16, content: bytes::Bytes },
     File { directory: PathBuf },
     Proxy(Arc<ProxyBackend>),
 }
@@ -74,28 +86,34 @@ pub(crate) async fn serve_masquerade_connection(
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
-    loop {
+    let conn_deadline = Instant::now() + MAX_MASQUERADE_CONN_LIFETIME;
+    for _ in 0..MAX_MASQUERADE_REQUESTS {
+        let idle_deadline = (Instant::now() + MASQUERADE_IDLE_TIMEOUT).min(conn_deadline);
         tokio::select! {
             biased;
             _ = force.cancelled() => return Ok(()),
             _ = stop.cancelled() => return Ok(()),
+            _ = sleep_until(idle_deadline) => return Ok(()),
             accepted = connection.accept() => {
                 let Some(resolver) = accepted.map_err(|_| invalid("HTTP/3 请求无效"))? else {
                     return Ok(());
                 };
-                let (request, mut stream) = resolver
-                    .resolve_request()
-                    .await
-                    .map_err(|_| invalid("HTTP/3 请求无效"))?;
-                // 单个请求的读写不得无限占用连接。
-                let _ = timeout(
-                    MASQUERADE_REQUEST_TIMEOUT,
-                    respond_masquerade(&mut stream, &request, &masquerade, &ctx),
-                )
+                // 将 resolve_request 与上游反代统一纳入单请求超时，防止未认证流无限挂起。
+                let handled = timeout(MASQUERADE_REQUEST_TIMEOUT, async {
+                    let (request, mut stream) = resolver
+                        .resolve_request()
+                        .await
+                        .map_err(|_| invalid("HTTP/3 请求无效"))?;
+                    respond_masquerade(&mut stream, &request, &masquerade, &ctx).await
+                })
                 .await;
+                if handled.is_err() {
+                    return Ok(());
+                }
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) async fn respond_masquerade(
@@ -118,8 +136,12 @@ pub(crate) async fn respond_masquerade(
         Masquerade::File { directory } => {
             let (status, content_type, body) =
                 match read_masquerade_file(directory, request.uri().path()).await {
-                    Ok((content_type, body)) => (200u16, content_type, body),
-                    Err(_) => (404u16, "text/plain; charset=utf-8", b"not found".to_vec()),
+                    Ok((content_type, body)) => (200u16, content_type, bytes::Bytes::from(body)),
+                    Err(_) => (
+                        404u16,
+                        "text/plain; charset=utf-8",
+                        bytes::Bytes::from_static(b"not found"),
+                    ),
                 };
             send_simple_response(stream, request.method(), status, content_type, body).await
         }
@@ -132,7 +154,7 @@ async fn send_simple_response(
     method: &http::Method,
     status: u16,
     content_type: &str,
-    body: Vec<u8>,
+    body: bytes::Bytes,
 ) -> io::Result<()> {
     let response = http::Response::builder()
         .status(status)
@@ -146,7 +168,7 @@ async fn send_simple_response(
         .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
     if *method != http::Method::HEAD && !body.is_empty() {
         stream
-            .send_data(bytes::Bytes::from(body))
+            .send_data(body)
             .await
             .map_err(|_| invalid("HTTP/3 响应发送失败"))?;
     }
@@ -162,37 +184,36 @@ async fn respond_proxy(
     backend: &ProxyBackend,
     ctx: &Arc<Context>,
 ) -> io::Result<()> {
-    let request_body = match read_h3_request_body(stream, request.method()).await {
-        Ok(body) => body,
-        Err(ReadBodyError::TooLarge) => {
-            return send_simple_response(
-                stream,
-                request.method(),
-                http::StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                "text/plain; charset=utf-8",
-                b"payload too large".to_vec(),
-            )
-            .await;
-        }
-        Err(ReadBodyError::Io) => {
-            return send_simple_response(
-                stream,
-                request.method(),
-                http::StatusCode::BAD_REQUEST.as_u16(),
-                "text/plain; charset=utf-8",
-                b"bad request".to_vec(),
-            )
-            .await;
-        }
-    };
+    // 伪装反代仅允许只读安全方法（GET/HEAD），防止未认证探测向后端发起写操作或放大请求体内存。
+    if *request.method() != http::Method::GET && *request.method() != http::Method::HEAD {
+        return send_simple_response(
+            stream,
+            request.method(),
+            http::StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+            "text/plain; charset=utf-8",
+            bytes::Bytes::from_static(b"method not allowed"),
+        )
+        .await;
+    }
 
-    let Ok(wire_request) = build_upstream_http1_request(request, backend, &request_body) else {
+    let Ok(wire_request) = build_upstream_http1_request(request, backend) else {
         return send_simple_response(
             stream,
             request.method(),
             http::StatusCode::BAD_REQUEST.as_u16(),
             "text/plain; charset=utf-8",
-            b"bad request".to_vec(),
+            bytes::Bytes::from_static(b"bad request"),
+        )
+        .await;
+    };
+
+    let Ok(_permit) = backend.permits.clone().try_acquire_owned() else {
+        return send_simple_response(
+            stream,
+            request.method(),
+            http::StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "text/plain; charset=utf-8",
+            bytes::Bytes::from_static(b"service unavailable"),
         )
         .await;
     };
@@ -204,7 +225,7 @@ async fn respond_proxy(
             request.method(),
             http::StatusCode::BAD_GATEWAY.as_u16(),
             "text/plain; charset=utf-8",
-            b"bad gateway".to_vec(),
+            bytes::Bytes::from_static(b"bad gateway"),
         )
         .await;
     };
@@ -233,34 +254,9 @@ async fn respond_proxy(
         .map_err(|_| invalid("HTTP/3 响应结束失败"))
 }
 
-enum ReadBodyError {
-    TooLarge,
-    Io,
-}
-
-async fn read_h3_request_body(
-    stream: &mut H3RequestStream,
-    method: &http::Method,
-) -> Result<Vec<u8>, ReadBodyError> {
-    if *method == http::Method::GET || *method == http::Method::HEAD {
-        return Ok(Vec::new());
-    }
-    let mut body = Vec::new();
-    while let Some(mut chunk) = stream.recv_data().await.map_err(|_| ReadBodyError::Io)? {
-        let len = chunk.remaining();
-        if body.len().saturating_add(len) > MAX_MASQUERADE_BODY {
-            return Err(ReadBodyError::TooLarge);
-        }
-        let bytes = chunk.copy_to_bytes(len);
-        body.extend_from_slice(&bytes);
-    }
-    Ok(body)
-}
-
 fn build_upstream_http1_request(
     request: &http::Request<()>,
     backend: &ProxyBackend,
-    body: &[u8],
 ) -> io::Result<Vec<u8>> {
     let method = request.method().as_str();
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
@@ -288,11 +284,13 @@ fn build_upstream_http1_request(
     };
 
     let connection_tokens = collect_connection_tokens(request.headers());
-    let mut out = Vec::with_capacity(256 + body.len());
+    let mut out = Vec::with_capacity(256);
     out.extend_from_slice(format!("{method} {target_path} HTTP/1.1\r\n").as_bytes());
     out.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
     out.extend_from_slice(b"Connection: close\r\n");
 
+    let mut header_count = 0usize;
+    let mut header_bytes = 0usize;
     for (name, value) in request.headers() {
         let lower = name.as_str().to_ascii_lowercase();
         if is_hop_by_hop_request_header(&lower) || connection_tokens.contains(&lower) {
@@ -304,17 +302,20 @@ fn build_upstream_http1_request(
         if !is_safe_header_value(value_str) {
             continue;
         }
+        header_count += 1;
+        header_bytes = header_bytes.saturating_add(name.as_str().len() + value_str.len() + 4);
+        if header_count > MAX_FORWARDED_REQUEST_HEADERS
+            || header_bytes > MAX_FORWARDED_REQUEST_HEADER_BYTES
+        {
+            return Err(invalid("伪装请求头超出上限"));
+        }
         out.extend_from_slice(name.as_str().as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value_str.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
 
-    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
     Ok(out)
 }
 
@@ -369,23 +370,26 @@ fn collect_connection_tokens(headers: &http::HeaderMap) -> HashSet<String> {
 }
 
 fn is_hop_by_hop_request_header(lower: &str) -> bool {
-    matches!(
-        lower,
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "hysteria-auth"
-            | "hysteria-cc-rx"
-            | "hysteria-padding"
-    )
+    lower.starts_with("x-forwarded-")
+        || matches!(
+            lower,
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "host"
+                | "content-length"
+                | "forwarded"
+                | "x-real-ip"
+                | "hysteria-auth"
+                | "hysteria-cc-rx"
+                | "hysteria-padding"
+        )
 }
 
 fn is_hop_by_hop_response_header(lower: &str) -> bool {
@@ -410,6 +414,22 @@ struct UpstreamResponse {
     body: Vec<u8>,
 }
 
+fn is_blocked_proxy_address(address: SocketAddr, api_listen: Option<SocketAddr>) -> bool {
+    if api_listen.is_some_and(|api| {
+        api.port() == address.port() && (api.ip() == address.ip() || api.ip().is_unspecified())
+    }) {
+        return true;
+    }
+    match address.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unspecified() || ip.is_multicast() || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 async fn forward_http1(
     backend: &ProxyBackend,
     ctx: &Arc<Context>,
@@ -426,11 +446,22 @@ async fn forward_http1(
         port: backend.url.port,
     };
     let attempt_timeout = Duration::from_millis(ctx.limits.dial_attempt_timeout_ms);
-    let addresses = ctx.dns.resolve(&target).await?;
+    let addresses: Vec<SocketAddr> = ctx
+        .dns
+        .resolve(&target)
+        .await?
+        .into_iter()
+        .filter(|addr| !is_blocked_proxy_address(*addr, backend.api_listen))
+        .collect();
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "伪装反代目标地址被安全策略拦截",
+        ));
+    }
     let tcp = dial_first_tcp(&addresses, attempt_timeout).await?;
 
-    if let Some((tls_config, server_name)) = &backend.tls {
-        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
+    if let Some((connector, server_name)) = &backend.tls {
         let mut tls_stream = timeout(attempt_timeout, connector.connect(server_name.clone(), tcp))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "上游 TLS 握手超时"))??;
@@ -728,7 +759,8 @@ fn percent_decode(value: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
             output.push(byte);
             index += 3;
@@ -738,6 +770,50 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&output).into_owned()
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_h1(bytes: &[u8]) {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let _ = percent_decode(text);
+    }
+
+    struct SliceIo<'a>(std::io::Cursor<&'a [u8]>);
+    impl AsyncRead for SliceIo<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for SliceIo<'_> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut io = SliceIo(std::io::Cursor::new(bytes));
+    let _ = std::pin::pin!(exchange_http1(&mut io, b"", &http::Method::GET)).poll(&mut cx);
+    let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(bytes));
+    let _ = std::pin::pin!(read_chunked_body(&mut reader, 64 * 1024)).poll(&mut cx);
 }
 
 #[cfg(test)]
@@ -765,23 +841,27 @@ mod tests {
             url,
             rewrite_host: true,
             tls: None,
+            permits: Arc::new(Semaphore::new(MAX_MASQUERADE_UPSTREAM_CONCURRENCY)),
+            api_listen: None,
         };
         let req = http::Request::builder()
             .method("GET")
             .uri("https://hysteria/v1/ping?ok=1")
             .header("host", "client.example")
             .header("hysteria-auth", "secret")
+            .header("x-forwarded-for", "1.2.3.4")
             .header("x-custom", "keep")
             .header("connection", "x-hop")
             .header("x-hop", "drop")
             .body(())
             .unwrap();
         let wire =
-            String::from_utf8(build_upstream_http1_request(&req, &backend, &[]).unwrap()).unwrap();
+            String::from_utf8(build_upstream_http1_request(&req, &backend).unwrap()).unwrap();
         assert!(wire.starts_with("GET /api/v1/ping?ok=1 HTTP/1.1\r\n"));
         assert!(wire.contains("Host: backend.example:8080\r\n"));
         assert!(wire.contains("x-custom: keep\r\n"));
         assert!(!wire.to_ascii_lowercase().contains("hysteria-auth"));
+        assert!(!wire.to_ascii_lowercase().contains("x-forwarded-for"));
         assert!(!wire.to_ascii_lowercase().contains("x-hop"));
 
         let preserve = ProxyBackend {
@@ -789,7 +869,7 @@ mod tests {
             ..backend
         };
         let wire_keep =
-            String::from_utf8(build_upstream_http1_request(&req, &preserve, &[]).unwrap()).unwrap();
+            String::from_utf8(build_upstream_http1_request(&req, &preserve).unwrap()).unwrap();
         assert!(wire_keep.contains("Host: client.example\r\n"));
     }
 

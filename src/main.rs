@@ -352,7 +352,14 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
             _ = terminate.recv() => {}
             _ = hangup.recv() => {
                 let attempt = apply.begin();
-                let new_config = match read_candidate(&path) {
+                // 磁盘读取、配置校验、路由/Geo 编译与证书轮换全部放入阻塞线程池，
+                // 避免 SIGHUP 卡住 Tokio 数据面工作线程。
+                let candidate_path = path.clone();
+                let candidate = match tokio::task::spawn_blocking(move || read_candidate(&candidate_path)).await {
+                    Ok(candidate) => candidate,
+                    Err(_) => Candidate::Unreadable,
+                };
+                let new_config = match candidate {
                     Candidate::Valid(config) => *config,
                     Candidate::Unreadable => {
                         tracing::error!(event = "reload", reason = "配置文件不可读取");
@@ -368,12 +375,6 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     }
                 };
                 apply.set_candidate(attempt, new_config.deployment_id.clone());
-                if let Err(error) = Server::check(&new_config) {
-                    tracing::error!(event = "reload", reason = %error);
-                    apply.finish(attempt, ApplyMode::Validate, ApplyResult::Rejected,
-                        Some(ApplyErrorCode::ConfigInvalid), None);
-                    continue;
-                }
                 // 复用当前标签却改了业务内容：拒绝，否则一个标签会指向两份配置。
                 if new_config.deployment_id.is_some()
                     && new_config.deployment_id == config.deployment_id
@@ -385,7 +386,10 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     continue;
                 }
                 if same_config(&config, &new_config) {
-                    let outcome = reload.reload();
+                    let reload_handle = reload.clone();
+                    let outcome = tokio::task::spawn_blocking(move || reload_handle.reload())
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("证书轮换任务异常")));
                     match &outcome {
                         Ok(count) if *count > 0 => {
                             tracing::info!(event = "reload_tls", inbounds = count);
@@ -405,14 +409,53 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     continue;
                 }
                 if same_business_config(&config, &new_config) {
-                    // 只换了部署标签：接受标签并推进一代，不做无谓的重绑定。
+                    // 只换了部署标签：同步尝试轮换证书，接受标签并推进一代，不做无谓的重绑定。
+                    let reload_handle = reload.clone();
+                    let cert_outcome = tokio::task::spawn_blocking(move || reload_handle.reload())
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("证书轮换任务异常")));
+                    if let Err(error) = cert_outcome {
+                        tracing::error!(event = "reload_tls", reason = %error);
+                        apply.finish(attempt, ApplyMode::Metadata, ApplyResult::Rejected,
+                            Some(ApplyErrorCode::TlsReloadFailed), None);
+                        continue;
+                    }
                     config = new_config;
                     tracing::info!(event = "reload_metadata");
                     apply.finish(attempt, ApplyMode::Metadata, ApplyResult::Applied, None,
                         config.deployment_id.clone());
                     continue;
                 }
-                match hot.reload(&new_config) {
+                // 先在阻塞线程池执行静态/资源校验（不重复编译 Router），若可热替换则直接编译一次。
+                let check_cfg = new_config.clone();
+                let checked = tokio::task::spawn_blocking(move || Server::check_without_router(&check_cfg))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("配置校验任务异常")));
+                if let Err(error) = checked {
+                    tracing::error!(event = "reload", reason = %error);
+                    apply.finish(attempt, ApplyMode::Validate, ApplyResult::Rejected,
+                        Some(ApplyErrorCode::ConfigInvalid), None);
+                    continue;
+                }
+                let hot_cfg = new_config.clone();
+                let hot_handle = hot.clone();
+                let reload_handle = reload.clone();
+                let hot_result = tokio::task::spawn_blocking(move || -> Result<bool> {
+                    if hot_handle.reload(&hot_cfg)? {
+                        // 热替换时顺带轮换证书，避免证书更新被路由变动吞掉。
+                        if let Err(error) = reload_handle.reload() {
+                            tracing::warn!(event = "reload_tls", reason = %error);
+                        }
+                        Ok(true)
+                    } else {
+                        // 需要重建前验证路由/Geo 可编译，避免停掉旧服务后才发现规则错误。
+                        dubhe::route::Router::new(&hot_cfg)?;
+                        Ok(false)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("热重载任务异常")));
+                match hot_result {
                     Ok(true) => {
                         let deployment_id = new_config.deployment_id.clone();
                         config = new_config;

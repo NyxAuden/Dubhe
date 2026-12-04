@@ -80,14 +80,20 @@ pub(crate) async fn serve(
             Some(_) = tasks.join_next() => {}
         }
     }
-    let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
-    let _ = timeout(shutdown, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    if !force.is_cancelled() {
+        let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = timeout(shutdown, async {
+                while tasks.join_next().await.is_some() {}
+            }) => {}
+        }
+    }
     tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     endpoint.close(quinn::VarInt::from_u32(0), b"");
-    let _ = timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+    let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
 }
 
