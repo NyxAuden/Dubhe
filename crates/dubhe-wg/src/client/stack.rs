@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use boringtun::noise::{Tunn, TunnResult};
-use boringtun::x25519;
+use crate::noise::{Tunn, TunnResult, x25519};
 use smoltcp::iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
@@ -449,7 +448,7 @@ impl Stack {
                 ..
             } = &mut *inner;
             let mut sends = Vec::new();
-            // 先让各 peer 的 boringtun 处理排队报文。
+            // 先让各 peer 的 WireGuard 状态机处理排队报文。
             for idx in 0..peers.len() {
                 drain_peer(peers, idx, device, scratch, &mut sends);
             }
@@ -488,7 +487,7 @@ impl Stack {
         }
     }
 
-    /// 把隧道收到的 UDP 载荷按对端匹配交给 boringtun，并校验源 IP cryptokey ACL。
+    /// 把隧道收到的 UDP 载荷按对端匹配交给 WireGuard 状态机，并校验源 IP cryptokey ACL。
     fn receive_datagram(&self, datagram: &[u8], sender: SocketAddr) {
         let (sends, wakers) = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());

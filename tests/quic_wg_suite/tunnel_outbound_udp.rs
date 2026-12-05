@@ -3,7 +3,7 @@
 use crate::common;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Echo, Running};
-use dubhe_wg::boringtun::x25519;
+use dubhe_wg::x25519;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{

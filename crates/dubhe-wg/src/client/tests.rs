@@ -2,9 +2,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::noise::{Tunn, x25519};
 use base64::Engine;
-use boringtun::noise::Tunn;
-use boringtun::x25519;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 

@@ -115,7 +115,7 @@ async fn start_server(
     (server, task)
 }
 
-// ---- 测试用的最小 WireGuard 客户端（boringtun + smoltcp） ----
+// ---- 测试用的最小 WireGuard 客户端（自研 noise + smoltcp） ----
 
 struct TestClient {
     udp: TokioUdpSocket,
@@ -960,7 +960,7 @@ async fn session_rekey_keeps_tcp_connection_working() {
     assert_eq!(&reply, b"first");
     wait_for_stats(&server, |stats| stats.completed_handshakes >= 1).await;
 
-    // 强制一轮新的握手，boringtun 会分配新的接收索引并轮换密钥。
+    // 强制一轮新的握手，客户端会分配新的接收索引并轮换密钥。
     client.force_handshake();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1018,7 +1018,7 @@ fn config_rejects_unbounded_or_invalid_values() {
 }
 
 #[test]
-fn base64_key_parser_matches_boringtun_shape() {
+fn base64_key_parser_matches_wireguard_shape() {
     let encoded = base64_key(&CLIENT_SECRET);
     assert_eq!(parse_base64_key(&encoded).unwrap(), CLIENT_SECRET);
     assert!(parse_base64_key("not base64").is_err());

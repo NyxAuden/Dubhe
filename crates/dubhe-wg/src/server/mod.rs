@@ -2,11 +2,11 @@
 //!
 //! 设计目标与边界：
 //!
-//! * Noise_IK 握手完全交给 `boringtun`（作为 responder），本模块只做：
+//! * Noise_IKpsk2 握手与会话完全交给自研 `crate::noise`（作为 responder），本模块只做：
 //!   - 用 `parse_handshake_anon` 从 init 中识别 peer 静态公钥；
 //!   - 会话索引分片：每个 peer 的 `Tunn` 使用固定的 24 位 slot，数据包按
 //!     `receiver_index >> 8` 直接路由到对应 peer 的 `Tunn`；
-//!   - 由 `boringtun` 完成密钥轮换、TAI64N 重放检查和数据计数器校验。
+//!   - 由 `crate::noise` 完成密钥轮换、TAI64N 重放检查和数据计数器校验。
 //! * 隧道内 IPv4/IPv6 的 TCP/UDP 不经过内核 TUN，而是：
 //!   - 把目的地址按 NAT 方式改写到本机隧道地址 + 临时端口；
 //!   - 由 `smoltcp` 终止 TCP（Listener），并转发到调用方注入的出站拨号器；
@@ -31,10 +31,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use boringtun::noise::handshake::parse_handshake_anon;
-use boringtun::noise::rate_limiter::RateLimiter;
-use boringtun::noise::{HandshakeInit, Packet, Tunn, TunnResult};
-use boringtun::x25519;
+use crate::noise::handshake::parse_handshake_anon;
+use crate::noise::rate_limiter::RateLimiter;
+use crate::noise::{HandshakeInit, Packet, Tunn, TunnResult, x25519};
 use ipnet::IpNet;
 use smoltcp::iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -497,7 +496,7 @@ impl WireguardServer {
 
     fn handle_datagram(self: &Arc<Self>, datagram: &[u8], sender: SocketAddr) {
         self.stats.received.fetch_add(1, Ordering::Relaxed);
-        // 先经 boringtun RateLimiter 验证 MAC1（轻量 Blake2s，无 X25519）；
+        // 先经 RateLimiter 验证 MAC1（轻量 Blake2s，无 X25519）；
         // 过载时直接发送无状态 CookieReply，彻底消除 pre-MAC1 全局配额 DoS。
         let mut cookie_buf = [0u8; 64];
         match self
@@ -508,7 +507,7 @@ impl WireguardServer {
             Ok(Packet::PacketData(packet)) => {
                 self.handle_data(packet.receiver_idx, datagram, sender, true)
             }
-            // 服务端通常只作为 responder；但 boringtun 在无会话时可能由
+            // 服务端通常只作为 responder；但状态机在无会话时可能由
             // `encapsulate` 主动发起握手，此路径用于接收对应 response。
             Ok(Packet::HandshakeResponse(packet)) => {
                 self.handle_data(packet.receiver_idx, datagram, sender, true)
@@ -628,7 +627,7 @@ impl WireguardServer {
         sender: SocketAddr,
         allow_roaming: bool,
     ) {
-        // slot = 24 位 peer 分片，低 8 位是 boringtun 的会话计数器。
+        // slot = 24 位 peer 分片，低 8 位是本地会话序号。
         let slot = (receiver_index >> 8) as usize;
         if slot == 0 || slot > self.config.peers.len() {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -957,7 +956,7 @@ impl WireguardServer {
         if let TunnResult::WriteToNetwork(data) = peer.tunn.encapsulate(&packet, scratch) {
             self.queue_datagram(endpoint, data.to_vec());
         } else {
-            // 无会话时 boringtun 会把报文放入其有界队列；队列满则静默丢弃，
+            // 无会话时 Tunn 会把报文放入其有界队列；队列满则静默丢弃，
             // 这里只把本轮未能发送计入统计。
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -1049,7 +1048,7 @@ impl WireguardServer {
             self.pump_stack(&mut inner)
         };
         if let Some(now) = cleanup_now {
-            // boringtun 共享限速器与每 IP 窗口均以 1 秒为周期重置。
+            // 共享限速器与每 IP 窗口均以 1 秒为周期重置。
             self.rate_limiter.reset_count();
             self.prune_handshake_windows(now);
         }

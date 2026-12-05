@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
-use boringtun::noise::TunnResult;
+use crate::noise::TunnResult;
 use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address, Ipv6Address};
 
 use super::MAX_TUNNEL_QUEUE;
@@ -129,7 +129,7 @@ pub(super) fn to_smoltcp_ip(ip: IpAddr) -> IpAddress {
     }
 }
 
-/// 反复调用 `decapsulate` 处理指定 peer 的 boringtun 排队输出，直到完成。
+/// 反复调用 `decapsulate` 处理指定 peer 的 WireGuard 排队输出，直到完成。
 pub(super) fn drain_peer(
     peers: &mut [PeerSession],
     peer_idx: usize,
@@ -162,8 +162,7 @@ pub(super) fn drain_peer(
 
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_lpm_acl(bytes: &[u8]) {
-    use boringtun::noise::Tunn;
-    use boringtun::x25519;
+    use crate::noise::{Tunn, x25519};
     use std::sync::OnceLock;
 
     static PEERS: OnceLock<Vec<PeerSession>> = OnceLock::new();

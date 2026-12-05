@@ -18,15 +18,6 @@ ignore = [
     # 时长（5m / 1h30m / 2 days / 1min 30sec），无替代品且无自写解析器的
     # 风险收益比。上游 nowhere 引入，见 docs/upstream-facts.md。
     "RUSTSEC-2026-0542",
-    # curve25519-dalek 4.1.3 的 AVX-512 后端 Ed25519/Ristretto 标量乘法缺陷。
-    # 公告明确指出**只影响 AVX-512 后端**，而该后端需要 nightly 且显式设置
-    # `--cfg curve25519_dalek_backend="unstable_avx512"` 或
-    # `target_feature=+avx512ifma,+avx512vl`（含 `-C target-cpu=native`）；
-    # 本项目固定 stable 1.91.0，`.cargo/`、`Cargo.toml`、`build.rs` 均无上述
-    # 配置。依赖链只有 x25519-dalek -> boringtun，而公告写明
-    # 「x-only multiplication used in x25519-dalek is unaffected」。
-    # 升级到 5.1.0 需跨大版本，boringtun 0.7.1 未声明兼容，不宜连带升级。
-    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

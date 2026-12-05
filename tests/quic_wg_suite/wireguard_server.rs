@@ -9,10 +9,7 @@ use std::{
 use base64::Engine as _;
 use common::{Echo, Running};
 use dubhe::Config;
-use dubhe_wg::boringtun::{
-    noise::{Tunn, TunnResult},
-    x25519,
-};
+use dubhe_wg::noise::{Tunn, TunnResult, x25519};
 use dubhe_wg::smoltcp::{
     self,
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
@@ -68,7 +65,7 @@ fn config() -> Value {
     })
 }
 
-// ---- 测试用最小 WireGuard 客户端（boringtun + smoltcp，回环 UDP） ----
+// ---- 测试用最小 WireGuard 客户端（dubhe-wg noise + smoltcp，回环 UDP） ----
 
 struct DeviceState {
     rx: VecDeque<Vec<u8>>,
