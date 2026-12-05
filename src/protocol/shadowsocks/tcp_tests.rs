@@ -160,6 +160,8 @@ impl Fixture {
             shutdown: tokio_util::sync::CancellationToken::new(),
             sniff: None,
             connections: Arc::new(crate::connections::Registry::default()),
+            user_sessions: crate::forward::UserSessionRegistry::new(),
+            auth: crate::forward::auth::SharedAuth::default(),
         };
         Self {
             prepared: Arc::new(Prepared {

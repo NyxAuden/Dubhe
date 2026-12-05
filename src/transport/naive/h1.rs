@@ -36,35 +36,44 @@ where
             let _ = tokio::time::timeout(wait, proxy_http::status_reply(&mut stream, 403)).await;
             return Ok(());
         }
-        let upstream = if uot.is_some() {
-            None
-        } else {
-            match ctx.connect(tag, target).await {
-                Ok(upstream) => Some(upstream),
+        if let Some(version) = uot {
+            let padding = crate::transport::naive_padding::header_value()?;
+            let mut response = b"HTTP/1.1 200 Connection Established\r\nPadding: ".to_vec();
+            response.extend_from_slice(&padding);
+            response.extend_from_slice(b"\r\n\r\n");
+            tokio::time::timeout(wait, async {
+                stream.write_all(&response).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive H1响应超时"))??;
+            let app = PaddedStream::new(PrefixReader::new(accepted.early, stream), true);
+            return crate::udp::uot(app, ctx, tag.to_owned(), version, user.as_deref()).await;
+        }
+        ctx.run_for_user(tag, user.as_deref(), async {
+            let upstream = match ctx.connect(tag, target).await {
+                Ok(upstream) => upstream,
                 Err(error) => {
                     let _ = tokio::time::timeout(wait, proxy_http::status_reply(&mut stream, 502))
                         .await;
                     return Err(error);
                 }
-            }
-        };
-        let padding = crate::transport::naive_padding::header_value()?;
-        let mut response = b"HTTP/1.1 200 Connection Established\r\nPadding: ".to_vec();
-        response.extend_from_slice(&padding);
-        response.extend_from_slice(b"\r\n\r\n");
-        tokio::time::timeout(wait, async {
-            stream.write_all(&response).await?;
-            stream.flush().await
+            };
+            let padding = crate::transport::naive_padding::header_value()?;
+            let mut response = b"HTTP/1.1 200 Connection Established\r\nPadding: ".to_vec();
+            response.extend_from_slice(&padding);
+            response.extend_from_slice(b"\r\n\r\n");
+            tokio::time::timeout(wait, async {
+                stream.write_all(&response).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive H1响应超时"))??;
+            let app = PaddedStream::new(PrefixReader::new(accepted.early, stream), true);
+            let app = ctx.stats.count_user(tag, user.as_deref(), app);
+            crate::forward::relay(app, upstream, ctx.stats.clone()).await
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive H1响应超时"))??;
-        let app = PaddedStream::new(PrefixReader::new(accepted.early, stream), true);
-        if let Some(version) = uot {
-            crate::udp::uot(app, ctx, tag.to_owned(), version, user.as_deref()).await
-        } else {
-            let app = ctx.stats.count_user(tag, user.as_deref(), app);
-            crate::forward::relay(app, upstream.expect("非UoT已建目标"), ctx.stats.clone()).await
-        }
     })
 }
 

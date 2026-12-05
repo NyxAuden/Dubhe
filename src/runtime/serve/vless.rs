@@ -111,10 +111,15 @@ pub(in crate::runtime) async fn serve_controlled_vless<
                 "账户配额已用尽或已到期",
             ));
         }
-        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
-        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-        let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
-        return forward::relay(stream, upstream, ctx.stats.clone()).await;
+        return ctx
+            .run_for_user(tag, user.as_deref(), async {
+                let (stream, route, dial) =
+                    crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
+                let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+                let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
+                forward::relay(stream, upstream, ctx.stats.clone()).await
+            })
+            .await;
     }
     match accepted.accepted {
         vless::Accepted::Mux { .. } => Err(io::Error::other("Mux 已提前分派")),
@@ -127,15 +132,18 @@ pub(in crate::runtime) async fn serve_controlled_vless<
                     "账户配额已用尽或已到期",
                 ));
             }
-            let (stream, route, dial) =
-                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
-            let target = ctx.connect_routed(tag, &route, &dial).await?;
-            let mut stream = stream;
-            timeout(deadline, vless::reply(&mut stream))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-            let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
-            forward::relay(stream, target, ctx.stats.clone()).await
+            ctx.run_for_user(tag, user.as_deref(), async {
+                let (stream, route, dial) =
+                    crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                let target = ctx.connect_routed(tag, &route, &dial).await?;
+                let mut stream = stream;
+                timeout(deadline, vless::reply(&mut stream))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+                let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
+                forward::relay(stream, target, ctx.stats.clone()).await
+            })
+            .await
         }
         vless::Accepted::Single(request) => {
             udp::vless(
@@ -255,10 +263,15 @@ pub(in crate::runtime) async fn serve_plain_vision_vless_impl(
                 "账户配额已用尽或已到期",
             ));
         }
-        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
-        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-        let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
-        return forward::relay(stream, upstream, ctx.stats.clone()).await;
+        return ctx
+            .run_for_user(tag, user.as_deref(), async {
+                let (stream, route, dial) =
+                    crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
+                let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+                let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
+                forward::relay(stream, upstream, ctx.stats.clone()).await
+            })
+            .await;
     }
     match accepted.accepted {
         vless::Accepted::Mux { .. } => Err(io::Error::other("Mux 已提前分派")),
@@ -271,15 +284,18 @@ pub(in crate::runtime) async fn serve_plain_vision_vless_impl(
                     "账户配额已用尽或已到期",
                 ));
             }
-            let (stream, route, dial) =
-                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
-            let target = ctx.connect_routed(tag, &route, &dial).await?;
-            let mut stream = stream;
-            timeout(deadline, vless::reply(&mut stream))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-            let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
-            forward::relay(stream, target, ctx.stats.clone()).await
+            ctx.run_for_user(tag, user.as_deref(), async {
+                let (stream, route, dial) =
+                    crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                let target = ctx.connect_routed(tag, &route, &dial).await?;
+                let mut stream = stream;
+                timeout(deadline, vless::reply(&mut stream))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+                let stream = ctx.stats.count_user(tag, user.as_deref(), stream);
+                forward::relay(stream, target, ctx.stats.clone()).await
+            })
+            .await
         }
         vless::Accepted::Single(request) => {
             udp::vless(
@@ -461,15 +477,18 @@ async fn serve_plain_vless_scoped_boxed(
             .await
         }
         Command::Connect => {
-            // 嗅探在应答前完成：客户端可能随请求夹带业务首包。
-            let (stream, route, dial) =
-                crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
-            let target = ctx.connect_routed(tag, &route, &dial).await?;
-            let mut stream = stream;
-            timeout(deadline, vless::reply(&mut stream))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-            forward::relay(stream, target, ctx.stats.clone()).await
+            ctx.run_for_user(tag, user.as_deref(), async {
+                // 嗅探在应答前完成：客户端可能随请求夹带业务首包。
+                let (stream, route, dial) =
+                    crate::sniff::sniff_route(&ctx, tag, stream, &request.target).await;
+                let target = ctx.connect_routed(tag, &route, &dial).await?;
+                let mut stream = stream;
+                timeout(deadline, vless::reply(&mut stream))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+                forward::relay(stream, target, ctx.stats.clone()).await
+            })
+            .await
         }
         Command::UdpAssociate => {
             udp::vless_scoped(
@@ -517,14 +536,17 @@ pub(in crate::runtime) async fn serve_plain_vless_tls(
     let mut counted = ctx
         .stats
         .admit_counter(tag, request.user.as_deref(), stream)?;
-    let (prefix, route, dial) =
-        crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
-    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-    timeout(deadline, vless::reply(&mut counted))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-    let (stream, user_counters) = counted.into_parts();
-    forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    ctx.run_for_user(tag, request.user.as_deref(), async {
+        let (prefix, route, dial) =
+            crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+        timeout(deadline, vless::reply(&mut counted))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+        let (stream, user_counters) = counted.into_parts();
+        forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    })
+    .await
 }
 
 /// 明文裸 TCP VLESS 入站分发：非 Mux/UoT 的单流 TCP 在 Linux 上自动走 `splice(2)` 零拷贝转发。
@@ -554,12 +576,15 @@ pub(in crate::runtime) async fn serve_plain_vless_tcp(
     let mut counted = ctx
         .stats
         .admit_counter(tag, request.user.as_deref(), stream)?;
-    let (prefix, route, dial) =
-        crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
-    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-    timeout(deadline, vless::reply(&mut counted))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-    let (stream, user_counters) = counted.into_parts();
-    forward::relay_direct_tcp(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    ctx.run_for_user(tag, request.user.as_deref(), async {
+        let (prefix, route, dial) =
+            crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+        timeout(deadline, vless::reply(&mut counted))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+        let (stream, user_counters) = counted.into_parts();
+        forward::relay_direct_tcp(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    })
+    .await
 }

@@ -119,6 +119,7 @@ pub(super) struct TcpInbound {
     pub(super) per_ip_handshakes: usize,
     pub(super) max_handshakes: usize,
     pub(super) route_classified: bool,
+    pub(super) proxy_protocol: Option<Arc<proxy_protocol::TrustedProxies>>,
     pub(super) handler: Arc<dyn TcpHandler>,
     pub(super) detour: Option<Arc<dyn StreamHandler>>,
 }
@@ -151,6 +152,7 @@ impl InboundInstance for TcpInbound {
                 self.per_ip_handshakes,
                 self.max_handshakes,
                 self.route_classified,
+                self.proxy_protocol,
                 self.handler,
                 runtime,
             )

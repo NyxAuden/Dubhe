@@ -11,6 +11,17 @@ impl Config {
                 inbound_tags.insert(inbound.tag()),
                 "inbounds[{index}].tag 重复"
             );
+            if let Some(pp) = &inbound.proxy_protocol {
+                let (has_tcp, _) = inbound.networks();
+                ensure!(
+                    has_tcp && !matches!(inbound.spec, InboundSpec::Nw3(_)),
+                    "inbounds[{index}].proxy_protocol 仅支持标准 TCP 入站"
+                );
+                ensure!(
+                    !pp.trusted_proxies.is_empty(),
+                    "inbounds[{index}].proxy_protocol.trusted_proxies 不得为空"
+                );
+            }
             // 允许端口 0，供嵌入库及测试申请临时端口；监听冲突留到实际绑定阶段。
             match &inbound.spec {
                 InboundSpec::Socks5(socks5) => {

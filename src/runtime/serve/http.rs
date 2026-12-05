@@ -90,30 +90,33 @@ async fn serve_http_h1_boxed(
     drop(handshake);
     let user = accepted.request.user.clone();
     let mut stream = ctx.stats.admit_counter(tag, user.as_deref(), stream)?;
-    let target = match ctx.connect(tag, &accepted.request.target).await {
-        Ok(target) => target,
-        Err(error) => {
-            let _ = timeout(deadline, http::status_reply(&mut stream, 502)).await;
-            return Err(error);
-        }
-    };
-    match accepted.rewritten {
-        Some(head) => {
-            let mut target = target;
-            tokio::io::AsyncWriteExt::write_all(&mut target, &head).await?;
-            if !accepted.early.is_empty() {
-                tokio::io::AsyncWriteExt::write_all(&mut target, &accepted.early).await?;
+    ctx.run_for_user(tag, user.as_deref(), async {
+        let target = match ctx.connect(tag, &accepted.request.target).await {
+            Ok(target) => target,
+            Err(error) => {
+                let _ = timeout(deadline, http::status_reply(&mut stream, 502)).await;
+                return Err(error);
             }
-            forward::relay(stream, target, ctx.stats.clone()).await
+        };
+        match accepted.rewritten {
+            Some(head) => {
+                let mut target = target;
+                tokio::io::AsyncWriteExt::write_all(&mut target, &head).await?;
+                if !accepted.early.is_empty() {
+                    tokio::io::AsyncWriteExt::write_all(&mut target, &accepted.early).await?;
+                }
+                forward::relay(stream, target, ctx.stats.clone()).await
+            }
+            None => {
+                timeout(deadline, http::status_reply(&mut stream, 200))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP 代理应答超时"))??;
+                let app = dubhe_core::stream::PrefixReader::new(accepted.early, stream);
+                forward::relay(app, target, ctx.stats.clone()).await
+            }
         }
-        None => {
-            timeout(deadline, http::status_reply(&mut stream, 200))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP 代理应答超时"))??;
-            let app = dubhe_core::stream::PrefixReader::new(accepted.early, stream);
-            forward::relay(app, target, ctx.stats.clone()).await
-        }
-    }
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,7 +212,9 @@ async fn serve_http_h2_boxed(
                     .headers()
                     .get("proxy-authorization")
                     .and_then(|value| value.to_str().ok());
-                let user = match http::authenticate_header(auth, users) {
+                let users_arc = ctx.auth.snapshot().basic_users(tag).cloned();
+                let current_users = users_arc.as_deref().map(Vec::as_slice).unwrap_or(users);
+                let user = match http::authenticate_header(auth, current_users) {
                     Ok(user) => {
                         // 首次认证成功后才归还握手名额：此后按已认证连接处理。
                         handshake.take();
@@ -276,9 +281,14 @@ async fn serve_http_h2_boxed(
                 let tunnel = ctx.stats.count_user(&tag, user.as_deref(), tunnel);
                 let tracker = ctx.children.clone();
                 streams.spawn(tracker.track_future(async move {
-                    if let Ok(upstream) = ctx.connect(&tag, &target).await {
-                        let _ = forward::relay(tunnel, upstream, ctx.stats.clone()).await;
-                    }
+                    let _ = ctx
+                        .run_for_user(&tag, user.as_deref(), async {
+                            if let Ok(upstream) = ctx.connect(&tag, &target).await {
+                                let _ = forward::relay(tunnel, upstream, ctx.stats.clone()).await;
+                            }
+                            Ok(())
+                        })
+                        .await;
                 }));
             }
             Some(_) = streams.join_next() => {}

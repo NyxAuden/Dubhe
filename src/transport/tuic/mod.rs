@@ -79,10 +79,10 @@ const DEFAULT_CONNECTION_WINDOW: u64 = 8 * 1024 * 1024;
 /// 默认数据报接收缓冲。
 const DEFAULT_DATAGRAM_BUFFER: usize = 1024 * 1024;
 /// 认证成功/失败/未决状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AuthState {
     Pending,
-    Authenticated(usize),
+    Authenticated(Arc<str>),
     Failed,
 }
 
@@ -500,6 +500,7 @@ async fn handle_connection(
         fatal_tx.clone(),
     ));
     tasks.spawn(udp_sweeper(shared.clone()));
+    tasks.spawn(user_revoke_task(shared.clone(), auth_rx.clone()));
     // 保证 fatal 通道在连接生命周期内始终有发送端，避免 `recv()` 立刻返回 None。
     let _fatal_tx = fatal_tx;
 
@@ -621,14 +622,10 @@ impl SessionShared {
         }
         // 新会话准入：到期账户不应开新 UDP 关联。
         let identity = match &*self.auth.borrow() {
-            AuthState::Authenticated(index) => self
-                .options
-                .users
-                .get(*index)
-                .map(|credential| credential.name.as_str()),
+            AuthState::Authenticated(name) => Some(name.clone()),
             _ => None,
         };
-        if !self.ctx.stats.admit_user(&self.tag, identity) {
+        if !self.ctx.stats.admit_user(&self.tag, identity.as_deref()) {
             self.ctx.stats.drop_packet();
             return;
         }
@@ -640,15 +637,9 @@ impl SessionShared {
         let session_cancel = self.cancel.child_token();
         let last_used = Arc::new(AtomicU64::new(now_ms()));
         let packet_id = Arc::new(AtomicU16::new(0));
-        let user = match &*self.auth.borrow() {
-            AuthState::Authenticated(index) => self
-                .options
-                .users
-                .get(*index)
-                .map(|credential| credential.name.clone()),
-            _ => None,
-        };
-        let traffic = user.map(|name| self.ctx.stats.user_counter(&self.tag, &name));
+        let traffic = identity
+            .as_deref()
+            .map(|name| self.ctx.stats.user_counter(&self.tag, name));
         let info = Arc::new(UdpSessionInfo {
             shared: self.current_ctx(),
             tag: self.tag.clone(),
@@ -764,6 +755,21 @@ async fn auth_timeout_task(
     }
 }
 
+/// 监听当前已认证用户的热重载撤销事件，一旦用户被删或凭据轮换立即断开整条 QUIC 连接。
+async fn user_revoke_task(shared: Arc<SessionShared>, mut auth: watch::Receiver<AuthState>) {
+    let Some(user) = wait_auth(&mut auth).await else {
+        return;
+    };
+    let token = shared.ctx.user_sessions.token(&shared.tag, &user);
+    tokio::select! {
+        biased;
+        _ = shared.cancel.cancelled() => {}
+        _ = token.cancelled() => {
+            shared.cancel.cancel();
+        }
+    }
+}
+
 /// 应用层心跳；认证完成后才开始发送，避免向未认证对端暴露服务存在。
 async fn heartbeat_task(shared: Arc<SessionShared>, mut auth: watch::Receiver<AuthState>) {
     if wait_auth(&mut auth).await.is_none() {
@@ -861,18 +867,26 @@ async fn handle_uni_stream(
             if !shared.wait_handshake().await {
                 return Err(protocol("TUIC 握手未完成"));
             }
-            let Some(index) = lookup_user(&shared.options.users, &request.uuid) else {
+            let current_ctx = shared.current_ctx();
+            let auth_snapshot = current_ctx.auth.snapshot();
+            let users = auth_snapshot
+                .tuic(&shared.tag)
+                .map(|users| users.as_slice())
+                .unwrap_or(&shared.options.users);
+            let Some(index) = lookup_user(users, &request.uuid) else {
                 shared.fail();
                 return Err(protocol("TUIC 认证失败"));
             };
-            let user = &shared.options.users[index];
+            let user = &users[index];
             let mut token = [0u8; 32];
-            if shared
+            let verified = shared
                 .connection
                 .export_keying_material(&mut token, &request.uuid, user.password.as_bytes())
-                .is_err()
-                || !wire::ct_eq(&token, &request.token)
-            {
+                .is_ok()
+                && wire::ct_eq(&token, &request.token);
+            let user_name: Arc<str> = Arc::from(user.name.as_str());
+            drop(auth_snapshot);
+            if !verified {
                 shared.fail();
                 return Err(protocol("TUIC 认证失败"));
             }
@@ -885,7 +899,7 @@ async fn handle_uni_stream(
                     "TUIC 0-RTT 早期流已在认证成功前接受"
                 );
             }
-            let _ = shared.auth.send(AuthState::Authenticated(index));
+            let _ = shared.auth.send(AuthState::Authenticated(user_name));
             Ok(())
         }
         wire::Command::Packet => {
@@ -960,11 +974,7 @@ async fn handle_bi_stream(
     };
     // 准入在嗅探与拨号之前：到期账户不应触发 DNS 或上游连接。
     let user = match &*auth.borrow() {
-        AuthState::Authenticated(index) => shared
-            .options
-            .users
-            .get(*index)
-            .map(|credential| credential.name.clone()),
+        AuthState::Authenticated(name) => Some(name.clone()),
         _ => None,
     };
     if !shared.ctx.stats.admit_user(&shared.tag, user.as_deref()) {
@@ -977,23 +987,30 @@ async fn handle_bi_stream(
     // 用 `sniff_route_parts` 而不是包装流：失败分支还要调用
     // `recv.stop()`，包装成 `Prefixed` 后就拿不到底层句柄了。
     let ctx = shared.current_ctx();
-    let (prefix, route, dial) =
-        crate::sniff::sniff_route_parts(&ctx, &shared.tag, &mut recv, &target).await;
-    let upstream = match ctx.connect_routed(&shared.tag, &route, &dial).await {
-        Ok(upstream) => upstream,
-        Err(_) => {
-            let _ = recv.stop(VarInt::from_u32(0));
-            let _ = send.reset(VarInt::from_u32(0));
-            return;
-        }
+    let work = async {
+        let (prefix, route, dial) =
+            crate::sniff::sniff_route_parts(&ctx, &shared.tag, &mut recv, &target).await;
+        let upstream = match ctx.connect_routed(&shared.tag, &route, &dial).await {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                let _ = recv.stop(VarInt::from_u32(0));
+                let _ = send.reset(VarInt::from_u32(0));
+                return;
+            }
+        };
+        let recv = crate::sniff::Prefixed::new(prefix, recv);
+        let stream =
+            shared
+                .ctx
+                .stats
+                .count_user(&shared.tag, user.as_deref(), QuicStream { send, recv });
+        let _ = forward::relay(stream, upstream, shared.ctx.stats.clone()).await;
     };
-    let recv = crate::sniff::Prefixed::new(prefix, recv);
-    let stream =
-        shared
-            .ctx
-            .stats
-            .count_user(&shared.tag, user.as_deref(), QuicStream { send, recv });
-    let _ = forward::relay(stream, upstream, shared.ctx.stats.clone()).await;
+    if let Some(name) = user.as_deref() {
+        forward::with_connection_user(name.to_owned(), work).await;
+    } else {
+        work.await;
+    }
 }
 
 async fn read_connect_target(
@@ -1096,10 +1113,10 @@ fn lookup_user(users: &[Credential], uuid: &[u8; 16]) -> Option<usize> {
     found
 }
 
-async fn wait_auth(auth: &mut watch::Receiver<AuthState>) -> Option<usize> {
+async fn wait_auth(auth: &mut watch::Receiver<AuthState>) -> Option<Arc<str>> {
     loop {
-        match *auth.borrow_and_update() {
-            AuthState::Authenticated(index) => return Some(index),
+        match &*auth.borrow_and_update() {
+            AuthState::Authenticated(name) => return Some(name.clone()),
             AuthState::Failed => return None,
             AuthState::Pending => {}
         }

@@ -132,7 +132,7 @@ async fn counter_exhaustion_keeps_tombstone_and_slot_for_at_least_sixty_seconds(
         .unwrap();
     assert_eq!(dispatcher.ctx.udp_slots.available_permits(), 0);
     let key = SessionKey {
-        identity: 0,
+        user_key: Vec::new(),
         client: 7,
     };
     let server_id = dispatcher.modern[&key].server;
@@ -140,7 +140,7 @@ async fn counter_exhaustion_keeps_tombstone_and_slot_for_at_least_sixty_seconds(
     // 私有测试计数器初始化，生产不暴露设置接口。
     dispatcher.modern.get_mut(&key).unwrap().counter = SendCounter::exhausted_for_test();
     let reply = ModernReply {
-        session: key,
+        session: key.clone(),
         generation,
         target: Address::SocketAddress(destination),
         payload: bytes::Bytes::from_static(b"blocked"),
@@ -197,7 +197,7 @@ async fn no_new_sessions_after_stop_and_old_generation_cannot_return_payload() {
         .await
         .unwrap();
     let key = SessionKey {
-        identity: 0,
+        user_key: Vec::new(),
         client: 7,
     };
     let generation = dispatcher.modern[&key].generation;
@@ -233,7 +233,7 @@ async fn finished_reader_keeps_window_and_capacity_until_protection_expires() {
         .await
         .unwrap();
     let key = SessionKey {
-        identity: 0,
+        user_key: Vec::new(),
         client: 7,
     };
     let session = &dispatcher.modern[&key];
@@ -299,7 +299,7 @@ async fn authenticated_invalid_semantics_do_not_move_endpoint_or_window() {
         let mut buffer = [0; 64];
         target.recv_from(&mut buffer).await.unwrap();
         let key = SessionKey {
-            identity: 0,
+            user_key: Vec::new(),
             client: 7,
         };
         let mut control = UdpSocketControlData::default();
@@ -505,14 +505,14 @@ async fn failed_client_socket_send_does_not_count_plaintext_or_reuse_packet_id()
             .await
             .unwrap();
         let key = SessionKey {
-            identity: 0,
+            user_key: Vec::new(),
             client: 7,
         };
         // 入站socket固定为IPv4，故回程发到本机IPv6地址在OS层确定失败，无外部网络。
         dispatcher.modern.get_mut(&key).unwrap().endpoint = "[::1]:23456".parse().unwrap();
         let generation = dispatcher.modern[&key].generation;
         let reply = ModernReply {
-            session: key,
+            session: key.clone(),
             generation,
             target: Address::SocketAddress(destination),
             payload: bytes::Bytes::from_static(b"not-sent"),

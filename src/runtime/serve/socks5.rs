@@ -12,7 +12,7 @@ pub(in crate::runtime) async fn serve_socks5_stream<S>(
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let request = timeout(deadline, socks5::handshake(&mut stream, users))
         .await
@@ -27,7 +27,14 @@ where
         ));
     }
     match request.command {
-        Command::Connect => serve_socks5_connect(stream, tag, ctx, deadline, request.target).await,
+        Command::Connect => {
+            ctx.run_for_user(
+                tag,
+                request.user.as_deref(),
+                serve_socks5_connect(stream, tag, ctx.clone(), deadline, request.target),
+            )
+            .await
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "TLS Mixed 的 SOCKS 仅支持 CONNECT",
@@ -52,39 +59,42 @@ pub(in crate::runtime) async fn serve_socks5(
     match request.command {
         Command::Connect => {
             let mut counted = ctx.stats.admit_counter(tag, user.as_deref(), stream)?;
-            let (prefix, route, dial) =
-                crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
-            let target = match ctx.connect_routed(tag, &route, &dial).await {
-                Ok(target) => target,
-                Err(error) => {
-                    let code = match error.kind() {
-                        io::ErrorKind::PermissionDenied => 2,
-                        io::ErrorKind::ConnectionRefused => 5,
-                        io::ErrorKind::NotFound => 4,
-                        _ => 1,
-                    };
-                    let _ = timeout(
-                        deadline,
-                        socks5::reply(
-                            &mut counted,
-                            code,
-                            udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()),
-                        ),
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            let bound = target
-                .local_addr()
-                .ok()
-                .unwrap_or_else(|| udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()));
-            timeout(deadline, socks5::reply(&mut counted, 0, bound))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
-            let (stream, user_counters) = counted.into_parts();
-            forward::relay_direct_tcp(stream, prefix, target, ctx.stats.clone(), user_counters)
-                .await
+            ctx.run_for_user(tag, user.as_deref(), async {
+                let (prefix, route, dial) =
+                    crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+                let target = match ctx.connect_routed(tag, &route, &dial).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let code = match error.kind() {
+                            io::ErrorKind::PermissionDenied => 2,
+                            io::ErrorKind::ConnectionRefused => 5,
+                            io::ErrorKind::NotFound => 4,
+                            _ => 1,
+                        };
+                        let _ = timeout(
+                            deadline,
+                            socks5::reply(
+                                &mut counted,
+                                code,
+                                udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()),
+                            ),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                let bound = target
+                    .local_addr()
+                    .ok()
+                    .unwrap_or_else(|| udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()));
+                timeout(deadline, socks5::reply(&mut counted, 0, bound))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+                let (stream, user_counters) = counted.into_parts();
+                forward::relay_direct_tcp(stream, prefix, target, ctx.stats.clone(), user_counters)
+                    .await
+            })
+            .await
         }
         Command::UdpAssociate => {
             udp::socks(
@@ -103,7 +113,12 @@ pub(in crate::runtime) async fn serve_socks5(
                     "账户配额已用尽或已到期",
                 ));
             }
-            serve_socks5_bind(stream, tag, ctx, deadline, request.target).await
+            ctx.run_for_user(
+                tag,
+                user.as_deref(),
+                serve_socks5_bind(stream, tag, ctx.clone(), deadline, request.target),
+            )
+            .await
         }
     }
 }
@@ -119,7 +134,7 @@ pub(in crate::runtime) async fn serve_socks5_detoured<S>(
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let request = timeout(deadline, socks5::handshake(&mut stream, users))
         .await
@@ -132,7 +147,14 @@ where
         ));
     }
     match request.command {
-        Command::Connect => serve_socks5_connect(stream, tag, ctx, deadline, request.target).await,
+        Command::Connect => {
+            ctx.run_for_user(
+                tag,
+                request.user.as_deref(),
+                serve_socks5_connect(stream, tag, ctx.clone(), deadline, request.target),
+            )
+            .await
+        }
         Command::UdpAssociate | Command::Bind => {
             let _ = timeout(
                 deadline,
@@ -235,7 +257,7 @@ pub(in crate::runtime) async fn serve_socks5_connect<S>(
     request: crate::session::Target,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &request).await;
     let mut stream = stream;

@@ -1,9 +1,9 @@
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dubhe::apply::{ApplyErrorCode, ApplyMode, ApplyResult, ApplyState};
-use dubhe::{Config, Server};
+use dubhe::{AdminBinding, Config, PersistentAdmin, Server};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -325,29 +325,186 @@ fn read_candidate(path: &PathBuf) -> Candidate {
     }
 }
 
+/// 是否允许在 Linux 上使用 `SO_REUSEPORT` 先绑新实例、就绪后再停旧实例（零窗口切换）。
+///
+/// 下列情形自动回落到安全串行「先停旧再绑新」：
+/// - 非 Linux 平台（BSD/macOS 的 UDP `SO_REUSEPORT` 路由语义与 Linux 不一致）；
+/// - 任一入站使用 `:0` 随机端口（新旧端口不重合，无法重叠交接）；
+/// - 任一 NW3 Portal 与新/旧监听地址存在同端口冲突（vendored `nowhere` 套接字未设 `SO_REUSEPORT`）；
+/// - 新/旧 `api.listen` 与对方业务入站存在同端口交叉占用。
+#[cfg(unix)]
+fn can_overlap_rebind(old: &Config, new: &Config) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (old, new);
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if old
+            .inbounds
+            .iter()
+            .any(|inbound| inbound.listen.port() == 0)
+            || new
+                .inbounds
+                .iter()
+                .any(|inbound| inbound.listen.port() == 0)
+        {
+            return false;
+        }
+        let nw3_clash = old.inbounds.iter().any(|old_in| {
+            matches!(old_in.spec, dubhe::config::InboundSpec::Nw3(_))
+                && new
+                    .inbounds
+                    .iter()
+                    .any(|new_in| new_in.listen == old_in.listen)
+        }) || new.inbounds.iter().any(|new_in| {
+            matches!(new_in.spec, dubhe::config::InboundSpec::Nw3(_))
+                && old
+                    .inbounds
+                    .iter()
+                    .any(|old_in| old_in.listen == new_in.listen)
+        });
+        if nw3_clash {
+            return false;
+        }
+        let old_api_clash = old.api.as_ref().is_some_and(|api| {
+            new.inbounds
+                .iter()
+                .any(|inbound| inbound.listen == api.listen)
+        });
+        let new_api_clash = new.api.as_ref().is_some_and(|api| {
+            old.inbounds
+                .iter()
+                .any(|inbound| inbound.listen == api.listen)
+        });
+        !old_api_clash && !new_api_clash
+    }
+}
+
+#[cfg(unix)]
+enum PendingApi {
+    Reuse(String),
+    New {
+        listen: std::net::SocketAddr,
+        listener: tokio::net::TcpListener,
+        token: String,
+    },
+    Disable,
+}
+
+#[cfg(unix)]
+fn prepare_api_transition(
+    current: Option<&PersistentAdmin>,
+    next_api: Option<&dubhe::config::ApiConfig>,
+) -> Result<PendingApi> {
+    match (current, next_api) {
+        (Some(admin), Some(api)) if admin.listen() == api.listen => {
+            let token = api
+                .load_token()
+                .map_err(|error| anyhow::anyhow!("API token 加载失败: {error}"))?;
+            Ok(PendingApi::Reuse(token))
+        }
+        (_, Some(api)) => {
+            let (listener, token) = PersistentAdmin::prepare(api)?;
+            Ok(PendingApi::New {
+                listen: api.listen,
+                listener,
+                token,
+            })
+        }
+        (_, None) => Ok(PendingApi::Disable),
+    }
+}
+
+#[cfg(unix)]
+async fn commit_api_transition(
+    admin: &mut Option<PersistentAdmin>,
+    pending: PendingApi,
+    binding: AdminBinding,
+    apply: &std::sync::Arc<ApplyState>,
+) -> Result<()> {
+    match pending {
+        PendingApi::Reuse(token) => {
+            if let Some(existing) = admin.as_ref() {
+                existing.attach(binding, Some(token));
+            }
+        }
+        PendingApi::New {
+            listen,
+            listener,
+            token,
+        } => {
+            if let Some(old) = admin.take() {
+                old.shutdown().await;
+            }
+            *admin = Some(PersistentAdmin::start_prepared(
+                listen,
+                listener,
+                token,
+                binding,
+                Some(apply.clone()),
+            )?);
+        }
+        PendingApi::Disable => {
+            if let Some(old) = admin.take() {
+                old.shutdown().await;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn run(path: PathBuf, mut config: Config) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    // SIGHUP：配置未变时只替换 TCP/TLS 入口的证书，不重启监听，现有连接
-    // 保持使用握手时的证书；配置变化时仍需完整重启，旧实例完全停止后才
-    // 绑定新实例。新配置校验失败时保持旧实例不变。
+    // SIGHUP：
+    // - 配置未变：仅原地轮换 TCP/TLS 证书；
+    // - 路由/DNS/嗅探/多用户变更：零停机热替换 `Context` 并即时断开被删/轮换用户的活跃会话；
+    // - 结构性入站变更：Linux 上借助 `SO_REUSEPORT` 先绑新实例、就绪后再排空旧实例（零停机窗口，
+    //   候选绑定失败时旧实例完全不受影响）；非 Linux 或存在 `:0`/NW3 约束时走安全先停后绑。
     let mut hangup = signal(SignalKind::hangup())?;
+    let use_reuse_port = cfg!(target_os = "linux");
     let mut stop = CancellationToken::new();
     // 状态句柄属于进程，不属于某个 Server 实例：重建与回退必须复用同一个
     // Arc，否则面板看到的 `instance_id` 会变，无法确认是自己那次提交。
     let apply = ApplyState::new(config.deployment_id.clone());
-    let server = Server::bind(config.clone())
+    let server = Server::bind_without_api(config.clone(), use_reuse_port)
         .await?
         .with_apply_state(apply.clone());
+    let mut persistent_admin = match &config.api {
+        Some(api) => Some(PersistentAdmin::start(api, &server, Some(apply.clone()))?),
+        None => None,
+    };
     let mut reload = server.reload_handle();
     let mut hot = server.hot_reload_handle();
-    let mut running = Box::pin(server.run(stop.clone()));
+    let mut running = tokio::spawn(server.run(stop.clone()));
+    let mut draining: Option<tokio::task::JoinHandle<Result<()>>> = None;
     loop {
         tokio::select! {
-            result = &mut running => return result,
+            result = &mut running => {
+                if let Some(old) = draining.take() {
+                    let _ = old.await;
+                }
+                if let Some(admin) = persistent_admin.take() {
+                    admin.shutdown().await;
+                }
+                return result.map_err(|error| anyhow::anyhow!("服务端任务异常退出: {error}"))?;
+            }
+            drained = async {
+                match &mut draining {
+                    Some(handle) => Some(handle.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                draining = None;
+                if let Some(Ok(Err(error))) = drained {
+                    tracing::error!(event = "reload_drain", reason = %error);
+                }
+            }
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
             _ = hangup.recv() => {
@@ -473,22 +630,162 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                         continue;
                     }
                 }
-                stop.cancel();
-                if let Err(error) = (&mut running).await {
-                    tracing::error!(event = "reload_stop", reason = %error);
+                // 限制最多保留 1 代排空中的旧实例，避免高频 SIGHUP 无限叠加内存。
+                if let Some(old) = draining.take()
+                    && let Ok(Err(error)) = old.await
+                {
+                    tracing::error!(event = "reload_drain", reason = %error);
                 }
-                let (next, outcome) = match Server::bind(new_config.clone()).await {
-                    Ok(server) => {
+
+                if can_overlap_rebind(&config, &new_config) {
+                    // Linux SO_REUSEPORT 重叠重绑：先绑新实例并等其 ready，再取消旧实例；
+                    // 候选绑定或 API 准备失败时，旧实例 0 中断继续服务。
+                    let pending_api = match prepare_api_transition(
+                        persistent_admin.as_ref(),
+                        new_config.api.as_ref(),
+                    ) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            tracing::error!(event = "reload_bind", reason = %error);
+                            apply.finish(
+                                attempt,
+                                ApplyMode::Rebind,
+                                ApplyResult::Rejected,
+                                Some(ApplyErrorCode::CandidateBindFailed),
+                                None,
+                            );
+                            continue;
+                        }
+                    };
+                    let next = match Server::bind_without_api(new_config.clone(), true).await {
+                        Ok(server) => server,
+                        Err(error) => {
+                            tracing::error!(event = "reload_bind", reason = %error);
+                            apply.finish(
+                                attempt,
+                                ApplyMode::Rebind,
+                                ApplyResult::Rejected,
+                                Some(ApplyErrorCode::CandidateBindFailed),
+                                None,
+                            );
+                            continue;
+                        }
+                    };
+                    let next_reload = next.reload_handle();
+                    let next_hot = next.hot_reload_handle();
+                    let next_binding = PersistentAdmin::binding(&next);
+                    let next_stop = CancellationToken::new();
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    apply.stage_commit(
+                        attempt,
+                        ApplyMode::Rebind,
+                        ApplyResult::Applied,
+                        None,
+                        new_config.deployment_id.clone(),
+                    );
+                    let mut next_running = tokio::spawn(
+                        next.with_apply_state(apply.clone())
+                            .with_ready_signal(ready_tx)
+                            .run(next_stop.clone()),
+                    );
+                    let mut exit = false;
+                    let mut started_ok = false;
+                    tokio::select! {
+                        biased;
+                        result = &mut next_running => {
+                            tracing::error!(event = "reload_bind", reason = ?result);
+                        }
+                        _ = interrupt.recv() => exit = true,
+                        _ = terminate.recv() => exit = true,
+                        ready = ready_rx => {
+                            started_ok = ready.is_ok();
+                        }
+                    }
+                    if started_ok {
+                        if let Err(error) = commit_api_transition(
+                            &mut persistent_admin,
+                            pending_api,
+                            next_binding,
+                            &apply,
+                        )
+                        .await
+                        {
+                            tracing::error!(event = "reload_bind", reason = %error);
+                        }
+                        let old_stop = std::mem::replace(&mut stop, next_stop);
+                        let old_running = std::mem::replace(&mut running, next_running);
+                        old_stop.cancel();
+                        draining = Some(old_running);
+                        config = new_config;
+                        reload = next_reload;
+                        hot = next_hot;
+                        tracing::info!(event = "reload_overlap_rebind");
+                        if exit {
+                            break;
+                        }
+                        continue;
+                    }
+                    next_stop.cancel();
+                    let _ = next_running.await;
+                    if exit {
+                        break;
+                    }
+                    apply.finish(
+                        attempt,
+                        ApplyMode::Rebind,
+                        ApplyResult::Rejected,
+                        Some(ApplyErrorCode::CandidateBindFailed),
+                        None,
+                    );
+                    continue;
+                }
+
+                // 非重叠重绑路径（macOS / `:0` 端口 / NW3 冲突）：先停旧再绑新；
+                // 若 `api.listen` 未变，持久管理 API 在整个停旧/绑新窗口内保持在线。
+                stop.cancel();
+                match (&mut running).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::error!(event = "reload_stop", reason = %error),
+                    Err(error) => tracing::error!(event = "reload_stop", reason = %error),
+                }
+                let api_listen_changed = persistent_admin
+                    .as_ref()
+                    .map(PersistentAdmin::listen)
+                    != new_config.api.as_ref().map(|api| api.listen);
+                if api_listen_changed && let Some(old) = persistent_admin.take() {
+                    old.shutdown().await;
+                }
+                let (next, pending_api, outcome) = match async {
+                    let pending_api = prepare_api_transition(
+                        persistent_admin.as_ref(),
+                        new_config.api.as_ref(),
+                    )?;
+                    let server = Server::bind_without_api(new_config.clone(), use_reuse_port).await?;
+                    Ok::<_, anyhow::Error>((server, pending_api))
+                }
+                .await
+                {
+                    Ok((server, pending_api)) => {
                         let deployment_id = new_config.deployment_id.clone();
                         config = new_config;
-                        (server, (ApplyResult::Applied, None, deployment_id))
+                        (server, pending_api, (ApplyResult::Applied, None, deployment_id))
                     }
                     Err(error) => {
                         tracing::error!(event = "reload_bind", reason = %error);
                         // 回退只恢复旧**配置**，不恢复旧会话与计数器。
                         // 旧配置也绑不上时不要伪报 rolled_back：管理口通常
                         // 已消失，用稳定码留证后退出。
-                        let server = match Server::bind(config.clone()).await {
+                        let pending_api = match prepare_api_transition(
+                            persistent_admin.as_ref(),
+                            config.api.as_ref(),
+                        ) {
+                            Ok(pending) => pending,
+                            Err(fallback) => {
+                                tracing::error!(event = "rollback_failed", reason = %fallback);
+                                return Err(fallback);
+                            }
+                        };
+                        let server = match Server::bind_without_api(config.clone(), use_reuse_port).await {
                             Ok(server) => server,
                             Err(fallback) => {
                                 tracing::error!(
@@ -500,6 +797,7 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                         };
                         (
                             server,
+                            pending_api,
                             (
                                 ApplyResult::RolledBack,
                                 Some(ApplyErrorCode::CandidateBindFailed),
@@ -508,41 +806,65 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                         )
                     }
                 };
+                let next_binding = PersistentAdmin::binding(&next);
+                if let Err(error) = commit_api_transition(
+                    &mut persistent_admin,
+                    pending_api,
+                    next_binding,
+                    &apply,
+                )
+                .await
+                {
+                    tracing::error!(event = "rollback_failed", reason = %error);
+                    return Err(error);
+                }
                 // 终态等新监听 ready 再提交，避免把「拿到 socket」报成「已启动」。
                 let (result, error_code, deployment_id) = outcome;
                 apply.stage_commit(attempt, ApplyMode::Rebind, result, error_code, deployment_id);
                 reload = next.reload_handle();
                 hot = next.hot_reload_handle();
                 stop = CancellationToken::new();
-                running = Box::pin(next.with_apply_state(apply.clone()).run(stop.clone()));
-                // 等新实例 ready 提交终态，再重新接受 HUP。否则下一次 `begin()`
-                // 会把本次暂存结果判为过期：B 在服务，状态却仍称 A 生效。
-                // 等待期间仍响应退出与启动失败。
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                running = tokio::spawn(
+                    next.with_apply_state(apply.clone())
+                        .with_ready_signal(ready_tx)
+                        .run(stop.clone()),
+                );
+                // 事件驱动等待新实例 ready（取代 5ms 轮询）；等待期间仍响应退出与启动失败。
                 let mut exit = false;
                 tokio::select! {
-                    result = &mut running => return result,
+                    biased;
+                    result = &mut running => {
+                        if let Some(admin) = persistent_admin.take() {
+                            admin.shutdown().await;
+                        }
+                        return result.map_err(|error| anyhow::anyhow!("服务端任务异常退出: {error}"))?;
+                    }
                     // 退出信号必须落到下面的统一排空：之前 `{}` + `continue`
                     // 会吞掉这一次信号，进程要等第二次 TERM 才退出。
                     _ = interrupt.recv() => exit = true,
                     _ = terminate.recv() => exit = true,
-                    _ = async {
-                        while apply.has_staged() {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    } => {}
+                    _ = ready_rx => {}
                 }
                 if exit {
-                    stop.cancel();
-                    running.await?;
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
         }
-        stop.cancel();
-        running.await?;
-        return Ok(());
+        break;
     }
+    stop.cancel();
+    let run_result = running
+        .await
+        .map_err(|error| anyhow::anyhow!("服务端任务异常退出: {error}"))?;
+    if let Some(old) = draining.take() {
+        let _ = old.await;
+    }
+    if let Some(admin) = persistent_admin.take() {
+        admin.shutdown().await;
+    }
+    run_result
 }
 
 #[cfg(not(unix))]

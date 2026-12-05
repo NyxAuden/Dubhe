@@ -64,6 +64,7 @@ pub async fn socks(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP 应答超时"))??;
     let mut expected = (target.port != 0).then_some(SocketAddr::new(requested_ip, target.port));
+    let user_token = user.map(|name| ctx.user_sessions.token(&inbound, name));
     let (mut assoc, mut replies) = Association::new(ctx.clone(), inbound);
     assoc.traffic = traffic.clone();
     let idle = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
@@ -73,6 +74,13 @@ pub async fn socks(
     let result = async {
         loop {
             tokio::select! {
+                biased;
+                _ = async {
+                    match &user_token {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => break,
                 _ = tokio::time::sleep_until(deadline) => break,
                 _ = control.read(&mut control_buffer) => break,
                 received = slab.recv_from(&socket) => {

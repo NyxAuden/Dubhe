@@ -499,6 +499,7 @@ async fn framed_boxed(
             }
         }
     }));
+    let user_token = user.map(|name| ctx.user_sessions.token(&inbound, name));
     let (mut assoc, mut replies) = Association::with_lease(ctx.clone(), inbound, lease);
     assoc.traffic = traffic.clone();
     let idle = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
@@ -506,6 +507,13 @@ async fn framed_boxed(
     let result = async {
         loop {
             tokio::select! {
+                biased;
+                _ = async {
+                    match &user_token {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => break,
                 _ = tokio::time::sleep_until(deadline) => break,
                 item = rx.recv() => {
                     let Some(item) = item else { break; };

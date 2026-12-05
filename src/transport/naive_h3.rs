@@ -242,7 +242,11 @@ async fn handle(
         return Err(io::Error::other("入口不是Naive"));
     };
     let tag = config.tag.as_str();
-    let users = naive.users.as_slice();
+    let users_arc = ctx.auth.snapshot().naive(tag).cloned();
+    let users = users_arc
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(naive.users.as_slice());
     // Naive使用普通CONNECT：只有 :authority，不接受扩展 :protocol、scheme/path。
     if request.method() != http::Method::CONNECT
         || request.extensions().get::<h3::ext::Protocol>().is_some()
@@ -281,53 +285,77 @@ async fn handle(
     if !ctx.stats.admit_user(tag, user.as_deref()) {
         return reject(&mut stream, StatusCode::FORBIDDEN, &ctx).await;
     }
-    let upstream = if uot.is_some() {
-        None
-    } else {
-        match ctx.connect(tag, &target).await {
-            Ok(target) => Some(target),
-            Err(_) => return reject(&mut stream, StatusCode::BAD_GATEWAY, &ctx).await,
+    if let Some(version) = uot {
+        let mut response = Response::builder().status(StatusCode::OK);
+        if padding {
+            response = response.header(
+                "padding",
+                HeaderValue::from_bytes(&naive_padding::header_value()?).map_err(error)?,
+            );
         }
-    };
-    let mut response = Response::builder().status(StatusCode::OK);
-    if padding {
-        response = response.header(
-            "padding",
-            HeaderValue::from_bytes(&naive_padding::header_value()?).map_err(error)?,
-        );
-    }
-    stream
-        .send_response(response.body(()).expect("合法响应"))
-        .await
-        .map_err(error)?;
-    let (send, recv) = stream.split();
-    let (tx, rx) = mpsc::channel(8);
-    let writer = writers.spawn(ctx.children.track_future(pump(send, rx, force, wait)));
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
+        stream
+            .send_response(response.body(()).expect("合法响应"))
+            .await
+            .map_err(error)?;
+        let (send, recv) = stream.split();
+        let (tx, rx) = mpsc::channel(8);
+        let writer = writers.spawn(ctx.children.track_future(pump(send, rx, force, wait)));
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
         }
-    }
-    let _abort = AbortOnDrop(writer.abort_handle());
-    let tunnel = Tunnel::new(H3Reader::new(recv), H3Writer::new(tx));
-    let tunnel = PaddedStream::new(tunnel, padding);
-    let result = if let Some(version) = uot {
-        crate::udp::uot(
+        let _abort = AbortOnDrop(writer.abort_handle());
+        let tunnel = Tunnel::new(H3Reader::new(recv), H3Writer::new(tx));
+        let tunnel = PaddedStream::new(tunnel, padding);
+        let result = crate::udp::uot(
             tunnel,
             ctx.clone(),
             tag.to_owned(),
             version,
             user.as_deref(),
         )
-        .await
-    } else {
+        .await;
+        let sent = writer.await.map_err(error)?;
+        result?;
+        return sent;
+    }
+    ctx.run_for_user(tag, user.as_deref(), async {
+        let upstream = match ctx.connect(tag, &target).await {
+            Ok(target) => target,
+            Err(_) => return reject(&mut stream, StatusCode::BAD_GATEWAY, &ctx).await,
+        };
+        let mut response = Response::builder().status(StatusCode::OK);
+        if padding {
+            response = response.header(
+                "padding",
+                HeaderValue::from_bytes(&naive_padding::header_value()?).map_err(error)?,
+            );
+        }
+        stream
+            .send_response(response.body(()).expect("合法响应"))
+            .await
+            .map_err(error)?;
+        let (send, recv) = stream.split();
+        let (tx, rx) = mpsc::channel(8);
+        let writer = writers.spawn(ctx.children.track_future(pump(send, rx, force, wait)));
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _abort = AbortOnDrop(writer.abort_handle());
+        let tunnel = Tunnel::new(H3Reader::new(recv), H3Writer::new(tx));
+        let tunnel = PaddedStream::new(tunnel, padding);
         let tunnel = ctx.stats.count_user(tag, user.as_deref(), tunnel);
-        crate::forward::relay(tunnel, upstream.expect("非UoT已建目标"), ctx.stats.clone()).await
-    };
-    let sent = writer.await.map_err(error)?;
-    result?;
-    sent
+        let result = crate::forward::relay(tunnel, upstream, ctx.stats.clone()).await;
+        let sent = writer.await.map_err(error)?;
+        result?;
+        sent
+    })
+    .await
 }
 
 enum Write {

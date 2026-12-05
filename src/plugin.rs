@@ -33,6 +33,7 @@ pub trait StreamHandler: Send + Sync {
 #[cfg_attr(not(feature = "transport-http"), allow(dead_code))]
 pub struct TcpConnectionContext {
     pub ctx: Arc<Context>,
+    pub peer: SocketAddr,
     pub handshake: HandshakePermits,
     pub grpc_slots: Arc<Semaphore>,
     pub stop: CancellationToken,

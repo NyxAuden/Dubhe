@@ -28,6 +28,12 @@ pub struct Entry {
     pub network: &'static str,
     pub host: String,
     pub port: u16,
+    /// 客户端来源地址（启用入站 PROXY protocol 时为解析后的真实客户端地址）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// 已认证用户名（若协议支持多用户）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub started_ms: u64,
     /// 客户端到上游的业务字节。
     pub upload: u64,
@@ -62,6 +68,18 @@ impl Registry {
         outbound: &str,
         target: &Target,
     ) -> Arc<Connection> {
+        self.register_with_meta(inbound, outbound, target, None, None)
+    }
+
+    /// 登记一条携带客户端来源与用户身份元数据的会话。
+    pub fn register_with_meta(
+        self: &Arc<Self>,
+        inbound: &str,
+        outbound: &str,
+        target: &Target,
+        peer: Option<String>,
+        user: Option<String>,
+    ) -> Arc<Connection> {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let connection = Arc::new(Connection {
             registry: Arc::downgrade(self),
@@ -76,6 +94,8 @@ impl Registry {
                     Host::Domain(domain) => domain.clone(),
                 },
                 port: target.port,
+                peer,
+                user,
                 started_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_millis() as u64),
@@ -126,6 +146,23 @@ impl Registry {
             }
             None => false,
         }
+    }
+
+    /// 关闭指定 `(inbound, user)` 的全部已登记 TCP 会话；返回关闭条数。
+    pub fn close_user(&self, inbound: &str, user: &str) -> usize {
+        let mut matched: Vec<Arc<Connection>> = Vec::new();
+        for shard in &self.entries {
+            let entries = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            matched.extend(entries.values().filter_map(Weak::upgrade).filter(|conn| {
+                conn.entry.inbound == inbound && conn.entry.user.as_deref() == Some(user)
+            }));
+        }
+        for connection in &matched {
+            connection.cancel();
+        }
+        matched.len()
     }
 
     /// 请求关闭全部连接；返回请求关闭的数量。

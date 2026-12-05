@@ -30,6 +30,7 @@ pub(super) async fn accept_loop(
     per_ip_limit: usize,
     global_handshake_limit: usize,
     route_classified: bool,
+    proxy_protocol: Option<Arc<proxy_protocol::TrustedProxies>>,
     handler: Arc<dyn crate::plugin::TcpHandler>,
     runtime: crate::plugin::InboundRunContext,
 ) -> io::Result<()> {
@@ -87,20 +88,32 @@ pub(super) async fn accept_loop(
                     failure = Some(io::Error::other("共享 Context 未初始化"));
                     break;
                 };
-                let peer_ip = peer.ip().to_string();
+                if let Some(trusted) = &proxy_protocol
+                    && !trusted.contains(peer.ip())
+                {
+                    ctx.stats.reject();
+                    continue;
+                }
                 let Ok(connection_permit) = slots.clone().try_acquire_owned() else {
                     ctx.stats.reject();
                     continue;
                 };
-                let ip_guard = match per_ip.admit(peer.ip()) {
-                    Some(guard) => guard,
-                    None => { ctx.stats.reject(); continue; }
+                let ip_guard = if proxy_protocol.is_none() {
+                    match per_ip.admit(peer.ip()) {
+                        Some(guard) => Some(guard),
+                        None => {
+                            ctx.stats.reject();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
                 };
                 let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
                     ctx.stats.reject();
                     continue;
                 };
-                let handshake_permit = HandshakePermits::new(handshake_permit, Some(ip_guard));
+                let mut handshake_permit = HandshakePermits::new(handshake_permit, ip_guard);
                 let tag = tag.clone();
                 let handler = handler.clone();
                 let ctx = ctx.clone();
@@ -108,11 +121,40 @@ pub(super) async fn accept_loop(
                 let stop = stop.clone();
                 let grpc_slots = grpc_slots.clone();
                 let last_error_log = last_error_log.clone();
+                let parse_proxy = proxy_protocol.is_some();
+                let per_ip_task = per_ip.clone();
                 connections.spawn(Box::pin(async move {
                     let _connection_permit = connection_permit;
                     let _gauge = ctx.stats.enter(Gauge::Connection);
+                    let mut stream = stream;
+                    let effective_peer = if parse_proxy {
+                        let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+                        let parsed = match tokio::time::timeout(
+                            deadline,
+                            proxy_protocol::read_peer(&mut stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(value)) => value,
+                            Ok(Err(_)) | Err(_) => {
+                                ctx.stats.reject();
+                                return;
+                            }
+                        };
+                        let resolved = parsed.unwrap_or(peer);
+                        let Some(guard) = per_ip_task.admit(resolved.ip()) else {
+                            ctx.stats.reject();
+                            return;
+                        };
+                        handshake_permit.set_per_ip(guard);
+                        resolved
+                    } else {
+                        peer
+                    };
+                    let peer_ip = effective_peer.ip().to_string();
                     let conn = crate::plugin::TcpConnectionContext {
                         ctx: ctx.clone(),
+                        peer: effective_peer,
                         handshake: handshake_permit,
                         grpc_slots,
                         stop,
@@ -121,7 +163,10 @@ pub(super) async fn accept_loop(
                     tokio::select! {
                         biased;
                         _ = force.cancelled() => {},
-                        result = handler.handle(stream, conn) => {
+                        result = forward::with_connection_peer(
+                            effective_peer,
+                            handler.handle(stream, conn),
+                        ) => {
                             if let Err(error) = result {
                                 if !route_classified || !forward::is_route_rejection(&error) {
                                     ctx.stats.reject();

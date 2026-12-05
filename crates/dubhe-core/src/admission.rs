@@ -84,6 +84,11 @@ impl HandshakePermits {
             _per_ip: per_ip,
         }
     }
+
+    /// 在解析入站 PROXY protocol 头获得真实客户端 IP 后补挂 per-IP 握手守卫。
+    pub fn set_per_ip(&mut self, per_ip: PerIpGuard) {
+        self._per_ip = Some(per_ip);
+    }
 }
 
 /// 可在深层异步函数里释放的握手许可。

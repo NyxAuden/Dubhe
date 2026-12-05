@@ -17,8 +17,13 @@ impl StreamHandler for ShadowsocksStreamHandler {
         handshake: HandshakePermits,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            shadowsocks::serve_generic(stream, self.prepared.clone(), ctx, &self.tag, handshake)
-                .await
+            let prepared = ctx
+                .auth
+                .snapshot()
+                .shadowsocks(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.prepared.clone());
+            shadowsocks::serve_generic(stream, prepared, ctx, &self.tag, handshake).await
         })
     }
 }
@@ -59,7 +64,12 @@ impl StreamHandler for Socks5StreamHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
-            serve_socks5_detoured(stream, &self.tag, &self.users, ctx, deadline, handshake).await
+            let users_arc = ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
+            serve_socks5_detoured(stream, &self.tag, users, ctx, deadline, handshake).await
         })
     }
 }
@@ -79,10 +89,15 @@ impl StreamHandler for HttpStreamHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+            let users_arc = ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
             serve_http(
                 stream,
                 &self.tag,
-                &self.users,
+                users,
                 None,
                 ctx.clone(),
                 deadline,
@@ -115,14 +130,18 @@ impl StreamHandler for MixedStreamHandler {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mixed 首字节超时"))??;
             let stream = dubhe_core::stream::PrefixReader::new(first.to_vec(), stream);
+            let users_arc = ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
             if first[0] == 5 {
-                serve_socks5_detoured(stream, &self.tag, &self.users, ctx, deadline, handshake)
-                    .await
+                serve_socks5_detoured(stream, &self.tag, users, ctx, deadline, handshake).await
             } else {
                 serve_http(
                     stream,
                     &self.tag,
-                    &self.users,
+                    users,
                     None,
                     ctx.clone(),
                     deadline,
@@ -153,13 +172,19 @@ impl StreamHandler for PlainVmessStreamHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+            let prepared = ctx
+                .auth
+                .snapshot()
+                .vmess(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.prepared.clone());
             let (stream, accepted) = timeout(deadline, async {
-                let accepted = self.prepared.handshake(&mut stream, false).await?;
+                let accepted = prepared.handshake(&mut stream, false).await?;
                 Ok::<_, io::Error>((stream, accepted))
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VMess 认证超时"))??;
-            let allow_udp = self.prepared.allow_udp();
+            let allow_udp = prepared.allow_udp();
             drop(handshake);
             serve_vmess(stream, accepted, &self.tag, ctx, deadline, allow_udp).await
         })

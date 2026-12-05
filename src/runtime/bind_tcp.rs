@@ -226,6 +226,10 @@ pub(super) async fn bind_tcp_inbound(
             address,
             tag: inbound.tag.clone(),
             handshakes,
+            proxy_protocol: inbound
+                .proxy_protocol
+                .as_ref()
+                .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
             prepared,
             detour_tag: stls.detour.clone(),
         });
@@ -429,6 +433,10 @@ pub(super) async fn bind_tcp_inbound(
         per_ip_handshakes: state.config.limits.per_ip_handshakes,
         max_handshakes: state.config.limits.max_handshakes,
         route_classified: is_route_classified(inbound),
+        proxy_protocol: inbound
+            .proxy_protocol
+            .as_ref()
+            .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
         handler,
         detour,
     };
@@ -539,6 +547,11 @@ pub(super) fn finalize_reality(state: &mut BindState<'_>) -> Result<()> {
                 per_ip_handshakes: state.config.limits.per_ip_handshakes,
                 max_handshakes: state.config.limits.max_handshakes,
                 route_classified: is_route_classified(&pending.config),
+                proxy_protocol: pending
+                    .config
+                    .proxy_protocol
+                    .as_ref()
+                    .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
                 handler,
                 detour: None,
             }));
@@ -569,6 +582,7 @@ pub(super) fn finalize_shadowtls(state: &mut BindState<'_>) -> Result<()> {
             per_ip_handshakes: state.config.limits.per_ip_handshakes,
             max_handshakes: state.config.limits.max_handshakes,
             route_classified: true,
+            proxy_protocol: pending.proxy_protocol,
             handler: Arc::new(ShadowTlsTcpHandler {
                 prepared: pending.prepared,
                 detour,

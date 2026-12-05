@@ -231,15 +231,6 @@ pub async fn handshake_with_xudp<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(accept_request(io, users, xudp, None).await?.accepted)
 }
 
-/// 整体可丢弃的 WS 认证失败不等待对端 Close；旧 TLS 入口保留原关闭策略。
-pub(crate) async fn read_plain_request<R: AsyncRead + Unpin>(
-    io: &mut R,
-    users: &[VlessUser],
-    xudp: bool,
-) -> io::Result<Accepted> {
-    Ok(read_request(io, users, xudp, None).await?.accepted)
-}
-
 /// tls13 必须来自已经完成的外层 TLS 握手，而非客户端声明或用户配置。
 pub async fn handshake_with_flow<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,

@@ -191,12 +191,15 @@ pub(crate) async fn serve_generic<S: DetourStream + 'static>(
     if target.port == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "无效目标端口"));
     }
-    let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
-    let target = ctx.connect_routed(tag, &route, &dial).await?;
-    if is_2022 {
-        return relay_2022(stream, target, ctx.stats.clone()).await;
-    }
-    forward::relay(stream, target, ctx.stats.clone()).await
+    ctx.run_for_user(tag, user.as_deref(), async {
+        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
+        let target = ctx.connect_routed(tag, &route, &dial).await?;
+        if is_2022 {
+            return relay_2022(stream, target, ctx.stats.clone()).await;
+        }
+        forward::relay(stream, target, ctx.stats.clone()).await
+    })
+    .await
 }
 
 /// 两个真实客户端的双向 A/B 见 docs/throughput-baseline.md；仅在成功拨号后分配。

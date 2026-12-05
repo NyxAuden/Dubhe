@@ -3,23 +3,154 @@
 //! 只提供只读端点和固定 JSON；不支持请求体、HTTP/2 或长连接，每个请求
 //! 处理完成后关闭连接。token 不写入日志。
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     sync::Semaphore,
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{apply::ApplyState, config::ApiConfig, connections::Registry, telemetry::Stats};
+use crate::{
+    apply::ApplyState, config::ApiConfig, connections::Registry, runtime::Server, telemetry::Stats,
+};
 
 /// 管理连接并发上限与请求期限；管理面不应占用代理业务额度。
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADERS: usize = 32;
+
+struct AdminTargets {
+    token: Arc<String>,
+    stats: Arc<Stats>,
+    connections: Arc<Registry>,
+}
+
+/// 指向某个 `Server` 实例的只读管理视图句柄（供 `PersistentAdmin` 在实例就绪后原子切换）。
+#[derive(Clone)]
+pub struct AdminBinding {
+    stats: Arc<Stats>,
+    connections: Arc<Registry>,
+}
+
+/// 跨 Rebind 持久驻留的管理/统计 API 监听句柄。
+///
+/// 只要 `api.listen` 不变，Rebind 期间监听套接字不断开，避免监控面板或控制台在
+/// 重绑窗口收到 `ECONNREFUSED`；新 `Server` 就绪后通过 [`Self::attach`] 原子切换
+/// `Stats`、`Registry` 与可选的新 Bearer token。
+pub struct PersistentAdmin {
+    listen: SocketAddr,
+    local_addr: SocketAddr,
+    targets: Arc<RwLock<AdminTargets>>,
+    stop: CancellationToken,
+    force: CancellationToken,
+    task: JoinHandle<io::Result<()>>,
+}
+
+impl PersistentAdmin {
+    /// 提取某个 `Server` 的统计与连接表句柄，以便在 `Server::run` 移交所有权后再切换管理面。
+    pub fn binding(server: &Server) -> AdminBinding {
+        AdminBinding {
+            stats: server.stats(),
+            connections: server.connections(),
+        }
+    }
+
+    /// 先加载 token 并绑定监听套接字（不启动任务），供重叠重绑在停旧实例前校验可用性。
+    pub fn prepare(config: &ApiConfig) -> anyhow::Result<(TcpListener, String)> {
+        let token = config
+            .load_token()
+            .map_err(|error| anyhow::anyhow!("API token 加载失败: {error}"))?;
+        let listener = crate::runtime::bind_api_listener(config.listen)
+            .map_err(|error| anyhow::anyhow!("API 绑定失败: {:?}", error.kind()))?;
+        Ok((listener, token))
+    }
+
+    /// 用已预绑定的监听套接字和 token 启动持久管理 API。
+    pub fn start_prepared(
+        listen: SocketAddr,
+        listener: TcpListener,
+        token: String,
+        binding: AdminBinding,
+        apply: Option<Arc<ApplyState>>,
+    ) -> anyhow::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let targets = Arc::new(RwLock::new(AdminTargets {
+            token: Arc::new(token),
+            stats: binding.stats,
+            connections: binding.connections,
+        }));
+        let stop = CancellationToken::new();
+        let force = CancellationToken::new();
+        let task = tokio::spawn(serve_shared(
+            listener,
+            targets.clone(),
+            apply,
+            stop.clone(),
+            force.clone(),
+        ));
+        Ok(Self {
+            listen,
+            local_addr,
+            targets,
+            stop,
+            force,
+            task,
+        })
+    }
+
+    /// 绑定并启动持久管理 API。
+    pub fn start(
+        config: &ApiConfig,
+        server: &Server,
+        apply: Option<Arc<ApplyState>>,
+    ) -> anyhow::Result<Self> {
+        let (listener, token) = Self::prepare(config)?;
+        Self::start_prepared(config.listen, listener, token, Self::binding(server), apply)
+    }
+
+    pub fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// 原子切换到新 `Server` 的统计与连接表（可选同步更新 Bearer token）。
+    pub fn attach(&self, binding: AdminBinding, token: Option<String>) {
+        let mut guard = self
+            .targets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stats = binding.stats;
+        guard.connections = binding.connections;
+        if let Some(token) = token {
+            guard.token = Arc::new(token);
+        }
+    }
+
+    /// 优雅停止持久管理 API 监听任务。
+    pub async fn shutdown(self) {
+        self.stop.cancel();
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            self.force.cancel();
+            let _ = task.await;
+        }
+    }
+}
 
 pub(crate) async fn serve(
     listener: TcpListener,
@@ -30,12 +161,27 @@ pub(crate) async fn serve(
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
-    // token 文件只在管理面启动时读取一次；轮换 token 需要重启进程。
+    // token 文件只在管理面启动时读取一次；轮换 token 需要重启或通过 PersistentAdmin 切换。
     let token = Arc::new(
         config
             .load_token()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?,
     );
+    let targets = Arc::new(RwLock::new(AdminTargets {
+        token,
+        stats,
+        connections,
+    }));
+    serve_shared(listener, targets, apply, stop, force).await
+}
+
+async fn serve_shared(
+    listener: TcpListener,
+    targets: Arc<RwLock<AdminTargets>>,
+    apply: Option<Arc<ApplyState>>,
+    stop: CancellationToken,
+    force: CancellationToken,
+) -> io::Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut tasks = JoinSet::new();
     loop {
@@ -63,9 +209,16 @@ pub(crate) async fn serve(
                     drop(stream);
                     continue;
                 };
-                let token = token.clone();
-                let stats = stats.clone();
-                let connections = connections.clone();
+                let (token, stats, connections) = {
+                    let guard = targets
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        guard.token.clone(),
+                        guard.stats.clone(),
+                        guard.connections.clone(),
+                    )
+                };
                 let apply = apply.clone();
                 tasks.spawn(async move {
                     let _permit = permit;

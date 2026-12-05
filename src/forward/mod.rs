@@ -23,6 +23,7 @@ use crate::{
     telemetry::{Counted, Gauge, Stats},
 };
 
+pub(crate) mod auth;
 #[cfg(target_os = "linux")]
 mod splice;
 
@@ -99,6 +100,36 @@ impl SharedContext {
 }
 
 pub use dubhe_core::task_tracker::TaskTracker;
+pub use dubhe_core::user_sessions::UserSessionRegistry;
+
+tokio::task_local! {
+    static CURRENT_PEER: std::net::SocketAddr;
+    static CURRENT_USER: String;
+}
+
+/// 在当前连接任务作用域内绑定客户端真实来源地址（供 `connections::Registry` 记录 `peer`）。
+pub(crate) async fn with_connection_peer<F>(peer: std::net::SocketAddr, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_PEER.scope(peer, future).await
+}
+
+/// 在当前连接/子流任务作用域内绑定已认证用户名（供 `connections::Registry` 记录 `user` 与踢人）。
+pub(crate) async fn with_connection_user<F>(user: String, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_USER.scope(user, future).await
+}
+
+pub(crate) fn current_connection_peer() -> Option<std::net::SocketAddr> {
+    CURRENT_PEER.try_with(|peer| *peer).ok()
+}
+
+pub(crate) fn current_connection_user() -> Option<String> {
+    CURRENT_USER.try_with(Clone::clone).ok()
+}
 
 pub struct Context {
     pub limits: Limits,
@@ -119,6 +150,10 @@ pub struct Context {
     pub(crate) shutdown: CancellationToken,
     pub(crate) sniff: Option<SniffPolicy>,
     pub(crate) connections: Arc<Registry>,
+    /// 按 `(inbound, user)` 维护的活跃会话取消表，跨热重载持久共享。
+    pub(crate) user_sessions: UserSessionRegistry,
+    /// 入站多用户热重载认证快照槽，跨热重载持久共享。
+    pub(crate) auth: auth::SharedAuth,
 }
 
 /// 流式入站首包嗅探策略的运行期副本。
@@ -234,6 +269,7 @@ impl Context {
         let budgets = BudgetPool::new();
         budgets.get_or_create(XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
         let extensions = prepare_extensions(config)?;
+        let auth = auth::SharedAuth::new(Arc::new(auth::InboundAuthRegistry::build(config, None)?));
         Ok(Self {
             limits: config.limits.clone(),
             router,
@@ -252,14 +288,19 @@ impl Context {
             shutdown: CancellationToken::new(),
             sniff: config.sniffing.as_ref().and_then(SniffPolicy::new),
             connections: Arc::new(Registry::default()),
+            user_sessions: UserSessionRegistry::new(),
+            auth,
         })
     }
 
-    /// 基于旧实例的共享基础设施构造热重载后的 `Context`。
-    ///
-    /// 统计、活动连接、子任务跟踪与命名预算池保持同一实例；仅替换路由、DNS、
-    /// 嗅探与协议扩展状态。
-    pub(crate) fn reloaded(config: &Config, previous: &Context) -> anyhow::Result<Self> {
+    /// 基于旧实例的共享基础设施构造热重载后的 `Context`，并同时返回待提交的
+    /// 新认证快照（不提前修改 `previous.auth`，确保失败时旧实例零副作用）。
+    pub(crate) fn reloaded_with_auth(
+        config: &Config,
+        previous: &Context,
+    ) -> anyhow::Result<(Self, Arc<auth::InboundAuthRegistry>)> {
+        let prev_auth = previous.auth.snapshot();
+        let next_auth = Arc::new(auth::InboundAuthRegistry::build(config, Some(&prev_auth))?);
         let router = Router::new(config)?;
         let budgets = previous.budgets.clone();
         budgets.get_or_create(XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
@@ -269,7 +310,7 @@ impl Context {
         if let Some(prev_enc) = previous.extensions.get::<VlessEncryptionRegistry>() {
             extensions.insert(prev_enc);
         }
-        Ok(Self {
+        let context = Self {
             limits: config.limits.clone(),
             router,
             dns: Dns::from_config(
@@ -287,7 +328,50 @@ impl Context {
             shutdown: previous.shutdown.clone(),
             sniff: config.sniffing.as_ref().and_then(SniffPolicy::new),
             connections: previous.connections.clone(),
-        })
+            user_sessions: previous.user_sessions.clone(),
+            auth: previous.auth.clone(),
+        };
+        Ok((context, next_auth))
+    }
+
+    /// 基于旧实例的共享基础设施构造热重载后的 `Context` 并提交认证快照（供测试直接调用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reloaded(config: &Config, previous: &Context) -> anyhow::Result<Self> {
+        let (context, next_auth) = Self::reloaded_with_auth(config, previous)?;
+        let _ = previous.auth.replace(next_auth);
+        Ok(context)
+    }
+
+    /// 在 `(inbound, user)` 会话作用域内执行异步流：
+    /// - 设置 `CURRENT_USER` 供 `GET /connections` 与 `connections.close_user` 归因；
+    /// - 监听 `user_sessions.token(inbound, user)`，删人或轮换凭据时立即中断该会话。
+    ///
+    /// 通过装箱切断调用方状态机膨胀（防止 debug 构建下深层协议栈帧叠加溢出）。
+    pub(crate) fn run_for_user<'a, F>(
+        &'a self,
+        inbound: &'a str,
+        user: Option<&'a str>,
+        future: F,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>
+    where
+        F: std::future::Future<Output = io::Result<()>> + Send + 'a,
+    {
+        let boxed = Box::pin(future);
+        let Some(name) = user else {
+            return boxed;
+        };
+        let token = self.user_sessions.token(inbound, name);
+        let name = name.to_owned();
+        Box::pin(with_connection_user(name, async move {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "用户凭据已被移除或变更",
+                )),
+                result = boxed => result,
+            }
+        }))
     }
 
     /// 取得进程级命名预算信号量。
@@ -685,10 +769,13 @@ impl Context {
                     .await?
             }
         };
-        upstream.track(
-            self.connections
-                .register(inbound, selected.kind.name(), dial),
-        );
+        upstream.track(self.connections.register_with_meta(
+            inbound,
+            selected.kind.name(),
+            dial,
+            current_connection_peer().map(|peer| peer.to_string()),
+            current_connection_user(),
+        ));
         Ok(upstream)
     }
 

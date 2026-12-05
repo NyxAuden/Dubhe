@@ -137,12 +137,15 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }));
+    let user_token = ctx.user_sessions.token(&inbound, &accepted.user);
     let (mut assoc, mut replies) = Association::with_lease(ctx.clone(), inbound, lease);
     let idle = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
     let mut deadline = Instant::now() + idle;
     let result = async {
         loop {
             tokio::select! {
+                biased;
+                _ = user_token.cancelled() => break,
                 _ = tokio::time::sleep_until(deadline) => break,
                 item = rx.recv() => {
                     let Some(item) = item else { break; };

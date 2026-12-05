@@ -18,4 +18,5 @@ pub mod stream;
 pub mod sync;
 pub mod task_tracker;
 pub mod telemetry;
+pub mod user_sessions;
 pub mod util;

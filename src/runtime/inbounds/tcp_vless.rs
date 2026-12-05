@@ -45,7 +45,14 @@ impl TcpHandler for VlessTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
-            let has_vision = self.users.has_vision();
+            let users = conn
+                .ctx
+                .auth
+                .snapshot()
+                .vless(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.users.clone());
+            let has_vision = users.has_vision();
             let Some(acceptor) = &self.tls else {
                 if let Some(decryption) = &self.vless_encryption {
                     let stream: Box<dyn tls::Io> = Box::new(
@@ -58,7 +65,7 @@ impl TcpHandler for VlessTcpHandler {
                     return vless_accept(
                         stream,
                         &self.tag,
-                        &self.users,
+                        &users,
                         self.xudp,
                         conn.ctx,
                         deadline,
@@ -69,11 +76,12 @@ impl TcpHandler for VlessTcpHandler {
                 let mut stream = stream;
                 let request = timeout(
                     deadline,
-                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp),
+                    vless::handshake_with_xudp_prepared(&mut stream, &users, self.xudp),
                 )
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
                 drop(conn.handshake);
+                drop(users);
                 return serve_plain_vless_tcp(
                     stream, request, &self.tag, conn.ctx, deadline, self.xudp,
                 )
@@ -90,7 +98,7 @@ impl TcpHandler for VlessTcpHandler {
                         let mut encrypted = decryption.accept(controlled).await?;
                         let accepted = vless::handshake_with_flow_prepared(
                             &mut encrypted,
-                            &self.users,
+                            &users,
                             self.xudp,
                             tls13,
                         )
@@ -100,6 +108,7 @@ impl TcpHandler for VlessTcpHandler {
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS/认证超时"))??;
                     drop(conn.handshake);
+                    drop(users);
                     return serve_plain_vision_vless(
                         stream, accepted, &self.tag, conn.ctx, deadline, self.xudp,
                     )
@@ -110,18 +119,15 @@ impl TcpHandler for VlessTcpHandler {
                         tls::controlled::Controlled::accept(stream, acceptor.config().clone())
                             .await?;
                     let tls13 = stream.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
-                    let accepted = vless::handshake_with_flow_prepared(
-                        &mut stream,
-                        &self.users,
-                        self.xudp,
-                        tls13,
-                    )
-                    .await?;
+                    let accepted =
+                        vless::handshake_with_flow_prepared(&mut stream, &users, self.xudp, tls13)
+                            .await?;
                     Ok::<_, io::Error>((stream, accepted))
                 })
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS/认证超时"))??;
                 drop(conn.handshake);
+                drop(users);
                 return serve_controlled_vless(
                     stream, accepted, &self.tag, conn.ctx, deadline, self.xudp,
                 )
@@ -138,11 +144,12 @@ impl TcpHandler for VlessTcpHandler {
                     })??;
                 let request = timeout(
                     deadline,
-                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp),
+                    vless::handshake_with_xudp_prepared(&mut stream, &users, self.xudp),
                 )
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
                 drop(conn.handshake);
+                drop(users);
                 return serve_plain_vless(
                     stream, request, &self.tag, conn.ctx, deadline, self.xudp,
                 )
@@ -151,6 +158,7 @@ impl TcpHandler for VlessTcpHandler {
             let absolute = tokio::time::Instant::now() + deadline;
             let (stream, request, handshake) = match crate::fallback::accept_tls_with_fallback(
                 stream,
+                conn.peer,
                 acceptor,
                 &self.fallbacks,
                 &conn.ctx,
@@ -159,9 +167,9 @@ impl TcpHandler for VlessTcpHandler {
                 "VLESS 认证失败",
                 async |recording| {
                     if self.fallbacks.is_empty() {
-                        vless::handshake_with_xudp_prepared(recording, &self.users, self.xudp).await
+                        vless::handshake_with_xudp_prepared(recording, &users, self.xudp).await
                     } else {
-                        vless::read_plain_request_prepared(recording, &self.users, self.xudp).await
+                        vless::read_plain_request_prepared(recording, &users, self.xudp).await
                     }
                 },
             )
@@ -175,6 +183,7 @@ impl TcpHandler for VlessTcpHandler {
                 crate::fallback::TlsAuthOutcome::Fallback => return Ok(()),
             };
             drop(handshake);
+            drop(users);
             serve_plain_vless_tls(stream, request, &self.tag, conn.ctx, deadline, self.xudp).await
         })
     }
@@ -198,7 +207,14 @@ impl TcpHandler for VlessRealityTcpHandler {
         Box::pin(async move {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let absolute = tokio::time::Instant::now() + deadline;
-            let has_vision = self.users.has_vision();
+            let users = conn
+                .ctx
+                .auth
+                .snapshot()
+                .vless(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.users.clone());
+            let has_vision = users.has_vision();
             let outer = Box::pin(self.reality.accept(stream, &conn.ctx, absolute)).await?;
             let (stream, accepted) = match outer {
                 tls::reality::Accepted::Fallback { client, target } => {
@@ -221,7 +237,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                             absolute,
                             vless::handshake_with_flow_prepared(
                                 &mut encrypted,
-                                &self.users,
+                                &users,
                                 self.xudp,
                                 true,
                             ),
@@ -231,6 +247,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                             io::Error::new(io::ErrorKind::TimedOut, "REALITY/VLESS 认证超时")
                         })??;
                         drop(conn.handshake);
+                        drop(users);
                         return serve_plain_vision_vless(
                             encrypted, accepted, &self.tag, conn.ctx, deadline, self.xudp,
                         )
@@ -240,7 +257,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                         return Box::pin(serve_reality_encrypted(
                             prepared,
                             stream,
-                            &self.users,
+                            &users,
                             self.xudp,
                             &self.tag,
                             conn.ctx,
@@ -253,12 +270,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                     let mut stream = stream;
                     let accepted = tokio::time::timeout_at(
                         absolute,
-                        vless::handshake_with_flow_prepared(
-                            &mut stream,
-                            &self.users,
-                            self.xudp,
-                            true,
-                        ),
+                        vless::handshake_with_flow_prepared(&mut stream, &users, self.xudp, true),
                     )
                     .await
                     .map_err(|_| {
@@ -268,6 +280,7 @@ impl TcpHandler for VlessRealityTcpHandler {
                 }
             };
             drop(conn.handshake);
+            drop(users);
             serve_controlled_vless(stream, accepted, &self.tag, conn.ctx, deadline, self.xudp).await
         })
     }

@@ -68,6 +68,7 @@ pub(crate) enum TlsAuthOutcome<T> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn accept_tls_with_fallback<T, F>(
     stream: tokio::net::TcpStream,
+    peer: SocketAddr,
     acceptor: &crate::tls::ServerTls,
     fallbacks: &[Fallback],
     ctx: &Context,
@@ -79,7 +80,6 @@ pub(crate) async fn accept_tls_with_fallback<T, F>(
 where
     F: std::ops::AsyncFnOnce(&mut Recording<crate::tls::ServerTlsStream>) -> io::Result<T>,
 {
-    let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
     let tls_stream = tokio::time::timeout_at(deadline, acceptor.accept_tcp(stream))
         .await

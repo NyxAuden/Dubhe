@@ -71,6 +71,7 @@ impl TcpHandler for AnyTlsTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(crate::transport::anytls::serve(
             stream,
+            conn.peer,
             self.prepared.clone(),
             self.tls.clone(),
             conn.ctx,
@@ -239,10 +240,19 @@ impl TcpHandler for ShadowTlsTcpHandler {
             )
             .await?
             {
-                crate::transport::shadowtls::AuthOutcome::Authenticated { stream, permit } => {
-                    self.detour
-                        .serve_stream(Box::new(stream), conn.ctx, permit)
-                        .await
+                crate::transport::shadowtls::AuthOutcome::Authenticated {
+                    stream,
+                    permit,
+                    user,
+                } => {
+                    let ctx = conn.ctx;
+                    ctx.run_for_user(
+                        &self.prepared.tag,
+                        Some(&user),
+                        self.detour
+                            .serve_stream(Box::new(stream), ctx.clone(), permit),
+                    )
+                    .await
                 }
                 crate::transport::shadowtls::AuthOutcome::Fallback => Ok(()),
             }

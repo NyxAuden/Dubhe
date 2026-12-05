@@ -60,13 +60,18 @@ pub(crate) async fn serve(
             .await
         }
         Some(b"http/1.1") | None => {
-            // H1 直接借用 `Arc<Inbound>` 中的用户表，避免每连接深拷贝全部账户。
-            let (tag, users) = match &config.spec {
+            // H1 优先读取热重载后的最新用户表，无热表时回退到启动快照。
+            let (tag, fallback_users) = match &config.spec {
                 crate::config::InboundSpec::Naive(naive) => {
                     (config.tag.as_str(), naive.users.as_slice())
                 }
                 _ => return Err(io::Error::other("入口不是 Naive")),
             };
+            let users_arc = ctx.auth.snapshot().naive(tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(fallback_users);
             if h1_padding {
                 return h1::serve(accepted, tag, users, ctx, deadline, handshake).await;
             }
@@ -179,7 +184,11 @@ async fn handle_stream(
         return Err(io::Error::other("入口不是 Naive"));
     };
     let tag = config.tag.as_str();
-    let users = naive.users.as_slice();
+    let users_arc = ctx.auth.snapshot().naive(tag).cloned();
+    let users = users_arc
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(naive.users.as_slice());
     if request.method() != ::http::Method::CONNECT {
         reject(&mut respond, StatusCode::METHOD_NOT_ALLOWED)?;
         return Ok(());
@@ -239,47 +248,58 @@ async fn handle_stream(
     let uot = (target.port == 0)
         .then(|| crate::udp::uot_version(&target))
         .flatten();
-    let upstream = if uot.is_some() {
-        None
-    } else {
-        match ctx.connect(tag, &target).await {
-            Ok(target) => Some(target),
-            Err(error) => {
-                reject(&mut respond, StatusCode::BAD_GATEWAY)?;
-                return Err(error);
-            }
-        }
-    };
-    let mut response = Response::builder().status(StatusCode::OK);
-    if padding {
-        let value = crate::transport::naive_padding::header_value()?;
-        response = response.header(
-            "padding",
-            HeaderValue::from_bytes(&value).map_err(io::Error::other)?,
-        );
-    }
-    let send = respond
-        .send_response(response.body(()).expect("响应头合法"), false)
-        .map_err(io::Error::other)?;
-    let tunnel = Tunnel::new(H2Reader::new(request.into_body()), H2Writer::new(send));
-    let tunnel = crate::transport::naive_padding::PaddedStream::new(tunnel, padding);
     if let Some(version) = uot {
-        crate::udp::uot(
+        let mut response = Response::builder().status(StatusCode::OK);
+        if padding {
+            let value = crate::transport::naive_padding::header_value()?;
+            response = response.header(
+                "padding",
+                HeaderValue::from_bytes(&value).map_err(io::Error::other)?,
+            );
+        }
+        let send = respond
+            .send_response(response.body(()).expect("响应头合法"), false)
+            .map_err(io::Error::other)?;
+        let tunnel = Tunnel::new(H2Reader::new(request.into_body()), H2Writer::new(send));
+        let tunnel = crate::transport::naive_padding::PaddedStream::new(tunnel, padding);
+        return crate::udp::uot(
             tunnel,
             ctx.clone(),
             tag.to_owned(),
             version,
             user.as_deref(),
         )
-        .await
-    } else {
+        .await;
+    }
+    ctx.run_for_user(tag, user.as_deref(), async {
+        let upstream = match ctx.connect(tag, &target).await {
+            Ok(target) => target,
+            Err(error) => {
+                reject(&mut respond, StatusCode::BAD_GATEWAY)?;
+                return Err(error);
+            }
+        };
+        let mut response = Response::builder().status(StatusCode::OK);
+        if padding {
+            let value = crate::transport::naive_padding::header_value()?;
+            response = response.header(
+                "padding",
+                HeaderValue::from_bytes(&value).map_err(io::Error::other)?,
+            );
+        }
+        let send = respond
+            .send_response(response.body(()).expect("响应头合法"), false)
+            .map_err(io::Error::other)?;
+        let tunnel = Tunnel::new(H2Reader::new(request.into_body()), H2Writer::new(send));
+        let tunnel = crate::transport::naive_padding::PaddedStream::new(tunnel, padding);
         // 按账户归因业务字节（此前 Naive H2 连用户名都没传下来）。
         let tunnel = ctx.stats.count_user(tag, user.as_deref(), tunnel);
         // 曾按「多路复用短流应使用小块」在这里改成 8/8，但实测 8/32/64 KiB
         // 三档在 16/32 并发隧道下的每流匿名内存差全在噪声内（109–124 KB），
         // 没有可测收益，已回退。这里的每流成本不是 relay 缓冲决定的。
-        crate::forward::relay(tunnel, upstream.expect("非UoT已建目标"), ctx.stats.clone()).await
-    }
+        crate::forward::relay(tunnel, upstream, ctx.stats.clone()).await
+    })
+    .await
 }
 
 /// 只有正式UoT魔数允许0端口占位；普通HTTP代理目标规则保持不变。

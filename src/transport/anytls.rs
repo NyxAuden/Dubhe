@@ -92,6 +92,17 @@ impl fmt::Debug for Prepared {
     }
 }
 
+/// 预计算 AnyTLS 用户摘要表（供绑定与热重载共用）。
+pub(crate) fn prepare_users(users: &[crate::config::User]) -> Vec<([u8; PASSWORD_LEN], String)> {
+    users
+        .iter()
+        .map(|user| {
+            let digest: [u8; PASSWORD_LEN] = Sha256::digest(user.password.as_bytes()).into();
+            (digest, user.name.clone())
+        })
+        .collect()
+}
+
 impl Prepared {
     pub(crate) fn from_inbound(config: &Inbound) -> io::Result<Self> {
         let crate::config::InboundSpec::AnyTls(anytls) = &config.spec else {
@@ -102,14 +113,7 @@ impl Prepared {
             .as_deref()
             .unwrap_or(DEFAULT_PADDING_SCHEME);
         let scheme = super::anytls_padding::Scheme::parse(raw_scheme)?;
-        let users = anytls
-            .users
-            .iter()
-            .map(|user| {
-                let digest: [u8; PASSWORD_LEN] = Sha256::digest(user.password.as_bytes()).into();
-                (digest, user.name.clone())
-            })
-            .collect();
+        let users = prepare_users(&anytls.users);
         Ok(Self {
             tag: config.tag.clone(),
             users,
@@ -123,6 +127,7 @@ impl Prepared {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
+    peer: std::net::SocketAddr,
     prepared: Arc<Prepared>,
     tls: Option<crate::tls::ServerTls>,
     ctx: Arc<Context>,
@@ -134,6 +139,7 @@ pub(crate) async fn serve(
     let acceptor = tls.ok_or_else(|| io::Error::other("AnyTLS 入口需要 TLS"))?;
     let (mut accepted, user, handshake) = match crate::fallback::accept_tls_with_fallback(
         stream,
+        peer,
         &acceptor,
         prepared.fallbacks.as_slice(),
         &ctx,
@@ -142,7 +148,12 @@ pub(crate) async fn serve(
         "AnyTLS 认证失败",
         async |recording| {
             let password = read_password(recording).await?;
-            authenticate(&password, &prepared.users)
+            let auth = ctx.auth.snapshot();
+            let users = auth
+                .anytls(&prepared.tag)
+                .map(|users| users.as_slice())
+                .unwrap_or(&prepared.users);
+            authenticate(&password, users)
                 .map(str::to_owned)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "AnyTLS 认证失败"))
         },
@@ -461,6 +472,7 @@ where
     let mut settings_received = false;
     let mut peer_version = 0u32;
     let frame_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let user_token = ctx.user_sessions.token(tag, &user);
     loop {
         // 先用 cancel-safe 的 `BufReader::fill_buf()` 等到至少有帧头首字节到达，
         // 同时回收已结束子流任务、响应停机信号并在无活跃子流时执行 `idle_session_timeout`。
@@ -472,7 +484,7 @@ where
                 }
             }
             streams.retain(|_, handle| !handle.data.is_closed());
-            if force.is_cancelled() {
+            if force.is_cancelled() || user_token.is_cancelled() {
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 return Ok(());
@@ -487,6 +499,11 @@ where
             tokio::select! {
                 biased;
                 _ = force.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Ok(());
+                }
+                _ = user_token.cancelled() => {
                     tasks.abort_all();
                     while tasks.join_next().await.is_some() {}
                     return Ok(());
@@ -518,6 +535,11 @@ where
         let Some((command, id, length)) = (tokio::select! {
             biased;
             _ = force.cancelled() => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Ok(());
+            }
+            _ = user_token.cancelled() => {
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 return Ok(());
@@ -573,7 +595,12 @@ where
                 let synack = peer_version >= PROTOCOL_VERSION;
                 let children = ctx.children.clone();
                 tasks.spawn(children.track_future(async move {
-                    serve_stream(id, incoming, frames, tag, ctx, synack, peer_closed, user).await;
+                    let user_for_scope = user.clone();
+                    forward::with_connection_user(
+                        user_for_scope,
+                        serve_stream(id, incoming, frames, tag, ctx, synack, peer_closed, user),
+                    )
+                    .await;
                 }));
             }
             COMMAND_PSH => {

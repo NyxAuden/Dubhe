@@ -187,10 +187,13 @@ async fn serve_vmess_scoped_boxed(
                     udp::uot(stream, ctx, tag.to_owned(), version, Some(user.as_str())).await
                 }
                 None => {
-                    let (stream, route, dial) =
-                        crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
-                    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-                    forward::relay(stream, upstream, ctx.stats.clone()).await
+                    ctx.run_for_user(tag, Some(user.as_str()), async {
+                        let (stream, route, dial) =
+                            crate::sniff::sniff_route(&ctx, tag, stream, &target).await;
+                        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+                        forward::relay(stream, upstream, ctx.stats.clone()).await
+                    })
+                    .await
                 }
             }
         }
@@ -277,15 +280,18 @@ pub(in crate::runtime) async fn serve_trojan_connect_tls(
         .stats
         .admit_counter(tag, request.user.as_deref(), stream)?
         .into_parts();
-    let (prefix, route, dial) =
-        crate::sniff::sniff_route_parts(&ctx, tag, &mut stream, target).await;
-    if !prefix.is_empty()
-        && let Some(counters) = &user_counters
-    {
-        counters.add(true, prefix.len());
-    }
-    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
-    forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    ctx.run_for_user(tag, request.user.as_deref(), async {
+        let (prefix, route, dial) =
+            crate::sniff::sniff_route_parts(&ctx, tag, &mut stream, target).await;
+        if !prefix.is_empty()
+            && let Some(counters) = &user_counters
+        {
+            counters.add(true, prefix.len());
+        }
+        let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+        forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+    })
+    .await
 }
 
 /// 嗅探失败或未启用时目标保持不变；`dest_override` 决定是否用域名拨号。
@@ -313,7 +319,10 @@ async fn serve_trojan_connect_boxed(
     let stream = ctx
         .stats
         .admit_counter(tag, request.user.as_deref(), stream)?;
-    let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, target).await;
-    let target = ctx.connect_routed(tag, &route, &dial).await?;
-    forward::relay(stream, target, ctx.stats.clone()).await
+    ctx.run_for_user(tag, request.user.as_deref(), async {
+        let (stream, route, dial) = crate::sniff::sniff_route(&ctx, tag, stream, target).await;
+        let target = ctx.connect_routed(tag, &route, &dial).await?;
+        forward::relay(stream, target, ctx.stats.clone()).await
+    })
+    .await
 }

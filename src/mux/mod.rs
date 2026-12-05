@@ -122,6 +122,7 @@ async fn serve_scoped_boxed(
     )));
     let mut writer_task = AbortTask(ctx.children.spawn(write_loop(write, out_rx, ctx.clone())));
     let shutdown = ctx.shutdown.clone();
+    let user_token = user.map(|name| ctx.user_sessions.token(&inbound, name));
     let mut mux = Mux {
         ctx,
         inbound,
@@ -140,11 +141,31 @@ async fn serve_scoped_boxed(
     let mut writer_done = false;
 
     let result = loop {
+        if user_token
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "用户凭据已被移除或变更",
+            ));
+        }
         if shutdown.is_cancelled() && mux.sessions.is_empty() {
             break Ok(());
         }
         tokio::select! {
             biased;
+            _ = async {
+                match &user_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                break Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "用户凭据已被移除或变更",
+                ));
+            }
             _ = shutdown.cancelled(), if mux.sessions.is_empty() => break Ok(()),
             _ = sleep_until(last_activity + IDLE_TIMEOUT) => {
                 if mux.sessions.is_empty() {
@@ -476,12 +497,17 @@ impl Mux {
         let inbound = self.inbound.clone();
         let budget = self.inbound_budget.clone();
         let user = self.user_counter.clone();
+        let user_id = self.user_id.clone();
         let tracker = ctx.children.clone();
         let task = self.tasks.spawn(tracker.track_future(async move {
-            tcp_session(
+            let fut = tcp_session(
                 id, generation, target, incoming, events, ctx, inbound, budget, user,
-            )
-            .await;
+            );
+            if let Some(name) = user_id {
+                crate::forward::with_connection_user(name, fut).await;
+            } else {
+                fut.await;
+            }
         }));
         let gauge = self.ctx.stats.enter(Gauge::Tcp);
         self.sessions.insert(

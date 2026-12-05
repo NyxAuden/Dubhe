@@ -140,9 +140,10 @@ struct LegacySession {
     _gauge: crate::telemetry::Guard,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
-    identity: usize,
+    /// 按用户密钥而非位置序号索引，确保多用户热重载删人时不漂移其余在线用户的会话。
+    user_key: Vec<u8>,
     client: u64,
 }
 
@@ -168,6 +169,8 @@ struct ModernSession {
     endpoint: SocketAddr,
     /// 该关联所属用户的累计字节；单密钥模式为 None。
     traffic: Option<Arc<crate::telemetry::UserCounters>>,
+    /// 热重载删人或轮换凭据时的即时断开令牌；单密钥模式为 None。
+    user_token: Option<CancellationToken>,
     window: PacketWindow,
     server: u64,
     counter: SendCounter,
@@ -233,7 +236,7 @@ impl Dispatcher {
         session: (SessionKey, u64),
         traffic: Option<Arc<crate::telemetry::UserCounters>>,
     ) -> io::Result<()> {
-        let proxy_key = (session.0, target.clone());
+        let proxy_key = (session.0.clone(), target.clone());
         if !self.proxied.contains_key(&proxy_key) {
             if self.proxied.len() >= self.ctx.limits.max_udp_targets {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -271,7 +274,7 @@ impl Dispatcher {
                                 continue;
                             };
                             let reply = ModernReply {
-                                session: key,
+                                session: key.clone(),
                                 generation,
                                 target: reply_target.clone(),
                                 payload: datagram.payload,
@@ -317,6 +320,26 @@ impl Dispatcher {
         Duration::from_millis(self.ctx.limits.udp_idle_timeout_ms.max(60000))
     }
 
+    fn evict_disconnected(&mut self) {
+        self.modern.retain(|_, session| {
+            let kicked = session
+                .user_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+            if kicked {
+                if let Some(transport) = session.transport.take() {
+                    transport.task.abort();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let alive: std::collections::HashSet<SessionKey> = self.modern.keys().cloned().collect();
+        self.proxied.retain(|(key, _), _| alive.contains(key));
+        while self.readers.try_join_next().is_some() {}
+    }
+
     async fn expire(&mut self) {
         let legacy_idle = Duration::from_millis(self.ctx.limits.udp_idle_timeout_ms);
         let expired: Vec<_> = self
@@ -332,7 +355,11 @@ impl Dispatcher {
         }
         let modern_idle = self.modern_idle();
         self.modern.retain(|_, session| {
-            if session.last_used.elapsed() >= modern_idle {
+            let kicked = session
+                .user_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+            if kicked || session.last_used.elapsed() >= modern_idle {
                 if let Some(transport) = session.transport.take() {
                     transport.task.abort();
                 }
@@ -343,14 +370,24 @@ impl Dispatcher {
         });
         // 会话过期/关闭后，它名下的代理出口必须一起回收，否则目标名额
         // 与上游套接字会一直挂着。
-        let alive: std::collections::HashSet<SessionKey> = self.modern.keys().copied().collect();
+        let alive: std::collections::HashSet<SessionKey> = self.modern.keys().cloned().collect();
         self.proxied.retain(|(key, _), _| alive.contains(key));
         while self.readers.try_join_next().is_some() {}
     }
 
     async fn process(&mut self, mut packet: EncryptedPacket, accepting: bool) -> io::Result<()> {
-        self.ctx = self.shared.snapshot_or(&self.ctx);
-        let method = self.prepared.keys.method;
+        let prepared = if let Some(latest) = self.shared.current() {
+            self.ctx = latest;
+            self.ctx
+                .auth
+                .snapshot()
+                .shadowsocks(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.prepared.clone())
+        } else {
+            self.prepared.clone()
+        };
+        let method = prepared.keys.method;
         let legacy_salt = if method.is_aead_2022() {
             None
         } else {
@@ -365,9 +402,9 @@ impl Dispatcher {
         let (length, address, control) = decrypt_client_payload(
             &self.crypto,
             method,
-            &self.prepared.keys.key,
+            &prepared.keys.key,
             &mut packet.wire,
-            self.prepared.keys.users.as_deref(),
+            prepared.keys.users.as_deref(),
         )
         // PermissionDenied 与 TCP 侧及其它协议一致，供调用方区分
         // 「认证失败」与「载荷过长 / 路由拒绝」等业务失败。
@@ -389,9 +426,9 @@ impl Dispatcher {
                     "Shadowsocks 2017 模式的 UDP 不支持上游代理出站",
                 ));
             }
-            self.prepared.replay.admit(
+            prepared.replay.admit(
                 Domain {
-                    inbound: self.prepared.inbound,
+                    inbound: prepared.inbound,
                     identity: 0,
                 },
                 &salt,
@@ -435,11 +472,20 @@ impl Dispatcher {
             session.last_used = Instant::now();
         } else {
             let control = control.ok_or_else(|| io::Error::other("2022 control缺失"))?;
-            let identity = self
-                .prepared
-                .identity(control.user.as_ref().map(|user| user.key()))?;
+            let identity = prepared.identity(control.user.as_ref().map(|user| user.key()))?;
+            let session_user_key = control
+                .user
+                .as_ref()
+                .map(|user| user.key().to_vec())
+                .unwrap_or_default();
+            let user_key = control
+                .user
+                .as_ref()
+                .map(|user| user.key())
+                .unwrap_or(&prepared.keys.key)
+                .to_vec();
             let key = SessionKey {
-                identity,
+                user_key: session_user_key,
                 client: control.client_session_id,
             };
             if !self.modern.contains_key(&key) {
@@ -447,7 +493,7 @@ impl Dispatcher {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 // 准入在申请槽与建 socket 之前：到期账户不应开新 UDP 会话。
-                let name = self.prepared.user_name(key.identity);
+                let name = prepared.user_name(identity);
                 if !self.ctx.stats.admit_user(&self.tag, name.as_deref()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -461,7 +507,7 @@ impl Dispatcher {
                     .try_acquire_owned()
                     .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
                 let generation = self.next_generation()?;
-                let transport = self.new_modern_socket(key, generation)?;
+                let transport = self.new_modern_socket(key.clone(), generation)?;
                 let mut random = [0; 8];
                 let mut server = key.client;
                 for _ in 0..8 {
@@ -475,21 +521,18 @@ impl Dispatcher {
                     transport.task.abort();
                     return Err(io::Error::other("UDP会话随机数冲突"));
                 }
-                let user_key = control
-                    .user
-                    .as_ref()
-                    .map(|user| user.key())
-                    .unwrap_or(&self.prepared.keys.key)
-                    .to_vec();
-                let traffic = self
-                    .prepared
-                    .user_name(key.identity)
-                    .map(|user| self.ctx.stats.user_counter(&self.tag, &user));
+                let traffic = name
+                    .as_deref()
+                    .map(|user| self.ctx.stats.user_counter(&self.tag, user));
+                let user_token = name
+                    .as_deref()
+                    .map(|user| self.ctx.user_sessions.token(&self.tag, user));
                 self.modern.insert(
-                    key,
+                    key.clone(),
                     ModernSession {
                         endpoint: packet.source,
                         traffic,
+                        user_token,
                         window: PacketWindow::new(),
                         server,
                         counter: SendCounter::new(),
@@ -613,7 +656,7 @@ impl Dispatcher {
                         continue;
                     };
                     let reply = ModernReply {
-                        session,
+                        session: session.clone(),
                         generation,
                         target: Address::SocketAddress(source),
                         payload: slab.take_bytes(),
@@ -846,6 +889,7 @@ pub(crate) async fn serve(
                     return match result { Some(Ok(Err(error))) => Err(error), _ => Err(io::Error::other("UDP接收任务提前退出")) };
                 }
                 _ = tick.tick() => dispatcher.expire().await,
+                _ = ctx.user_sessions.disconnected() => dispatcher.evict_disconnected(),
                 Some(packet) = rx.recv() => {
                     let accepting = !stop.is_cancelled();
                     let result = tokio::select! { biased; _ = force.cancelled() => return Ok(()), result = timeout(dial, dispatcher.process(packet, accepting)) => result };

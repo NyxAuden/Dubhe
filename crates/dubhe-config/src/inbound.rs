@@ -85,6 +85,14 @@ impl fmt::Debug for InboundTransport {
     }
 }
 
+/// 入站 PROXY protocol v1/v2 配置（用于接收 Nginx stream / HAProxy / 四层 LB 透传的真实源 IP）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyProtocol {
+    /// 允许携带 PROXY protocol 头的前置代理/负载均衡网段列表（必须非空；非白名单源直接拒绝）。
+    pub trusted_proxies: Vec<IpNet>,
+}
+
 /// 统一入站信封：公共路由/监听元信息 + 正交 `transport`/`security` + 协议专属参数。
 #[derive(Clone)]
 pub struct Inbound {
@@ -92,6 +100,7 @@ pub struct Inbound {
     pub listen: SocketAddr,
     pub transport: Option<InboundTransport>,
     pub security: Option<InboundSecurity>,
+    pub proxy_protocol: Option<ProxyProtocol>,
     pub spec: InboundSpec,
 }
 
@@ -597,6 +606,8 @@ impl<'de> Deserialize<'de> for Inbound {
         let listen: SocketAddr = take_required(&mut map, "listen")?;
         let transport: Option<InboundTransport> = take_optional_non_null(&mut map, "transport")?;
         let security: Option<InboundSecurity> = take_optional_non_null(&mut map, "security")?;
+        let proxy_protocol: Option<ProxyProtocol> =
+            take_optional_non_null(&mut map, "proxy_protocol")?;
 
         let spec = match kind.as_str() {
             "socks5" => InboundSpec::Socks5(parse_spec(map)?),
@@ -628,6 +639,7 @@ impl<'de> Deserialize<'de> for Inbound {
             listen,
             transport,
             security,
+            proxy_protocol,
             spec,
         })
     }
@@ -688,6 +700,12 @@ impl Serialize for Inbound {
             map.insert(
                 "security".to_owned(),
                 serde_json::to_value(security).map_err(S::Error::custom)?,
+            );
+        }
+        if let Some(proxy_protocol) = &self.proxy_protocol {
+            map.insert(
+                "proxy_protocol".to_owned(),
+                serde_json::to_value(proxy_protocol).map_err(S::Error::custom)?,
             );
         }
         map.serialize(serializer)
@@ -942,6 +960,9 @@ impl fmt::Debug for Inbound {
         }
         if let Some(security) = &self.security {
             debug.field("security", security);
+        }
+        if let Some(proxy_protocol) = &self.proxy_protocol {
+            debug.field("proxy_protocol", proxy_protocol);
         }
         debug.field("tls_paths", &"[REDACTED]").finish()
     }

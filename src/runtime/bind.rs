@@ -30,6 +30,7 @@ pub(super) struct ShadowTlsPending {
     pub(super) address: SocketAddr,
     pub(super) tag: String,
     pub(super) handshakes: Arc<Semaphore>,
+    pub(super) proxy_protocol: Option<Arc<proxy_protocol::TrustedProxies>>,
     pub(super) prepared: Arc<crate::transport::shadowtls::Prepared>,
     pub(super) detour_tag: String,
 }
@@ -73,12 +74,17 @@ pub(super) struct BindState<'a> {
 
 impl Server {
     pub async fn bind(config: Config) -> Result<Self> {
-        Self::bind_with_options(config, false, udp::dual_stack_socket).await
+        Self::bind_with_options(config, false, true, udp::dual_stack_socket).await
     }
 
-    /// 带可选 Linux `SO_REUSEPORT` 标记的绑定入口（供 SIGHUP 重叠重绑使用）。
+    /// 带可选 Linux `SO_REUSEPORT` 标记的绑定入口（供测试与自定义协调器使用）。
     pub async fn bind_with_reuse_port(config: Config, reuse_port: bool) -> Result<Self> {
-        Self::bind_with_options(config, reuse_port, udp::dual_stack_socket).await
+        Self::bind_with_options(config, reuse_port, true, udp::dual_stack_socket).await
+    }
+
+    /// 跳过内部 `api` 监听绑定（由外部 [`crate::PersistentAdmin`] 跨 Rebind 持久持有）。
+    pub async fn bind_without_api(config: Config, reuse_port: bool) -> Result<Self> {
+        Self::bind_with_options(config, reuse_port, false, udp::dual_stack_socket).await
     }
 
     #[allow(dead_code)]
@@ -86,12 +92,13 @@ impl Server {
         config: Config,
         probe: fn() -> io::Result<UdpSocket>,
     ) -> Result<Self> {
-        Self::bind_with_options(config, false, probe).await
+        Self::bind_with_options(config, false, true, probe).await
     }
 
     async fn bind_with_options(
         config: Config,
         reuse_port: bool,
+        bind_api: bool,
         #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] probe: fn()
             -> io::Result<
             UdpSocket,
@@ -105,13 +112,21 @@ impl Server {
         let probe_root = CancellationToken::new();
         let probe_stop = Arc::new(std::sync::Mutex::new(probe_root.child_token()));
         #[cfg(feature = "shadowsocks")]
-        let replay = Arc::new(shadowsocks::replay::ReplayPool::new(
-            config.limits.max_replay_entries,
-        ));
+        let replay = context
+            .auth
+            .snapshot()
+            .shadowsocks_replay()
+            .unwrap_or_else(|| {
+                Arc::new(shadowsocks::replay::ReplayPool::new(
+                    config.limits.max_replay_entries,
+                ))
+            });
         #[cfg(feature = "vmess")]
-        let vmess_replay = Arc::new(vmess::replay::ReplayPool::new(
-            config.limits.max_vmess_replay_entries,
-        ));
+        let vmess_replay = context.auth.snapshot().vmess_replay().unwrap_or_else(|| {
+            Arc::new(vmess::replay::ReplayPool::new(
+                config.limits.max_vmess_replay_entries,
+            ))
+        });
         let reality_replay = Arc::new(tls::reality::replay::ReplayPool::new(
             config.limits.max_reality_replay_entries,
         )?);
@@ -157,6 +172,7 @@ impl Server {
                         listen: "127.0.0.1:0".parse().expect("静态回环地址"),
                         transport: None,
                         security: None,
+                        proxy_protocol: None,
                         spec: InboundSpec::Socks5(crate::config::Socks5Inbound {
                             users: vec![crate::config::User {
                                 name: user,
@@ -200,14 +216,18 @@ impl Server {
         #[cfg(feature = "shadowtls")]
         bind_tcp::finalize_shadowtls(&mut state)?;
         let services = services::prepare_services(&config, &context)?;
-        let (api, api_address) = match &config.api {
-            Some(api) => {
-                let listener = bind_tcp_listener(api.listen, reuse_port)
-                    .map_err(|error| anyhow::anyhow!("API 绑定失败: {:?}", error.kind()))?;
-                let address = listener.local_addr()?;
-                (Some((listener, api.clone())), Some(address))
+        let (api, api_address) = if bind_api {
+            match &config.api {
+                Some(api) => {
+                    let listener = bind_tcp_listener(api.listen, reuse_port)
+                        .map_err(|error| anyhow::anyhow!("API 绑定失败: {:?}", error.kind()))?;
+                    let address = listener.local_addr()?;
+                    (Some((listener, api.clone())), Some(address))
+                }
+                None => (None, None),
             }
-            None => (None, None),
+        } else {
+            (None, None)
         };
         let BindState {
             instances,
@@ -234,6 +254,7 @@ impl Server {
             reload_fingerprint: reload_fingerprint(&config),
             blocks_hot_reload,
             apply: None,
+            ready: None,
         })
     }
 }

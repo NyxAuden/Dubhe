@@ -39,8 +39,21 @@ impl HotReloadHandle {
         {
             return Ok(false);
         }
-        let next = Arc::new(Context::reloaded(config, &previous)?);
+        let (next, next_auth) = Context::reloaded_with_auth(config, &previous)?;
+        let next = Arc::new(next);
+        let prev_auth = previous.auth.replace(next_auth.clone());
         self.shared.replace(next.clone());
+        let disconnected = prev_auth.diff_disconnected(&next_auth);
+        for (inbound, user) in &disconnected {
+            previous.user_sessions.disconnect_user(inbound, user);
+            previous.connections.close_user(inbound, user);
+        }
+        if !disconnected.is_empty() {
+            tracing::info!(
+                event = "hot_reload_users_disconnected",
+                count = disconnected.len()
+            );
+        }
         previous.router.close_outbound_pools();
         let (old, next_token) = {
             let mut guard = crate::sync::locked(&self.probe_stop);

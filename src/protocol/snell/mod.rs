@@ -27,6 +27,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::{Instant, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     forward,
@@ -124,11 +125,34 @@ pub(crate) struct SnellUser {
     pub user_key: Vec<u8>,
 }
 
-struct PreparedUser {
-    /// 仅用于将来的审计/日志；当前内核没有把用户身份传入转发表。
-    #[allow(dead_code)]
+pub(crate) struct PreparedUser {
     name: Option<String>,
     key: Vec<u8>,
+}
+
+/// 校验并构造 Snell 预计算用户表（供绑定与热重载共用）。
+pub(crate) fn prepare_users(users: Vec<SnellUser>) -> io::Result<Vec<PreparedUser>> {
+    if users.len() > MAX_USERS {
+        return Err(invalid_config("Snell 用户数量超过上限"));
+    }
+    let mut seen = HashSet::with_capacity(users.len());
+    let mut prepared = Vec::with_capacity(users.len());
+    for user in users {
+        if user.user_key.is_empty() {
+            return Err(invalid_config("Snell userkey 不得为空"));
+        }
+        if user.user_key.len() > 255 {
+            return Err(invalid_config("Snell userkey 超过 255 字节"));
+        }
+        if !seen.insert(user.user_key.clone()) {
+            return Err(invalid_config("Snell userkey 重复"));
+        }
+        prepared.push(PreparedUser {
+            name: (!user.name.is_empty()).then_some(user.name),
+            key: user.user_key,
+        });
+    }
+    Ok(prepared)
 }
 
 /// 绑定阶段构造一次，所有连接共享。
@@ -174,29 +198,10 @@ impl Prepared {
                 return Err(invalid_config("Snell v4/v5 仅支持 shaped 记录层"));
             }
         }
-        if users.len() > MAX_USERS {
-            return Err(invalid_config("Snell 用户数量超过上限"));
-        }
         if replay_capacity > MAX_REPLAY_CAPACITY {
             return Err(invalid_config("Snell 重放缓存容量超过上限"));
         }
-        let mut seen = HashSet::with_capacity(users.len());
-        let mut prepared = Vec::with_capacity(users.len());
-        for user in users {
-            if user.user_key.is_empty() {
-                return Err(invalid_config("Snell userkey 不得为空"));
-            }
-            if user.user_key.len() > 255 {
-                return Err(invalid_config("Snell userkey 超过 255 字节"));
-            }
-            if !seen.insert(user.user_key.clone()) {
-                return Err(invalid_config("Snell userkey 重复"));
-            }
-            prepared.push(PreparedUser {
-                name: (!user.name.is_empty()).then_some(user.name),
-                key: user.user_key,
-            });
-        }
+        let prepared = prepare_users(users)?;
         Ok(Self {
             psk,
             users: prepared,
@@ -213,13 +218,16 @@ impl Prepared {
     }
 
     /// 常量时间校验 client id。未配置用户时接受任意（含空）id 并返回 None。
-    fn authenticate(&self, client_id: &[u8]) -> io::Result<Option<&PreparedUser>> {
-        if self.users.is_empty() {
+    fn authenticate_with<'a>(
+        users: &'a [PreparedUser],
+        client_id: &[u8],
+    ) -> io::Result<Option<&'a PreparedUser>> {
+        if users.is_empty() {
             return Ok(None);
         }
         let mut found = Choice::from(0u8);
         let mut index = 0usize;
-        for (position, user) in self.users.iter().enumerate() {
+        for (position, user) in users.iter().enumerate() {
             let hit = user.key.as_slice().ct_eq(client_id);
             if bool::from(hit) && !bool::from(found) {
                 index = position;
@@ -227,7 +235,7 @@ impl Prepared {
             found |= hit;
         }
         if bool::from(found) {
-            Ok(Some(&self.users[index]))
+            Ok(Some(&users[index]))
         } else {
             Err(auth_error())
         }
@@ -285,7 +293,7 @@ async fn serve_stream_impl<S>(
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (read_half, write_half) = tokio::io::split(stream);
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
@@ -346,7 +354,7 @@ async fn serve_tunnel<S>(
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut io = TunnelIo::new(write_half, mode);
     let mut handshake = Some(handshake);
@@ -368,15 +376,22 @@ where
                 return Ok(());
             }
             COMMAND_CONNECT | COMMAND_CONNECT_V2 => {
-                let user = prepared.authenticate(&request.client_id)?;
-                let traffic = user
-                    .and_then(|user| user.name.as_deref())
+                let name = {
+                    let auth = ctx.auth.snapshot();
+                    let users = auth
+                        .snell(tag)
+                        .map(|users| users.as_slice())
+                        .unwrap_or(&prepared.users);
+                    Prepared::authenticate_with(users, &request.client_id)?
+                        .and_then(|user| user.name.clone())
+                };
+                let traffic = name
+                    .as_deref()
                     .map(|name| ctx.stats.user_counter(tag, name));
                 drop(handshake.take());
 
                 // 准入在拨号之前：到期/超配额账户不应触发 DNS 或上游连接。
-                let name = user.and_then(|user| user.name.as_deref());
-                if !ctx.stats.admit_user(tag, name) {
+                if !ctx.stats.admit_user(tag, name.as_deref()) {
                     // 与上游一致：先回失败应答再关闭，不让客户端干等。
                     let writer = io.writer(&prepared.psk).await?;
                     let _ = writer.write_record(&[REPLY_TUNNEL, 1]).await;
@@ -386,38 +401,53 @@ where
                 let target = request
                     .target
                     .ok_or_else(|| invalid("Snell CONNECT 缺少目标地址"))?;
-                let target_stream = ctx.connect(tag, &target).await;
-
-                let writer = io.writer(&prepared.psk).await?;
-                let target_stream = match target_stream {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        // 认证已成功，可以返回通用错误；不回显内部原因。
-                        let _ = send_error(writer, ERROR_CONNECT, "connect failed").await;
-                        return Err(error);
-                    }
-                };
-
-                writer.write_record(&[REPLY_TUNNEL]).await?;
                 let reuse = request.command == COMMAND_CONNECT_V2;
-                relay_tcp(
-                    reader,
-                    writer,
-                    target_stream,
-                    ctx.stats.clone(),
-                    reuse,
-                    early,
-                    traffic,
-                )
+                let user_token = name
+                    .as_deref()
+                    .map(|user| ctx.user_sessions.token(tag, user));
+                ctx.run_for_user(tag, name.as_deref(), async {
+                    let target_stream = ctx.connect(tag, &target).await;
+                    let writer = io.writer(&prepared.psk).await?;
+                    let target_stream = match target_stream {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            // 认证已成功，可以返回通用错误；不回显内部原因。
+                            let _ = send_error(writer, ERROR_CONNECT, "connect failed").await;
+                            return Err(error);
+                        }
+                    };
+                    writer.write_record(&[REPLY_TUNNEL]).await?;
+                    relay_tcp(
+                        reader,
+                        writer,
+                        target_stream,
+                        ctx.stats.clone(),
+                        reuse,
+                        early,
+                        traffic,
+                    )
+                    .await
+                })
                 .await?;
 
-                if !reuse || ctx.shutdown.is_cancelled() {
+                if !reuse
+                    || ctx.shutdown.is_cancelled()
+                    || user_token
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                {
                     return Ok(());
                 }
 
                 let next_request = tokio::select! {
                     biased;
                     _ = ctx.shutdown.cancelled() => return Ok(()),
+                    _ = async {
+                        match &user_token {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => return Ok(()),
                     result = read_next_request(reader, prepared.version) => result,
                 };
                 match next_request {
@@ -437,25 +467,35 @@ where
                 }
             }
             COMMAND_UDP => {
-                let user = prepared.authenticate(&request.client_id)?;
-                let traffic = user
-                    .and_then(|user| user.name.as_deref())
+                let name = {
+                    let auth = ctx.auth.snapshot();
+                    let users = auth
+                        .snell(tag)
+                        .map(|users| users.as_slice())
+                        .unwrap_or(&prepared.users);
+                    Prepared::authenticate_with(users, &request.client_id)?
+                        .and_then(|user| user.name.clone())
+                };
+                let traffic = name
+                    .as_deref()
                     .map(|name| ctx.stats.user_counter(tag, name));
                 drop(handshake.take());
                 if !early.is_empty() {
                     return Err(invalid("Snell UDP 请求携带多余数据"));
                 }
-                let name = user.and_then(|user| user.name.as_deref());
-                if !ctx.stats.admit_user(tag, name) {
+                if !ctx.stats.admit_user(tag, name.as_deref()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "账户配额已用尽或已到期",
                     ));
                 }
 
-                let writer = io.writer(&prepared.psk).await?;
-                writer.write_record(&[REPLY_TUNNEL]).await?;
-                serve_udp(reader, writer, ctx, tag, traffic).await?;
+                ctx.run_for_user(tag, name.as_deref(), async {
+                    let writer = io.writer(&prepared.psk).await?;
+                    writer.write_record(&[REPLY_TUNNEL]).await?;
+                    serve_udp(reader, writer, ctx, tag, traffic).await
+                })
+                .await?;
                 // 与上游一致：UDP 关联结束即结束整条隧道。
                 return Ok(());
             }

@@ -33,6 +33,7 @@ pub(crate) mod transport;
 pub mod udp;
 pub(crate) use dubhe_core::util;
 
+pub use admin::{AdminBinding, PersistentAdmin};
 pub use config::Config;
 pub use runtime::Server;
 

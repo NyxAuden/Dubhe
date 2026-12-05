@@ -117,15 +117,45 @@ const REASSEMBLY_TTL: Duration = Duration::from_secs(8);
 /// QUIC keep-alive；与上游默认值一致。
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
+/// 预计算的 Hysteria2 用户摘要表（供绑定与热重载共享）。
+pub(crate) struct AuthUsers {
+    password_digests: Vec<[u8; 32]>,
+    user_names: Vec<String>,
+}
+
+impl AuthUsers {
+    pub(crate) fn from_users(users: &[User]) -> io::Result<Self> {
+        if users.is_empty() {
+            return Err(invalid("Hysteria2 至少需要一个用户"));
+        }
+        let mut password_digests = Vec::with_capacity(users.len());
+        let mut user_names = Vec::with_capacity(users.len());
+        for user in users {
+            if user.password.is_empty() {
+                return Err(invalid("Hysteria2 用户密码不得为空"));
+            }
+            password_digests.push(wire::digest_password(user.password.as_bytes()));
+            user_names.push(user.name.clone());
+        }
+        Ok(Self {
+            password_digests,
+            user_names,
+        })
+    }
+
+    pub(crate) fn match_user(&self, password: &[u8]) -> Option<String> {
+        let index = wire::match_password_index(password, &self.password_digests)?;
+        self.user_names.get(index).cloned()
+    }
+}
+
 /// 运行时构造的服务端参数。
 ///
 /// 该结构体不直接依赖 `config::Inbound`，便于配置层按需映射；`users` 在构造
 /// 时即转换为 SHA-256 摘要，认证路径不再接触明文密码。
 pub(crate) struct Options {
     pub tag: String,
-    password_digests: Arc<Vec<[u8; 32]>>,
-    /// 与 `password_digests` 同序的用户名，仅用于统计归因。
-    user_names: Arc<Vec<String>>,
+    auth_users: Arc<AuthUsers>,
     pub obfs: Option<ObfsMode>,
     /// 未认证 HTTP/3 请求的伪装响应；缺省返回 404。
     pub masquerade: Option<Masquerade>,
@@ -158,18 +188,7 @@ impl Options {
         if tag.is_empty() {
             return Err(invalid("Hysteria2 入口 tag 为空"));
         }
-        if users.is_empty() {
-            return Err(invalid("Hysteria2 至少需要一个用户"));
-        }
-        let mut password_digests = Vec::with_capacity(users.len());
-        let mut user_names = Vec::with_capacity(users.len());
-        for user in users {
-            if user.password.is_empty() {
-                return Err(invalid("Hysteria2 用户密码不得为空"));
-            }
-            password_digests.push(wire::digest_password(user.password.as_bytes()));
-            user_names.push(user.name.clone());
-        }
+        let auth_users = Arc::new(AuthUsers::from_users(users)?);
         if let Some(obfs) = &obfs {
             let password = obfs.password();
             if password.is_empty() || password.len() > wire::MAX_PASSWORD_LENGTH {
@@ -192,8 +211,7 @@ impl Options {
         }
         Ok(Self {
             tag,
-            password_digests: Arc::new(password_digests),
-            user_names: Arc::new(user_names),
+            auth_users,
             obfs,
             masquerade,
             udp,
@@ -421,7 +439,7 @@ fn brutal_server_config(
 /// HTTP/3 认证后连接的去向。
 enum AuthOutcome {
     /// 认证成功；h3 控点必须保留到代理会话结束。
-    Authenticated(H3Connection, usize),
+    Authenticated(H3Connection, String),
     /// 未认证但配置了 masquerade；继续用同一连接响应 GET/HEAD 等请求。
     Masquerade(H3Connection),
     /// 未认证且没有 masquerade；立即关闭。
@@ -463,9 +481,9 @@ async fn handle_connection(
     )
     .await
     {
-        Ok(Ok(AuthOutcome::Authenticated(h3, user_index))) => {
-            let user = options.user_names.get(user_index).cloned();
-            let result = run_connection(&connection, options, ctx, shared, stop, force, user).await;
+        Ok(Ok(AuthOutcome::Authenticated(h3, user))) => {
+            let result =
+                run_connection(&connection, options, ctx, shared, stop, force, Some(user)).await;
             // `h3::server::Connection` 在 Drop 时关闭整个 QUIC 连接，因此必须
             // 保留到代理会话结束；提前丢弃会让认证成功的连接立即被关闭。
             drop(h3);
@@ -533,9 +551,15 @@ async fn authenticate(
         Ok(value) => value,
         Err(_) => return reject_request(&mut stream, &request, options, h3_connection, ctx).await,
     };
-    let Some(user_index) =
-        wire::match_password_index(&request_auth.password, &options.password_digests)
-    else {
+    let matched_user = {
+        let auth = ctx.auth.snapshot();
+        let auth_users = auth
+            .hysteria2(&options.tag)
+            .map(Arc::as_ref)
+            .unwrap_or(&options.auth_users);
+        auth_users.match_user(&request_auth.password)
+    };
+    let Some(user_name) = matched_user else {
         return reject_request(&mut stream, &request, options, h3_connection, ctx).await;
     };
 
@@ -557,7 +581,7 @@ async fn authenticate(
         .finish()
         .await
         .map_err(|_| invalid("HTTP/3 响应结束失败"))?;
-    Ok(AuthOutcome::Authenticated(h3_connection, user_index))
+    Ok(AuthOutcome::Authenticated(h3_connection, user_name))
 }
 
 async fn reject_request(
@@ -621,6 +645,9 @@ async fn run_connection(
             .await;
         });
     }
+    let user_token = user
+        .as_deref()
+        .map(|name| ctx.user_sessions.token(&options.tag, name));
     let streams = Arc::new(Semaphore::new(options.max_streams));
     loop {
         // 回收已结束的流任务，避免长连接在高 churn 下累积 JoinSet 句柄。
@@ -633,6 +660,12 @@ async fn run_connection(
             biased;
             _ = force.cancelled() => break,
             _ = stop.cancelled() => break,
+            _ = async {
+                match &user_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => break,
             _ = connection.closed() => break,
             accepted = connection.accept_bi() => {
                 let (send, recv) = match accepted {
@@ -651,13 +684,21 @@ async fn run_connection(
                 let tracker = ctx.children.clone();
                 tasks.spawn(tracker.track_future(async move {
                     let _permit = permit;
-                    if let Err(error) =
-                        handle_stream(send, recv, &tag, &stream_ctx, stream_user.as_deref()).await
-                    {
-                        tracing::debug!(
-                            event = "hysteria2_stream_closed",
-                            reason = ?error.kind()
-                        );
+                    let work = async {
+                        if let Err(error) =
+                            handle_stream(send, recv, &tag, &stream_ctx, stream_user.as_deref())
+                                .await
+                        {
+                            tracing::debug!(
+                                event = "hysteria2_stream_closed",
+                                reason = ?error.kind()
+                            );
+                        }
+                    };
+                    if let Some(name) = stream_user.clone() {
+                        forward::with_connection_user(name, work).await;
+                    } else {
+                        work.await;
                     }
                 }));
             }

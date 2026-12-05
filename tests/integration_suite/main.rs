@@ -34,3 +34,4 @@ mod outbound_protocols;
     feature = "transport-http"
 ))]
 mod outbound_udp;
+mod zero_downtime;

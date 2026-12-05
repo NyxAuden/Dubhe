@@ -58,10 +58,27 @@ const TLS_RECORD_HANDSHAKE: u8 = 22;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const TLS_HANDSHAKE_SERVER_HELLO: u8 = 2;
 
-struct User {
+pub(crate) struct User {
     name: String,
     password: Vec<u8>,
     key: Key,
+}
+
+pub(crate) fn prepare_users(users: &[crate::config::User]) -> io::Result<Vec<User>> {
+    if users.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ShadowTLS 用户不得为空",
+        ));
+    }
+    Ok(users
+        .iter()
+        .map(|user| User {
+            name: user.name.clone(),
+            password: user.password.as_bytes().to_vec(),
+            key: Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, user.password.as_bytes()),
+        })
+        .collect())
 }
 
 /// v3 wildcard SNI 模式。
@@ -76,7 +93,7 @@ pub(crate) enum WildcardSni {
 
 /// 与监听器生命周期绑定的不可变认证与伪装目标状态。
 pub(crate) struct Prepared {
-    tag: String,
+    pub(crate) tag: String,
     users: Vec<User>,
     handshake: Target,
     handshake_for_server_name: HashMap<String, Target>,
@@ -94,22 +111,9 @@ impl Prepared {
         strict_mode: bool,
         wildcard_sni: WildcardSni,
     ) -> io::Result<Self> {
-        if users.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ShadowTLS 用户不得为空",
-            ));
-        }
         Ok(Self {
             tag,
-            users: users
-                .iter()
-                .map(|user| User {
-                    name: user.name.clone(),
-                    password: user.password.as_bytes().to_vec(),
-                    key: Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, user.password.as_bytes()),
-                })
-                .collect(),
+            users: prepare_users(users)?,
             handshake,
             handshake_for_server_name: handshake_for_server_name.into_iter().collect(),
             strict_mode,
@@ -345,6 +349,7 @@ pub(crate) enum AuthOutcome<S> {
     Authenticated {
         stream: Verified<S>,
         permit: crate::admission::HandshakePermits,
+        user: String,
     },
     /// 未认证流量已按真实 TLS 回落到伪装服务器。
     Fallback,
@@ -366,13 +371,22 @@ pub(crate) async fn accept<S: DetourStream>(
         .await
         .map_err(|_| handshake_timeout("ShadowTLS 客户端问候超时"))??;
     let server_name = client_server_name(&client_hello);
-    let Some(user_index) = verify_client_hello(&client_hello, &prepared.users) else {
+    let auth_snapshot = ctx.auth.snapshot();
+    let users = auth_snapshot
+        .shadowtls(&prepared.tag)
+        .map(|users| users.as_slice())
+        .unwrap_or(&prepared.users);
+    let Some(user_index) = verify_client_hello(&client_hello, users) else {
         drop(permit);
         let target = handshake_target(&prepared, server_name.as_deref(), false);
         fallback(stream, &prepared.tag, &ctx, &client_hello, &target).await?;
         return Ok(AuthOutcome::Fallback);
     };
-    let user = &prepared.users[user_index];
+    let user = &users[user_index];
+    let user_name = user.name.clone();
+    let user_password = user.password.clone();
+    let user_key = user.key.clone();
+    drop(auth_snapshot);
     let target = handshake_target(&prepared, server_name.as_deref(), true);
     let mut server = ctx.connect(&prepared.tag, &target).await?;
     let server_hello = timeout(deadline, async {
@@ -394,13 +408,13 @@ pub(crate) async fn accept<S: DetourStream>(
         tokio::io::copy_bidirectional(&mut stream, &mut server).await?;
         return Ok(AuthOutcome::Fallback);
     }
-    let kdf_key = kdf(&user.password, &server_random);
-    let mut verify_seed = HmacContext::with_key(&user.key);
+    let kdf_key = kdf(&user_password, &server_random);
+    let mut verify_seed = HmacContext::with_key(&user_key);
     verify_seed.update(&server_random);
     verify_seed.update(b"C");
     // 握手期写链只以 server_random 起链且不追加 MAC；认证完成后的写链另起
     // `server_random || "S"`，不能复用被握手记录推进过的上下文。
-    let mut relay_write = HmacContext::with_key(&user.key);
+    let mut relay_write = HmacContext::with_key(&user_key);
     relay_write.update(&server_random);
     let (read_state, first) = timeout(
         deadline,
@@ -414,18 +428,19 @@ pub(crate) async fn accept<S: DetourStream>(
     )
     .await
     .map_err(|_| handshake_timeout("ShadowTLS 握手中转超时"))??;
-    let mut write_state = HmacContext::with_key(&user.key);
+    let mut write_state = HmacContext::with_key(&user_key);
     write_state.update(&server_random);
     write_state.update(b"S");
     drop(server);
     tracing::debug!(
         event = "shadowtls_authenticated",
         inbound = %prepared.tag,
-        user = %user.name
+        user = %user_name
     );
     Ok(AuthOutcome::Authenticated {
         stream: Verified::new(stream, read_state, write_state, first),
         permit,
+        user: user_name,
     })
 }
 

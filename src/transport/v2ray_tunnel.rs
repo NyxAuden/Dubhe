@@ -128,10 +128,16 @@ async fn dispatch_stream_boxed(
                 ),
                 None => stream,
             };
+            let prepared_users = ctx
+                .auth
+                .snapshot()
+                .vless(tag)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(vless::PreparedUsers::new(&vless.users)));
             let auth_result = match options.vless_mode {
                 VlessAuthMode::Handshake => timeout_at(
                     deadline,
-                    vless::handshake_with_xudp(&mut stream, &vless.users, vless.xudp),
+                    vless::handshake_with_xudp_prepared(&mut stream, &prepared_users, vless.xudp),
                 )
                 .await
                 .map_err(|_| {
@@ -140,7 +146,7 @@ async fn dispatch_stream_boxed(
                 .and_then(|result| result),
                 VlessAuthMode::PlainRequest => timeout_at(
                     deadline,
-                    vless::read_plain_request(&mut stream, &vless.users, vless.xudp),
+                    vless::read_plain_request_prepared(&mut stream, &prepared_users, vless.xudp),
                 )
                 .await
                 .map_err(|_| {
@@ -148,6 +154,7 @@ async fn dispatch_stream_boxed(
                 })
                 .and_then(|result| result),
             };
+            drop(prepared_users);
             let accepted = match auth_result {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -171,7 +178,13 @@ async fn dispatch_stream_boxed(
         }
         #[cfg(feature = "vmess")]
         crate::config::InboundSpec::Vmess(_) => {
-            let prepared = vmess.ok_or_else(|| io::Error::other("VMess 未准备"))?;
+            let prepared = ctx
+                .auth
+                .snapshot()
+                .vmess(tag)
+                .cloned()
+                .or(vmess)
+                .ok_or_else(|| io::Error::other("VMess 未准备"))?;
             let accepted = match timeout_at(
                 deadline,
                 prepared.handshake(&mut stream, options.tls_enabled),
@@ -203,22 +216,31 @@ async fn dispatch_stream_boxed(
         }
         #[cfg(feature = "trojan")]
         crate::config::InboundSpec::Trojan(trojan) => {
-            let request =
-                match timeout_at(deadline, trojan::read_request(&mut stream, &trojan.users))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, format!("{label}/Trojan 认证超时"))
-                    })
-                    .and_then(|result| result)
-                {
-                    Ok(request) => request,
-                    Err(error) => {
-                        if options.count_reject {
-                            ctx.stats.reject();
-                        }
-                        return Err(error);
+            let prepared_users = ctx
+                .auth
+                .snapshot()
+                .trojan(tag)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(trojan::PreparedUsers::new(&trojan.users)));
+            let request = match timeout_at(
+                deadline,
+                trojan::read_request_prepared(&mut stream, &prepared_users),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("{label}/Trojan 认证超时"))
+            })
+            .and_then(|result| result)
+            {
+                Ok(request) => request,
+                Err(error) => {
+                    if options.count_reject {
+                        ctx.stats.reject();
                     }
-                };
+                    return Err(error);
+                }
+            };
+            drop(prepared_users);
             on_auth();
             match request.command {
                 Command::Connect => {

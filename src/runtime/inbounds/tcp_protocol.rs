@@ -43,10 +43,17 @@ impl TcpHandler for VmessRealityTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            let vmess = conn
+                .ctx
+                .auth
+                .snapshot()
+                .vmess(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.vmess.clone());
             handle_vmess_reality(
                 stream,
                 &self.tag,
-                self.vmess.clone(),
+                vmess,
                 self.reality.clone(),
                 conn.ctx,
                 conn.handshake,
@@ -71,11 +78,18 @@ impl TcpHandler for VmessTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            let vmess = conn
+                .ctx
+                .auth
+                .snapshot()
+                .vmess(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.vmess.clone());
             handle_vmess(
                 stream,
                 &self.tag,
                 self.tls.clone(),
-                self.vmess.clone(),
+                vmess,
                 conn.ctx,
                 conn.handshake,
             )
@@ -97,15 +111,12 @@ impl TcpHandler for Socks5TcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
-            serve_socks5(
-                stream,
-                &self.tag,
-                &self.users,
-                conn.ctx,
-                deadline,
-                conn.handshake,
-            )
-            .await
+            let users_arc = conn.ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
+            serve_socks5(stream, &self.tag, users, conn.ctx, deadline, conn.handshake).await
         })
     }
 }
@@ -124,10 +135,15 @@ impl TcpHandler for HttpTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
+            let users_arc = conn.ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
             serve_http_tcp(
                 stream,
                 &self.tag,
-                &self.users,
+                users,
                 self.tls.clone(),
                 conn.ctx,
                 deadline,
@@ -183,21 +199,19 @@ impl TcpHandler for MixedTcpHandler {
                     (Box::new(stream), first[0] == 5)
                 }
             };
+            let users_arc = conn.ctx.auth.snapshot().basic_users(&self.tag).cloned();
+            let users = users_arc
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.users);
             if socks5 {
-                serve_socks5_stream(
-                    stream,
-                    &self.tag,
-                    &self.users,
-                    conn.ctx,
-                    deadline,
-                    conn.handshake,
-                )
-                .await
+                serve_socks5_stream(stream, &self.tag, users, conn.ctx, deadline, conn.handshake)
+                    .await
             } else {
                 serve_http(
                     stream,
                     &self.tag,
-                    &self.users,
+                    users,
                     None,
                     conn.ctx,
                     deadline,
@@ -225,14 +239,14 @@ impl TcpHandler for ShadowsocksTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            shadowsocks::serve_tcp(
-                stream,
-                self.prepared.clone(),
-                conn.ctx,
-                &self.tag,
-                conn.handshake,
-            )
-            .await
+            let prepared = conn
+                .ctx
+                .auth
+                .snapshot()
+                .shadowsocks(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.prepared.clone());
+            shadowsocks::serve_tcp(stream, prepared, conn.ctx, &self.tag, conn.handshake).await
         })
     }
 }
@@ -255,8 +269,16 @@ impl TcpHandler for TrojanTcpHandler {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
+            let users = conn
+                .ctx
+                .auth
+                .snapshot()
+                .trojan(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.users.clone());
             let (stream, request, handshake) = match crate::fallback::accept_tls_with_fallback(
                 stream,
+                conn.peer,
                 &self.tls,
                 &self.fallbacks,
                 &conn.ctx,
@@ -265,9 +287,9 @@ impl TcpHandler for TrojanTcpHandler {
                 "Trojan 认证失败",
                 async |recording| {
                     if self.fallbacks.is_empty() {
-                        trojan::handshake_prepared(recording, &self.users).await
+                        trojan::handshake_prepared(recording, &users).await
                     } else {
-                        trojan::read_request_prepared(recording, &self.users).await
+                        trojan::read_request_prepared(recording, &users).await
                     }
                 },
             )
@@ -281,6 +303,7 @@ impl TcpHandler for TrojanTcpHandler {
                 crate::fallback::TlsAuthOutcome::Fallback => return Ok(()),
             };
             drop(handshake);
+            drop(users);
             match request.command {
                 Command::Connect => {
                     serve_trojan_connect_tls(stream, &self.tag, conn.ctx, &request).await
@@ -319,10 +342,17 @@ impl TcpHandler for TrojanRealityTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
+            let users = conn
+                .ctx
+                .auth
+                .snapshot()
+                .trojan(&self.tag)
+                .cloned()
+                .unwrap_or_else(|| self.users.clone());
             serve_trojan_reality(
                 stream,
                 &self.tag,
-                &self.users,
+                &users,
                 self.reality.clone(),
                 conn.ctx,
                 conn.handshake,

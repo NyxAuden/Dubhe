@@ -81,8 +81,12 @@ fn relay_credential(bytes: usize) -> String {
 pub(crate) const NW3_RELAY_PREFIX: &str = "__nw3_relay:";
 
 pub(crate) use accept::{ACCEPT_BACKOFF, recoverable_accept_error};
+pub(crate) fn bind_api_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    listener::bind_tcp_listener(address, false)
+}
 mod inbounds;
 mod listener;
+mod proxy_protocol;
 mod reload;
 mod serve;
 mod services;
@@ -170,17 +174,86 @@ pub struct Server {
     /// 配置应用状态；只由 CLI 重载协调器写入。库调用者默认 `None`，
     /// 此时 `/status` 返回 `503 apply_status_unavailable`，不给假版本号。
     apply: Option<Arc<crate::apply::ApplyState>>,
+    /// 监听任务全部 spawn 且 `apply.commit_pending()` 执行完毕后的事件驱动就绪通知。
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// 仅影响监听器生命周期的配置子集；用于判断能否热替换 `Context`。
+///
+/// 多用户协议的 `users` 列表允许零停机热更新（删人与轮换凭据会立即断开对应会话），
+/// 因此在构造结构指纹前将其归一化；但在匿名/单密钥与多用户模式之间切换时仍保留
+/// 模式标记以走完整重建，避免权限边界漂移。
 fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
-    serde_json::to_value((
-        &config.inbounds,
-        &config.limits,
-        &config.api,
-        &config.services,
-    ))
-    .ok()
+    let mut normalized: Vec<serde_json::Value> = Vec::with_capacity(config.inbounds.len());
+    for inbound in &config.inbounds {
+        let mut clone = inbound.clone();
+        let mode_flag: Option<bool> = match &mut clone.spec {
+            InboundSpec::Socks5(s) => {
+                let has_users = !s.users.is_empty();
+                s.users.clear();
+                Some(has_users)
+            }
+            InboundSpec::Http(h) => {
+                let has_users = !h.users.is_empty();
+                h.users.clear();
+                Some(has_users)
+            }
+            InboundSpec::Mixed(m) => {
+                let has_users = !m.users.is_empty();
+                m.users.clear();
+                Some(has_users)
+            }
+            InboundSpec::Vless(v) => {
+                // 若有用户带有 reverse.tag，保留其标记集合以便反向隧道变化时走重建。
+                let has_reverse = v.users.iter().any(|u| u.reverse_tag().is_some());
+                v.users.clear();
+                Some(has_reverse)
+            }
+            InboundSpec::Trojan(t) => {
+                t.users.clear();
+                None
+            }
+            InboundSpec::Vmess(vm) => {
+                vm.users.clear();
+                None
+            }
+            InboundSpec::Shadowsocks(ss) => {
+                let has_users = ss.users.is_some();
+                if let Some(users) = &mut ss.users {
+                    users.clear();
+                }
+                Some(has_users)
+            }
+            InboundSpec::Snell(s) => {
+                let has_users = !s.users.is_empty();
+                s.users.clear();
+                Some(has_users)
+            }
+            InboundSpec::Hysteria2(h) => {
+                h.users.clear();
+                None
+            }
+            InboundSpec::Tuic(t) => {
+                t.users.clear();
+                None
+            }
+            InboundSpec::AnyTls(a) => {
+                a.users.clear();
+                None
+            }
+            InboundSpec::Naive(n) => {
+                n.users.clear();
+                None
+            }
+            InboundSpec::ShadowTls(s) => {
+                s.users.clear();
+                None
+            }
+            InboundSpec::DokodemoDoor(_) | InboundSpec::Wireguard(_) | InboundSpec::Nw3(_) => None,
+        };
+        normalized.push(serde_json::to_value((&clone, mode_flag)).ok()?);
+    }
+    serde_json::to_value((normalized, &config.limits, &config.api, &config.services)).ok()
 }
 
 impl Server {
@@ -210,6 +283,16 @@ impl Server {
     pub fn with_apply_state(mut self, apply: Arc<crate::apply::ApplyState>) -> Self {
         self.apply = Some(apply);
         self
+    }
+
+    /// 注册一次性就绪通知：在所有监听任务已启动且 `apply.commit_pending()` 完成后触发。
+    pub fn with_ready_signal(mut self, ready: tokio::sync::oneshot::Sender<()>) -> Self {
+        self.ready = Some(ready);
+        self
+    }
+
+    pub(crate) fn connections(&self) -> Arc<crate::connections::Registry> {
+        self.context.connections.clone()
     }
 
     #[cfg(test)]
@@ -286,6 +369,9 @@ impl Server {
         if let Some(apply) = &self.apply {
             apply.commit_pending();
         }
+        if let Some(ready) = self.ready {
+            let _ = ready.send(());
+        }
         let mut tick =
             tokio::time::interval(Duration::from_millis(self.context.limits.stats_interval_ms));
         let mut failure = None;
@@ -352,6 +438,7 @@ impl Server {
         // 反向 Portal 的载体任务不依赖出站池：单独唤醒它们，否则 Bridge
         // 仍在线时读任务会一直等下一帧，停机挂在这里。
         self.context.shutdown.cancel();
+        self.context.user_sessions.cancel_all();
         // 父任务取消会触发 UDP JoinSet 析构；等待追踪器确认子任务真正释放资源。
         self.context.children.close();
         self.context.children.wait().await;
