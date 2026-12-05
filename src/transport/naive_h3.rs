@@ -36,6 +36,7 @@ pub(crate) async fn serve(
     tls: Arc<rustls::ServerConfig>,
     config: Arc<Inbound>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     slots: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -82,14 +83,14 @@ pub(crate) async fn serve(
                 let Ok(handshake)=handshakes.clone().try_acquire_owned() else {ctx.stats.reject();incoming.refuse();continue};
                 // 只共享 `Arc<Inbound>`：此前每个连接都 `users.clone()` 深复制
                 // 全部账户，成本按「连接数 × 账户数」增长。
-                let (ctx,config,streams)=(ctx.clone(),config.clone(),streams.clone());
+                let (ctx,shared,config,streams)=(shared.snapshot_or(&ctx),shared.clone(),config.clone(),streams.clone());
                 let (stop,force)=(stop.clone(),force.clone());
                 let children=ctx.children.clone();
                 connections.spawn(children.track_future(async move {
                     let _slot=slot;let _gauge=ctx.stats.enter(Gauge::Connection);
                     let wait=Duration::from_millis(ctx.limits.handshake_timeout_ms);
                     let Ok(Ok(connection))=timeout(wait,incoming).await else {return};
-                    if let Err(error)=serve_connection(connection,&config,ctx,crate::admission::HandshakePermits::new(handshake, None),streams,stop,force).await {
+                    if let Err(error)=serve_connection(connection,&config,ctx,shared,crate::admission::HandshakePermits::new(handshake, None),streams,stop,force).await {
                         tracing::debug!(?error,"Naive H3连接结束");
                     }
                 }));
@@ -118,6 +119,7 @@ async fn serve_connection(
     connection: quinn::Connection,
     config: &Arc<Inbound>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     handshake: crate::admission::HandshakePermits,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
@@ -161,7 +163,7 @@ async fn serve_connection(
                 // 每个请求此前都 `users.to_vec()`，且发生在 `resolve_request()`
                 // 读取请求头**之前**：未认证请求即可按「账户数 × 并发请求数」
                 // 触发深复制。改为共享同一个 `Arc<Inbound>`。
-                let (config,ctx)=(config.clone(),ctx.clone());
+                let (config,ctx)=(config.clone(),shared.snapshot_or(&ctx));
                 let writers=writers.clone();let force=force.clone();let children=ctx.children.clone();
                 tasks.spawn(children.track_future(async move{
                     let _local=local_slot;

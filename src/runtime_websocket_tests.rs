@@ -30,7 +30,7 @@ impl Certificate {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), certificate.cert.pem()).unwrap();
         let key = dir.path().join("key.pem");
-        std::fs::write(&key, certificate.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

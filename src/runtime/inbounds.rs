@@ -201,10 +201,6 @@ impl InboundInstance for WireguardInbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(async move {
             let initial = self.server.stats();
@@ -281,16 +277,13 @@ impl InboundInstance for Hysteria2Inbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::hysteria2::serve(
             self.socket,
             self.tls,
             self.options,
             runtime.context,
+            runtime.shared,
             runtime.stop,
             runtime.force,
         ))
@@ -315,15 +308,12 @@ impl InboundInstance for TuicInbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::tuic::serve(
             self.socket,
             self.prepared,
             runtime.context,
+            runtime.shared,
             runtime.stop,
             runtime.force,
         ))
@@ -384,10 +374,6 @@ impl InboundInstance for XhttpH3Inbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::xhttp::serve_quic(
             self.socket,
@@ -395,6 +381,7 @@ impl InboundInstance for XhttpH3Inbound {
             self.config,
             self.vmess,
             runtime.context,
+            runtime.shared,
             self.pool,
             runtime.stop,
             runtime.force,
@@ -453,10 +440,6 @@ impl InboundInstance for V2rayQuicInbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::v2ray_quic::serve(
             self.socket,
@@ -464,6 +447,7 @@ impl InboundInstance for V2rayQuicInbound {
             self.config,
             self.vmess,
             runtime.context,
+            runtime.shared,
             runtime.stop,
             runtime.force,
         ))
@@ -491,10 +475,6 @@ impl InboundInstance for KcpInbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::kcp::serve(
             self.socket,
@@ -503,6 +483,7 @@ impl InboundInstance for KcpInbound {
             self.config,
             self.vmess,
             runtime.context,
+            runtime.shared,
             runtime.stop,
             runtime.force,
         ))
@@ -529,16 +510,13 @@ impl InboundInstance for NaiveH3Inbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(crate::transport::naive_h3::serve(
             self.socket,
             self.tls,
             self.config,
             runtime.context,
+            runtime.shared,
             runtime.slots,
             self.handshakes,
             runtime.grpc_slots,
@@ -566,15 +544,12 @@ impl InboundInstance for ShadowsocksUdpInbound {
         Some(self.address)
     }
 
-    fn blocks_hot_reload(&self) -> bool {
-        true
-    }
-
     fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
         Box::pin(udp::shadowsocks::serve(
             self.socket,
             self.prepared,
             runtime.context,
+            runtime.shared,
             self.tag,
             runtime.stop,
             runtime.force,
@@ -1246,24 +1221,35 @@ impl TcpHandler for VlessTcpHandler {
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let has_vision = self.users.has_vision();
             let Some(acceptor) = &self.tls else {
-                let stream: Box<dyn tls::Io> = match &self.vless_encryption {
-                    Some(decryption) => Box::new(
+                if let Some(decryption) = &self.vless_encryption {
+                    let stream: Box<dyn tls::Io> = Box::new(
                         timeout(deadline, decryption.accept(stream))
                             .await
                             .map_err(|_| {
                                 io::Error::new(io::ErrorKind::TimedOut, "VLESS Encryption 握手超时")
                             })??,
-                    ),
-                    None => Box::new(stream),
-                };
-                return vless_accept(
-                    stream,
-                    &self.tag,
-                    &self.users,
-                    self.xudp,
-                    conn.ctx,
+                    );
+                    return vless_accept(
+                        stream,
+                        &self.tag,
+                        &self.users,
+                        self.xudp,
+                        conn.ctx,
+                        deadline,
+                        conn.handshake,
+                    )
+                    .await;
+                }
+                let mut stream = stream;
+                let request = timeout(
                     deadline,
-                    conn.handshake,
+                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
+                drop(conn.handshake);
+                return serve_plain_vless_tcp(
+                    stream, request, &self.tag, conn.ctx, deadline, self.xudp,
                 )
                 .await;
             };
@@ -1316,24 +1302,24 @@ impl TcpHandler for VlessTcpHandler {
                 .await;
             }
             if self.fallbacks.is_empty() && self.vless_encryption.is_none() {
-                let tls_stream = timeout(deadline, acceptor.accept(stream))
+                let mut tls_stream = timeout(deadline, acceptor.accept_tcp(stream))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
-                let stream: Box<dyn tls::Io> = Box::new(tls_stream);
-                return vless_accept(
-                    stream,
-                    &self.tag,
-                    &self.users,
-                    self.xudp,
-                    conn.ctx,
+                let request = timeout(
                     deadline,
-                    conn.handshake,
+                    vless::handshake_with_xudp_prepared(&mut tls_stream, &self.users, self.xudp),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
+                drop(conn.handshake);
+                return serve_plain_vless_tls(
+                    tls_stream, request, &self.tag, conn.ctx, deadline, self.xudp,
                 )
                 .await;
             }
             let peer = stream.peer_addr()?;
             let local = stream.local_addr()?;
-            let tls_stream = timeout(deadline, acceptor.accept(stream))
+            let tls_stream = timeout(deadline, acceptor.accept_tcp(stream))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
             if let Some(decryption) = &self.vless_encryption {
@@ -1354,10 +1340,8 @@ impl TcpHandler for VlessTcpHandler {
                 )
                 .await;
             }
-            let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
+            let sni = tls_stream.server_name().map(str::to_owned);
             let alpn = tls_stream
-                .get_ref()
-                .1
                 .alpn_protocol()
                 .map(<[u8]>::to_vec)
                 .and_then(|value| String::from_utf8(value).ok());
@@ -1373,8 +1357,15 @@ impl TcpHandler for VlessTcpHandler {
             match attempt {
                 Ok(Ok(request)) => {
                     drop(conn.handshake);
-                    serve_plain_vless(stream, request, &self.tag, conn.ctx, deadline, self.xudp)
-                        .await
+                    serve_plain_vless_tls(
+                        stream.into_inner(),
+                        request,
+                        &self.tag,
+                        conn.ctx,
+                        deadline,
+                        self.xudp,
+                    )
+                    .await
                 }
                 Ok(Err(error)) if self.fallbacks.is_empty() => Err(error),
                 Err(_) if self.fallbacks.is_empty() => {

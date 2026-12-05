@@ -123,9 +123,10 @@ libc = "0.2"
 [dev-dependencies]
 aes = "0.9"
 prost = { workspace = true }
-rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = { workspace = true }
-yasna = "=0.5.2"
+tokio = { version = "1", features = ["test-util"] }
+yasna = "=0.6.0"
 
 # 按 feature 门控的集成测试：保证默认全量及 `--no-default-features --features ...`
 # 定制裁剪构建下 `cargo test --all-targets` 与 `cargo clippy --all-targets` 均能直接通过。
@@ -467,7 +468,7 @@ h2 = { version = "=0.4.20", default-features = false }
 h3 = { version = "=0.0.8", default-features = false }
 h3-quinn = { version = "=0.0.10", default-features = false, features = ["datagram"] }
 ipnet = { version = "2", features = ["serde"] }
-rcgen = { version = "=0.13.2", default-features = false }
+rcgen = { version = "=0.14.10", default-features = false }
 # 已在 env_filter 的依赖树内；直接命名用于路由 domain_regex。
 # unicode-perl 是必需的：真实 geosite.dat 里有 `\d` 这类 Perl 字符类
 # （例如 ^cdn\d-epicgames-\d+\.file\.myqcloud\.com$），缺了它整条规则会被拒。
@@ -482,7 +483,7 @@ shadowsocks = { version = "=1.25.0", default-features = false, features = ["aead
 subtle = "2"
 socket2 = "0.6"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
@@ -492,7 +493,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 url = "2"
 x509-parser = { version = "=0.18.1", default-features = false }
-yasna = "=0.5.2"
+yasna = "=0.6.0"
 
 [profile.release]
 # 全仓无 `catch_unwind`，启用 `panic = "abort"` 直接消除 ~3.4 MiB `.eh_frame`/`.gcc_except_table`

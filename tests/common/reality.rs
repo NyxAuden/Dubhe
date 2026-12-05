@@ -1249,15 +1249,17 @@ mod self_tests {
         public: Vec<u8>,
         signature: Vec<u8>,
     }
-    impl rcgen::RemoteKeyPair for HmacCertificate {
-        fn public_key(&self) -> &[u8] {
+    impl rcgen::PublicKeyData for HmacCertificate {
+        fn der_bytes(&self) -> &[u8] {
             &self.public
-        }
-        fn sign(&self, _msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-            Ok(self.signature.clone())
         }
         fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
             &rcgen::PKCS_ED25519
+        }
+    }
+    impl rcgen::SigningKey for HmacCertificate {
+        fn sign(&self, _msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+            Ok(self.signature.clone())
         }
     }
     fn test_certificate(
@@ -1271,13 +1273,12 @@ mod self_tests {
     ) {
         let real_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let mac_key = hmac::Key::new(hmac::HMAC_SHA512, key);
-        let remote = rcgen::KeyPair::from_remote(Box::new(HmacCertificate {
+        let remote = HmacCertificate {
             public: real_key.public_key_raw().to_vec(),
             signature: hmac::sign(&mac_key, real_key.public_key_raw())
                 .as_ref()
                 .to_vec(),
-        }))
-        .unwrap();
+        };
         let mut params = rcgen::CertificateParams::default();
         if mldsa {
             let signer =

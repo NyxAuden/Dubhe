@@ -8,6 +8,7 @@ use super::*;
 /// 上游中继，不在 WireGuard 入口创建绕过路由的直连旁路。
 pub(super) struct WireguardRouteDialer {
     pub(super) context: Arc<Context>,
+    pub(super) shared: Arc<crate::forward::SharedContext>,
     pub(super) inbound: String,
 }
 
@@ -31,7 +32,7 @@ impl crate::transport::wireguard_server::OutboundDialer for WireguardRouteDialer
                 + '_,
         >,
     > {
-        let context = self.context.clone();
+        let context = self.shared.snapshot_or(&self.context);
         let inbound = self.inbound.clone();
         Box::pin(async move {
             let upstream = context.connect(&inbound, &Target::from(target)).await?;
@@ -49,7 +50,7 @@ impl crate::transport::wireguard_server::OutboundDialer for WireguardRouteDialer
                 + '_,
         >,
     > {
-        let context = self.context.clone();
+        let context = self.shared.snapshot_or(&self.context);
         let inbound = self.inbound.clone();
         Box::pin(async move {
             let relay = crate::udp::RoutedUdp::new(context, inbound, Target::from(target)).await?;

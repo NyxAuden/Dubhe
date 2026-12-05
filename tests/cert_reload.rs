@@ -83,7 +83,7 @@ async fn certificate_rotation_keeps_existing_connections() {
     let rotated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     std::fs::write(cert.dir.path().join("cert.pem"), rotated.cert.pem()).unwrap();
     let key = cert.dir.path().join("key.pem");
-    std::fs::write(&key, rotated.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key, rotated.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

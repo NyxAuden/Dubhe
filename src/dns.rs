@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -96,13 +96,31 @@ const DEFAULT_OPTIMISTIC_TIMEOUT: Duration = Duration::from_secs(3600);
 struct CacheEntry {
     expires: Instant,
     stale_until: Instant,
-    addresses: Vec<IpAddr>,
+    addresses: Arc<[IpAddr]>,
 }
 
 enum CacheLookup {
-    Fresh(Vec<IpAddr>),
-    Stale(Vec<IpAddr>),
+    Fresh(Arc<[IpAddr]>),
+    Stale(Arc<[IpAddr]>),
     Miss,
+}
+
+type SharedLookupResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
+type SingleflightRx = tokio::sync::watch::Receiver<Option<SharedLookupResult>>;
+type SingleflightMap = HashMap<(usize, String), SingleflightRx>;
+
+struct SingleflightGuard {
+    map: Arc<Mutex<SingleflightMap>>,
+    entry: (usize, String),
+}
+
+impl Drop for SingleflightGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.entry);
+    }
 }
 
 struct InFlightGuard {
@@ -126,18 +144,15 @@ struct Rule {
 }
 
 struct DomainMatcher {
-    domains: Vec<String>,
-    suffixes: Vec<String>,
+    domains: HashSet<String>,
+    suffixes: crate::route::SuffixTrie,
     keywords: Vec<String>,
 }
 
 impl DomainMatcher {
     fn matches(&self, domain: &str) -> bool {
-        self.domains.iter().any(|item| item == domain)
-            || self
-                .suffixes
-                .iter()
-                .any(|suffix| crate::route::matches_domain_suffix(domain, suffix))
+        self.domains.contains(domain)
+            || self.suffixes.matches(domain)
             || self
                 .keywords
                 .iter()
@@ -152,8 +167,10 @@ pub struct Dns {
     backend: Backend,
     rules: Arc<Vec<Rule>>,
     hosts: Arc<HashMap<String, Vec<IpAddr>>>,
-    /// 键按后端分组嵌套，命中缓存时借用 `&str` 零分配查找。
-    cache: Arc<Mutex<HashMap<usize, HashMap<String, CacheEntry>>>>,
+    /// 键按后端分组嵌套，读锁并发零拷贝返回 `Arc<[IpAddr]>`。
+    cache: Arc<RwLock<HashMap<usize, HashMap<String, CacheEntry>>>>,
+    /// 前台冷缓存未命中 Singleflight 合并表：同一 `(group, key)` 仅发一次上游查询。
+    fg_in_flight: Arc<Mutex<SingleflightMap>>,
     /// 乐观缓存后台刷新去重表：同一 `(group, key)` 最多并发一次后台刷新。
     in_flight: Arc<Mutex<HashSet<(usize, String)>>>,
     optimistic_timeout: Option<Duration>,
@@ -297,6 +314,10 @@ impl Dns {
         let mut rules = Vec::with_capacity(config.rules.len());
         for rule in &config.rules {
             let endpoints = crate::config::parse_dns_servers(&rule.servers, "dns.rules[].servers")?;
+            let mut suffixes = crate::route::SuffixTrie::default();
+            for suffix in &rule.domain_suffix {
+                suffixes.insert_suffix(&normalize_domain(suffix));
+            }
             rules.push(Rule {
                 matcher: DomainMatcher {
                     domains: rule
@@ -304,11 +325,7 @@ impl Dns {
                         .iter()
                         .map(|domain| normalize_domain(domain))
                         .collect(),
-                    suffixes: rule
-                        .domain_suffix
-                        .iter()
-                        .map(|suffix| normalize_domain(suffix))
-                        .collect(),
+                    suffixes,
                     keywords: rule
                         .domain_keyword
                         .iter()
@@ -340,7 +357,8 @@ impl Dns {
             backend,
             rules: Arc::new(rules),
             hosts: Arc::new(hosts),
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            fg_in_flight: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             optimistic_timeout,
             permits: Arc::new(Semaphore::new(max_queries)),
@@ -353,7 +371,8 @@ impl Dns {
             backend: Backend::Hickory(resolver),
             rules: Arc::new(Vec::new()),
             hosts: Arc::new(HashMap::new()),
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            fg_in_flight: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             optimistic_timeout: None,
             permits: Arc::new(Semaphore::new(max_queries)),
@@ -387,8 +406,8 @@ impl Dns {
         let response = timeout(self.deadline, self.lookup(domain.as_str()))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 超时"))??;
-        let mut addresses = Vec::new();
-        for ip in response {
+        let mut addresses = Vec::with_capacity(response.len());
+        for &ip in response.iter() {
             let addr = SocketAddr::new(ip, target.port);
             if !addresses.contains(&addr) {
                 addresses.push(addr);
@@ -409,7 +428,7 @@ impl Dns {
         (0, &self.backend)
     }
 
-    async fn lookup(&self, domain: &str) -> io::Result<Vec<IpAddr>> {
+    async fn lookup(&self, domain: &str) -> io::Result<Arc<[IpAddr]>> {
         let key = normalize_domain(domain);
         let (group, backend) = self.backend_for(&key);
         let use_cache =
@@ -424,11 +443,54 @@ impl Dns {
                 CacheLookup::Miss => {}
             }
         }
-        let (addresses, ttl) = Self::query_backend(backend, domain).await?;
-        if use_cache {
-            self.cache_put(group, key, &addresses, ttl);
+        // 前台 Singleflight：同一 `(group, key)` 的并发冷缓存未命中合并为单次上游查询；
+        // 若 leader 因超时或取消提前退出，等待方自动回落发起独立查询，绝不死等。
+        loop {
+            let role = {
+                let mut map = self
+                    .fg_in_flight
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let entry_key = (group, key.clone());
+                if let Some(rx) = map.get(&entry_key) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    map.insert(entry_key, rx);
+                    Ok(tx)
+                }
+            };
+            match role {
+                Ok(tx) => {
+                    let _guard = SingleflightGuard {
+                        map: self.fg_in_flight.clone(),
+                        entry: (group, key.clone()),
+                    };
+                    match Self::query_backend(backend, domain).await {
+                        Ok((addresses, ttl)) => {
+                            let shared: Arc<[IpAddr]> = Arc::from(addresses);
+                            if use_cache {
+                                self.cache_put(group, key, &shared, ttl);
+                            }
+                            let _ = tx.send(Some(Ok(shared.clone())));
+                            return Ok(shared);
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Some(Err((error.kind(), error.to_string()))));
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(mut rx) => {
+                    if rx.wait_for(Option::is_some).await.is_ok()
+                        && let Some(result) = rx.borrow().clone()
+                    {
+                        return result.map_err(|(kind, msg)| io::Error::new(kind, msg));
+                    }
+                    // leader 取消或异常退出：重试并重新竞选 leader。
+                }
+            }
         }
-        Ok(addresses)
     }
 
     fn spawn_optimistic_refresh(&self, group: usize, key: String, domain: &str, backend: Backend) {
@@ -456,7 +518,8 @@ impl Dns {
                 timeout(dns.deadline, Self::query_backend(&backend, &domain)).await
                 && !addresses.is_empty()
             {
-                dns.cache_put(group, key, &addresses, ttl);
+                let shared: Arc<[IpAddr]> = Arc::from(addresses);
+                dns.cache_put(group, key, &shared, ttl);
             }
         });
     }
@@ -497,25 +560,39 @@ impl Dns {
     }
 
     fn cache_get(&self, group: usize, key: &str) -> CacheLookup {
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(bucket) = cache.get_mut(&group) else {
-            return CacheLookup::Miss;
+        let expired_hit = {
+            let cache = self.cache.read().unwrap_or_else(|error| error.into_inner());
+            let Some(bucket) = cache.get(&group) else {
+                return CacheLookup::Miss;
+            };
+            let Some(entry) = bucket.get(key) else {
+                return CacheLookup::Miss;
+            };
+            let now = Instant::now();
+            if now < entry.expires {
+                return CacheLookup::Fresh(Arc::clone(&entry.addresses));
+            }
+            if now < entry.stale_until {
+                return CacheLookup::Stale(Arc::clone(&entry.addresses));
+            }
+            true
         };
-        let Some(entry) = bucket.get(key) else {
-            return CacheLookup::Miss;
-        };
-        let now = Instant::now();
-        if now < entry.expires {
-            return CacheLookup::Fresh(entry.addresses.clone());
+        if expired_hit {
+            let mut cache = self
+                .cache
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(bucket) = cache.get_mut(&group) {
+                let now = Instant::now();
+                if bucket.get(key).is_some_and(|e| e.stale_until <= now) {
+                    bucket.remove(key);
+                }
+            }
         }
-        if now < entry.stale_until {
-            return CacheLookup::Stale(entry.addresses.clone());
-        }
-        bucket.remove(key);
         CacheLookup::Miss
     }
 
-    fn cache_put(&self, group: usize, key: String, addresses: &[IpAddr], ttl: u32) {
+    fn cache_put(&self, group: usize, key: String, addresses: &Arc<[IpAddr]>, ttl: u32) {
         if addresses.is_empty() {
             return;
         }
@@ -526,7 +603,10 @@ impl Dns {
             Some(grace) => expires + grace,
             None => expires,
         };
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         let total: usize = cache.values().map(HashMap::len).sum();
         if total >= CACHE_ENTRIES {
             for bucket in cache.values_mut() {
@@ -549,7 +629,7 @@ impl Dns {
             CacheEntry {
                 expires,
                 stale_until,
-                addresses: addresses.to_vec(),
+                addresses: Arc::clone(addresses),
             },
         );
     }
@@ -971,12 +1051,12 @@ mod tests {
 
         // 注入一条 TTL 已过期但仍在宽限窗口内的旧缓存条目。
         let now = Instant::now();
-        dns.cache.lock().unwrap().entry(0).or_default().insert(
+        dns.cache.write().unwrap().entry(0).or_default().insert(
             "opt.example".to_owned(),
             CacheEntry {
                 expires: now - Duration::from_secs(5),
                 stale_until: now + Duration::from_secs(60),
-                addresses: vec![stale_ip],
+                addresses: Arc::from([stale_ip]),
             },
         );
 
@@ -1015,12 +1095,12 @@ mod tests {
 
         // 超过 stale_until 后必须视为 miss 并前台同步解析。
         let expired = Instant::now() - Duration::from_secs(1);
-        dns.cache.lock().unwrap().entry(0).or_default().insert(
+        dns.cache.write().unwrap().entry(0).or_default().insert(
             "expired.example".to_owned(),
             CacheEntry {
                 expires: expired - Duration::from_secs(10),
                 stale_until: expired,
-                addresses: vec![stale_ip],
+                addresses: Arc::from([stale_ip]),
             },
         );
         let expired_target = Target {
@@ -1030,6 +1110,39 @@ mod tests {
         let resolved = dns.resolve(&expired_target).await.unwrap();
         assert_eq!(resolved, vec![SocketAddr::new(IpAddr::V4(fresh_ip), 80)]);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foreground_singleflight_coalesces_concurrent_cold_misses() {
+        let answer_ip = Ipv4Addr::new(198, 51, 100, 77);
+        let (upstream_addr, query_count, server) =
+            spawn_mock_dns(answer_ip, Duration::from_millis(60)).await;
+
+        let mut opts = default_options();
+        opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+        opts.use_hosts_file = ResolveHosts::Never;
+        let resolver = udp_resolver(upstream_addr, opts).unwrap();
+        let dns = Dns::new(resolver, 16, Duration::from_secs(2));
+        let target = Target {
+            host: Host::Domain("sf.example".into()),
+            port: 443,
+        };
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dns = dns.clone();
+            let target = target.clone();
+            handles.push(tokio::spawn(async move { dns.resolve(&target).await }));
+        }
+        for handle in handles {
+            let addrs = handle.await.unwrap().unwrap();
+            assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(answer_ip), 443)]);
+        }
+        assert_eq!(
+            query_count.load(Ordering::SeqCst),
+            1,
+            "8 个并发冷缓存查询必须由 Singleflight 合并为 1 次上游查询"
+        );
         server.abort();
     }
 }

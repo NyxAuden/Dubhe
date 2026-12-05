@@ -249,6 +249,7 @@ pub(crate) async fn serve(
     tls: Arc<rustls::ServerConfig>,
     options: Options,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -320,7 +321,8 @@ pub(crate) async fn serve(
                     }
                 };
                 let connection_options = options.clone();
-                let connection_ctx = ctx.clone();
+                let connection_ctx = shared.snapshot_or(&ctx);
+                let connection_shared = shared.clone();
                 let connection_stop = stop.clone();
                 let connection_force = force.clone();
                 let connection_masq = masquerade_permits.clone();
@@ -333,6 +335,7 @@ pub(crate) async fn serve(
                         control,
                         connection_options,
                         connection_ctx,
+                        connection_shared,
                         connection_masq,
                         connection_stop,
                         connection_force,
@@ -435,6 +438,7 @@ async fn handle_connection(
     control: Arc<BrutalControl>,
     options: Arc<Options>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     masquerade_permits: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -461,7 +465,7 @@ async fn handle_connection(
     {
         Ok(Ok(AuthOutcome::Authenticated(h3, user_index))) => {
             let user = options.user_names.get(user_index).cloned();
-            let result = run_connection(&connection, options, ctx, stop, force, user).await;
+            let result = run_connection(&connection, options, ctx, shared, stop, force, user).await;
             // `h3::server::Connection` 在 Drop 时关闭整个 QUIC 连接，因此必须
             // 保留到代理会话结束；提前丢弃会让认证成功的连接立即被关闭。
             drop(h3);
@@ -589,6 +593,7 @@ async fn run_connection(
     connection: &Connection,
     options: Arc<Options>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
     user: Option<String>,
@@ -599,12 +604,21 @@ async fn run_connection(
         let udp_connection = connection.clone();
         let udp_options = options.clone();
         let udp_ctx = ctx.clone();
+        let udp_shared = shared.clone();
         let udp_traffic = user
             .as_ref()
             .map(|name| ctx.stats.user_counter(&options.tag, name));
         let udp_user = user.clone();
         tasks.spawn(async move {
-            udp_loop(udp_connection, udp_options, udp_ctx, udp_traffic, udp_user).await;
+            udp_loop(
+                udp_connection,
+                udp_options,
+                udp_ctx,
+                udp_shared,
+                udp_traffic,
+                udp_user,
+            )
+            .await;
         });
     }
     let streams = Arc::new(Semaphore::new(options.max_streams));
@@ -632,7 +646,7 @@ async fn run_connection(
                     continue;
                 };
                 let tag = options.tag.clone();
-                let stream_ctx = ctx.clone();
+                let stream_ctx = shared.snapshot_or(&ctx);
                 let stream_user = user.clone();
                 let tracker = ctx.children.clone();
                 tasks.spawn(tracker.track_future(async move {
@@ -745,6 +759,7 @@ async fn udp_loop(
     connection: Connection,
     options: Arc<Options>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     traffic: Option<Arc<crate::telemetry::UserCounters>>,
     // 已认证用户名；准入要按账户判定，而 `traffic` 只是计数器。
     user: Option<String>,
@@ -783,12 +798,13 @@ async fn udp_loop(
                 continue;
             }
         };
+        let current_ctx = shared.snapshot_or(&ctx);
         dispatch_packet(
             &sessions,
             user.as_deref(),
             &mut tasks,
             &connection,
-            &ctx,
+            &current_ctx,
             &options,
             &traffic,
             message.session_id,

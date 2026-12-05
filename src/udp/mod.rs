@@ -103,47 +103,148 @@ type ReaderParams = (
     Arc<Context>,
 );
 
+/// 可复用的 UDP 接收 slab（基于 `bytes::BytesMut`）：
+/// - `recv_buf` 直接写入未初始化的 `spare_capacity_mut`，避免 `vec![0; 65536]` 零填充；
+/// - 正常节奏下上一包 `Bytes` 在下一包前已释放，`BytesMut::reserve` 原位回收整块 slab，
+///   实现零堆分配 / 零拷贝；
+/// - 高突发积压时，同一块 slab 连续切分多包零拷贝 `Bytes` 共享底层引用计数；
+/// - 超限/超预算/畸形包调用 `discard()` 原位回卷，零分配复用同一段缓冲。
+pub(crate) struct UdpRecvSlab {
+    buf: bytes::BytesMut,
+    min_spare: usize,
+    slab_cap: usize,
+}
+
+impl UdpRecvSlab {
+    pub(crate) fn new(max_datagram: usize) -> Self {
+        let min_spare = max_datagram.clamp(2048, 65536);
+        let slab_cap = min_spare
+            .saturating_add(16 * 1024)
+            .clamp(64 * 1024, 128 * 1024);
+        Self {
+            buf: bytes::BytesMut::with_capacity(slab_cap),
+            min_spare,
+            slab_cap,
+        }
+    }
+
+    #[cfg(feature = "shadowsocks")]
+    pub(crate) fn shared(max_datagram: usize) -> Self {
+        let min_spare = max_datagram.clamp(2048, 65536);
+        let slab_cap = min_spare.saturating_mul(2).clamp(128 * 1024, 128 * 1024);
+        Self {
+            buf: bytes::BytesMut::with_capacity(slab_cap),
+            min_spare,
+            slab_cap,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_spare(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() < self.min_spare + 16 {
+            self.buf.reserve(self.slab_cap);
+        }
+        // 将接收起点按 16 字节对齐，利于 AES-NI / NEON / SIMD 就地加解密。
+        let misalign = (self.buf.as_ptr() as usize) & 15;
+        if misalign != 0 {
+            let pad = 16 - misalign;
+            if self.buf.capacity() >= pad + self.min_spare {
+                use bytes::BufMut;
+                self.buf.put_bytes(0, pad);
+                let _ = self.buf.split();
+            }
+        }
+    }
+
+    pub(crate) async fn recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        self.ensure_spare();
+        socket.recv_buf(&mut self.buf).await
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline]
+    pub(crate) fn discard(&mut self) {
+        self.buf.clear();
+    }
+
+    #[inline]
+    pub(crate) fn take_bytes(&mut self) -> bytes::Bytes {
+        self.buf.split().freeze()
+    }
+
+    #[inline]
+    pub(crate) fn take_bytes_after(&mut self, prefix_len: usize) -> bytes::Bytes {
+        let mut frame = self.buf.split().freeze();
+        frame.split_off(prefix_len)
+    }
+
+    #[cfg(feature = "shadowsocks")]
+    #[inline]
+    pub(crate) fn take_mut(&mut self) -> bytes::BytesMut {
+        self.buf.split()
+    }
+
+    #[cfg(feature = "shadowsocks")]
+    #[inline]
+    pub(crate) fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        self.buf.spare_capacity_mut()
+    }
+
+    #[cfg(feature = "shadowsocks")]
+    #[inline]
+    pub(crate) unsafe fn advance_mut(&mut self, count: usize) {
+        use bytes::BufMut;
+        unsafe { self.buf.advance_mut(count) };
+    }
+}
+
 struct Packet {
     target: Target,
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     _budget: OwnedSemaphorePermit,
     session: Option<(u16, u64)>,
     native: Option<(SocketAddr, u64)>,
 }
 impl Packet {
+    fn with_permit(target: Target, payload: bytes::Bytes, budget: OwnedSemaphorePermit) -> Self {
+        Self {
+            target,
+            payload,
+            _budget: budget,
+            session: None,
+            native: None,
+        }
+    }
+
     /// 从切片构造：**先拿字节额度，再复制**。
     ///
-    /// 热路径（UDP 读循环）每包都会走到这里。此前先 `to_vec()` 再检查预算，
-    /// 预算不足时这次复制完全是浪费——高包率下等于给被丢弃的流量白付一次
-    /// 内存分配与拷贝。
+    /// 预算不足时绝不做任何堆分配或拷贝。
     fn reserve_slice(ctx: &Context, target: Target, payload: &[u8]) -> Option<Self> {
         let permit = ctx
             .udp_bytes
             .clone()
             .try_acquire_many_owned(u32::try_from(payload.len().max(1)).ok()?)
             .ok()?;
-        Some(Self {
+        Some(Self::with_permit(
             target,
-            payload: payload.to_vec(),
-            _budget: permit,
-            session: None,
-            native: None,
-        })
+            bytes::Bytes::copy_from_slice(payload),
+            permit,
+        ))
     }
 
-    fn reserve(ctx: &Context, target: Target, payload: Vec<u8>) -> Option<Self> {
+    fn reserve(ctx: &Context, target: Target, payload: impl Into<bytes::Bytes>) -> Option<Self> {
+        let payload = payload.into();
         let permit = ctx
             .udp_bytes
             .clone()
             .try_acquire_many_owned(payload.len().max(1) as u32)
             .ok()?;
-        Some(Self {
-            target,
-            payload,
-            _budget: permit,
-            session: None,
-            native: None,
-        })
+        Some(Self::with_permit(target, payload, permit))
     }
 }
 /// 二级队列（SS / Snell / TUIC / Hysteria2 的按目标上行）的排队载荷。
@@ -177,7 +278,7 @@ impl QueuedUplink {
 /// 用于 WireGuard 等并非 VLESS/Trojan 帧的入口，不另建直连旁路。
 #[cfg_attr(not(feature = "snell"), allow(dead_code))]
 pub(crate) struct RoutedDatagram {
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     _packet: Packet,
 }
 
@@ -842,18 +943,23 @@ impl Association {
             let task = self.tasks.spawn(tracker.track_future(async move {
                 let _lease = lease;
                 let _failure = failure;
-                let mut buffer = vec![0; 65536];
-                while let Ok(n) = read.recv(&mut buffer).await {
+                let mut slab = UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(1));
+                while let Ok(n) = slab.recv(&read).await {
                     if n > ctx.limits.max_udp_payload {
+                        slab.discard();
                         ctx.stats.drop_packet();
                         continue;
                     }
-                    let Some(mut packet) =
-                        Packet::reserve_slice(&ctx, address.into(), &buffer[..n])
+                    let Ok(permit) = ctx
+                        .udp_bytes
+                        .clone()
+                        .try_acquire_many_owned(n.max(1) as u32)
                     else {
+                        slab.discard();
                         ctx.stats.drop_packet();
                         continue;
                     };
+                    let mut packet = Packet::with_permit(address.into(), slab.take_bytes(), permit);
                     packet.session = session;
                     packet.native = native;
                     if tx.try_send(packet).is_err() {
@@ -1333,22 +1439,33 @@ impl Association {
                 tasks.spawn(tracker.track_future(async move {
                     let _lease = lease;
                     let _failure = failure;
-                    let mut buffer = vec![0; 65536];
-                    while let Ok(n) = read.recv(&mut buffer).await {
-                        let Some((target, payload)) =
-                            crate::outbound::socks5_udp_parse(&buffer[..n])
+                    let mut slab = UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(300));
+                    while let Ok(n) = slab.recv(&read).await {
+                        let Some((target, header_len, payload_len)) =
+                            crate::outbound::socks5_udp_parse(slab.as_slice()).map(
+                                |(target, payload)| (target, n - payload.len(), payload.len()),
+                            )
                         else {
+                            slab.discard();
                             ctx.stats.drop_packet();
                             continue;
                         };
-                        if payload.len() > ctx.limits.max_udp_payload {
+                        if payload_len > ctx.limits.max_udp_payload {
+                            slab.discard();
                             ctx.stats.drop_packet();
                             continue;
                         }
-                        let Some(mut packet) = Packet::reserve_slice(&ctx, target, payload) else {
+                        let Ok(permit) = ctx
+                            .udp_bytes
+                            .clone()
+                            .try_acquire_many_owned(payload_len.max(1) as u32)
+                        else {
+                            slab.discard();
                             ctx.stats.drop_packet();
                             continue;
                         };
+                        let mut packet =
+                            Packet::with_permit(target, slab.take_bytes_after(header_len), permit);
                         packet.session = session;
                         packet.native = native;
                         if tx.try_send(packet).is_err() {

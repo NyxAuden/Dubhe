@@ -6,7 +6,10 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair},
 };
-use rcgen::{CertificateParams, CustomExtension, DistinguishedName, RemoteKeyPair, SerialNumber};
+use rcgen::{
+    CertificateParams, CustomExtension, DistinguishedName, PublicKeyData, SerialNumber,
+    SigningKey as RcgenSigningKey,
+};
 use rustls::{
     Error,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -18,20 +21,22 @@ fn invalid() -> io::Error {
     io::Error::other("REALITY 证书准备失败")
 }
 
-// 不持有 DER 远程私钥，也不调用 rcgen RemoteKeyPair 的私钥序列化接口。
+// 不持有 DER 远程私钥，直接通过 rcgen 0.14 PublicKeyData/SigningKey 注入 HMAC 签名。
 struct CertificateSignature {
     public: [u8; 32],
     signature: Vec<u8>,
 }
-impl RemoteKeyPair for CertificateSignature {
-    fn public_key(&self) -> &[u8] {
+impl PublicKeyData for CertificateSignature {
+    fn der_bytes(&self) -> &[u8] {
         &self.public
-    }
-    fn sign(&self, _: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        Ok(self.signature.clone())
     }
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         &rcgen::PKCS_ED25519
+    }
+}
+impl RcgenSigningKey for CertificateSignature {
+    fn sign(&self, _: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(self.signature.clone())
     }
 }
 
@@ -73,11 +78,10 @@ impl Identity {
         extension: Option<Vec<u8>>,
     ) -> io::Result<Arc<CertifiedKey>> {
         let signature = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, key), &self.public);
-        let remote = rcgen::KeyPair::from_remote(Box::new(CertificateSignature {
+        let remote = CertificateSignature {
             public: self.public,
             signature: signature.as_ref().to_vec(),
-        }))
-        .map_err(|_| invalid())?;
+        };
         // 无 SAN、usage、CA 或 AKI 等自动扩展，ML-DSA 才能是首扩展。
         let mut params = CertificateParams::default();
         params.serial_number = Some(SerialNumber::from(1u64));

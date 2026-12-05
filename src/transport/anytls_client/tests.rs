@@ -228,7 +228,7 @@ async fn real_runtime_tcp_and_uot_share_updated_scheme_but_other_outbound_does_n
     let cert = directory.path().join("cert.pem");
     let key = directory.path().join("key.pem");
     std::fs::write(&cert, certificate.cert.pem()).unwrap();
-    std::fs::write(&key, certificate.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -314,7 +314,7 @@ async fn real_runtime_tcp_and_uot_share_updated_scheme_but_other_outbound_does_n
     drop(held);
     routed.send(b"uot").await.unwrap();
     let reply = timeout(WAIT, routed.recv()).await.unwrap().unwrap();
-    assert_eq!(reply.payload, b"uot");
+    assert_eq!(reply.payload.as_ref(), b"uot");
     assert_eq!(
         ctx.udp_bytes.available_permits(),
         1,

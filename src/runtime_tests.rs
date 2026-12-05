@@ -115,7 +115,7 @@ async fn vision_reject_precedes_local_dns_and_target_io() {
     timeout(Duration::from_secs(3),async {
         let directory=tempfile::tempdir().unwrap();let cert=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate=directory.path().join("cert.pem");let key=directory.path().join("key.pem");
-        std::fs::write(&certificate,cert.cert.pem()).unwrap();std::fs::write(&key,cert.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&certificate,cert.cert.pem()).unwrap();std::fs::write(&key,cert.signing_key.serialize_pem()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -153,7 +153,7 @@ fn vmess_certificate() -> tempfile::TempDir {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     std::fs::write(directory.path().join("cert.pem"), certificate.cert.pem()).unwrap();
     let key = directory.path().join("key.pem");
-    std::fs::write(&key, certificate.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

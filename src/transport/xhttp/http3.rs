@@ -23,6 +23,7 @@ pub(crate) async fn serve_quic(
     config: Arc<Inbound>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     pool: Arc<Pool>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -54,7 +55,8 @@ pub(crate) async fn serve_quic(
                 let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
                 let config = config.clone();
                 let vmess = vmess.clone();
-                let ctx = ctx.clone();
+                let ctx = shared.snapshot_or(&ctx);
+                let shared = shared.clone();
                 let pool = pool.clone();
                 let stop = stop.clone();
                 let force = force.clone();
@@ -67,7 +69,7 @@ pub(crate) async fn serve_quic(
                     let auth = crate::admission::AuthSlot::new(
                         crate::admission::HandshakePermits::new(handshake, Some(ip_guard)),
                     );
-                    let _ = serve_h3_connection(connection, config, vmess, ctx, pool, stop, force, auth, deadline).await;
+                    let _ = serve_h3_connection(connection, config, vmess, ctx, shared, pool, stop, force, auth, deadline).await;
                 }));
             }
             Some(_) = tasks.join_next() => {}
@@ -122,6 +124,7 @@ pub(super) async fn serve_h3_connection(
     config: Arc<Inbound>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     pool: Arc<Pool>,
     stop: CancellationToken,
     force: CancellationToken,
@@ -170,7 +173,7 @@ pub(super) async fn serve_h3_connection(
                 let deadline = if auth.pending() { absolute } else { Instant::now() + duration };
                 let config = config.clone();
                 let vmess = vmess.clone();
-                let ctx = ctx.clone();
+                let ctx = shared.snapshot_or(&ctx);
                 let pool = pool.clone();
                 let auth = auth.clone();
                 let tracker = ctx.children.clone();

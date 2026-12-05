@@ -81,6 +81,11 @@ impl SharedContext {
             .clone()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_or(&self, fallback: &Arc<Context>) -> Arc<Context> {
+        self.current().unwrap_or_else(|| fallback.clone())
+    }
+
     pub(crate) fn replace(&self, context: Arc<Context>) {
         *self.0.write().unwrap_or_else(|error| error.into_inner()) = Some(context);
     }
@@ -1686,7 +1691,145 @@ pub async fn dial_addresses(
     dial_addresses_with_bind(addresses, attempt, None).await
 }
 
-/// 逐地址拨号 TCP，并在配置了 `DirectBind` 且地址族匹配时绑定出口源 IP。
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const HAPPY_EYEBALLS_MAX_IN_FLIGHT: usize = 4;
+const OUTBOUND_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+const OUTBOUND_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn configure_outbound_tcp(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(OUTBOUND_KEEPALIVE_TIME)
+        .with_interval(OUTBOUND_KEEPALIVE_INTERVAL);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    Ok(())
+}
+
+/// 按 RFC 8305 交错双栈候选地址，保留首个地址所在地址族的优先权。
+fn interleave_address_families(addresses: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
+    let Some(first) = addresses.first() else {
+        return Vec::new();
+    };
+    let primary_is_v4 = first.is_ipv4();
+    let mut primary = addresses
+        .iter()
+        .copied()
+        .filter(|addr| addr.is_ipv4() == primary_is_v4);
+    let mut secondary = addresses
+        .iter()
+        .copied()
+        .filter(|addr| addr.is_ipv4() != primary_is_v4);
+    let mut ordered = Vec::with_capacity(addresses.len());
+    loop {
+        let p = primary.next();
+        let s = secondary.next();
+        if let Some(addr) = p {
+            ordered.push(addr);
+        }
+        if let Some(addr) = s {
+            ordered.push(addr);
+        }
+        if p.is_none() && s.is_none() {
+            break;
+        }
+    }
+    ordered
+}
+
+async fn dial_single_address(
+    address: std::net::SocketAddr,
+    attempt: Duration,
+    bind: Option<crate::route::DirectBind>,
+) -> io::Result<TcpStream> {
+    let stream = if let Some(direct_bind) = bind
+        && address.is_ipv4() == direct_bind.address.is_ipv4()
+    {
+        connect_bound(address, attempt, direct_bind).await?
+    } else {
+        match timeout(attempt, TcpStream::connect(address)).await {
+            Ok(result) => result?,
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "地址拨号超时")),
+        }
+    };
+    configure_outbound_tcp(&stream)?;
+    Ok(stream)
+}
+
+/// RFC 8305 Happy Eyeballs 错峰竞速拨号核心：
+/// 单地址零额外开销直连；多地址按 `stagger` 错峰发起并发连接，
+/// 任意尝试快速失败时立即补位，首个成功即中止其余在途尝试。
+async fn race_dial_with<T, F, Fut>(
+    candidates: &[std::net::SocketAddr],
+    stagger: Duration,
+    max_in_flight: usize,
+    dial: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+{
+    if candidates.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "无可用地址"));
+    }
+    if candidates.len() == 1 {
+        return dial(candidates[0]).await;
+    }
+
+    let max_in_flight = max_in_flight.max(1);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<io::Error> = None;
+
+    tasks.spawn(dial(candidates[next_idx]));
+    next_idx += 1;
+
+    let delay = tokio::time::sleep(stagger);
+    tokio::pin!(delay);
+
+    while !tasks.is_empty() || next_idx < candidates.len() {
+        if tasks.is_empty() {
+            tasks.spawn(dial(candidates[next_idx]));
+            next_idx += 1;
+            delay.as_mut().reset(tokio::time::Instant::now() + stagger);
+        }
+
+        let can_stagger = next_idx < candidates.len() && tasks.len() < max_in_flight;
+        tokio::select! {
+            biased;
+            result = tasks.join_next() => {
+                match result {
+                    Some(Ok(Ok(stream))) => {
+                        tasks.abort_all();
+                        return Ok(stream);
+                    }
+                    Some(Ok(Err(err))) => {
+                        last_err = Some(err);
+                        if next_idx < candidates.len() && tasks.len() < max_in_flight {
+                            tasks.spawn(dial(candidates[next_idx]));
+                            next_idx += 1;
+                            delay.as_mut().reset(tokio::time::Instant::now() + stagger);
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        last_err = Some(io::Error::other(format!("拨号任务异常结束: {join_err}")));
+                    }
+                    None => break,
+                }
+            }
+            _ = &mut delay, if can_stagger => {
+                tasks.spawn(dial(candidates[next_idx]));
+                next_idx += 1;
+                delay.as_mut().reset(tokio::time::Instant::now() + stagger);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无可用地址")))
+}
+
+/// 按 RFC 8305 Happy Eyeballs 错峰竞速拨号 TCP，并在配置了 `DirectBind`
+/// 且地址族匹配时绑定出口源 IP；建立连接后统一启用 `TCP_NODELAY` 与 TCP Keepalive。
 ///
 /// 在 Linux 上若同时启用 `no_port`，会在 `bind(ip:0)` 之前设置 `IP_BIND_ADDRESS_NO_PORT`，
 /// 由内核在 `connect()` 阶段按四元组分配临时端口，避免多出口/高并发场景端口枯竭。
@@ -1695,44 +1838,58 @@ pub async fn dial_addresses_with_bind(
     attempt: Duration,
     bind: Option<crate::route::DirectBind>,
 ) -> io::Result<TcpStream> {
-    let mut error = io::Error::new(io::ErrorKind::NotFound, "无可用地址");
-    // 当配置了指定地址族的源 IP 时，优先尝试同地址族的目标地址，再按原顺序回退其余地址。
-    let matching_first = bind.is_some_and(|b| {
-        addresses
-            .iter()
-            .any(|addr| addr.is_ipv4() == b.address.is_ipv4())
-    });
-    for pass in 0..if matching_first { 2 } else { 1 } {
-        for address in addresses {
-            if let Some(direct_bind) = bind {
-                let same_family = address.is_ipv4() == direct_bind.address.is_ipv4();
-                if matching_first && ((pass == 0 && !same_family) || (pass == 1 && same_family)) {
-                    continue;
-                }
-                if same_family {
-                    match connect_bound(*address, attempt, direct_bind).await {
-                        Ok(stream) => {
-                            stream.set_nodelay(true)?;
-                            return Ok(stream);
-                        }
-                        Err(err) => {
-                            error = err;
-                            continue;
-                        }
-                    }
-                }
-            }
-            match timeout(attempt, TcpStream::connect(address)).await {
-                Ok(Ok(stream)) => {
-                    stream.set_nodelay(true)?;
-                    return Ok(stream);
-                }
-                Ok(Err(err)) => error = err,
-                Err(_) => error = io::Error::new(io::ErrorKind::TimedOut, "地址拨号超时"),
+    if addresses.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "无可用地址"));
+    }
+    if addresses.len() == 1 {
+        return dial_single_address(addresses[0], attempt, bind).await;
+    }
+
+    // 当配置了指定地址族的源 IP 时，先在同地址族内竞速拨号，全部失败后再回退其余地址族，
+    // 避免慢响应的绑定出口被非绑定地址族提前抢占。
+    if let Some(direct_bind) = bind {
+        let mut same_family = Vec::new();
+        let mut other_family = Vec::new();
+        for &address in addresses {
+            if address.is_ipv4() == direct_bind.address.is_ipv4() {
+                same_family.push(address);
+            } else {
+                other_family.push(address);
             }
         }
+        if !same_family.is_empty() {
+            let err = match race_dial_with(
+                &same_family,
+                HAPPY_EYEBALLS_DELAY,
+                HAPPY_EYEBALLS_MAX_IN_FLIGHT,
+                move |addr| dial_single_address(addr, attempt, Some(direct_bind)),
+            )
+            .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(err) => err,
+            };
+            if other_family.is_empty() {
+                return Err(err);
+            }
+            return race_dial_with(
+                &other_family,
+                HAPPY_EYEBALLS_DELAY,
+                HAPPY_EYEBALLS_MAX_IN_FLIGHT,
+                move |addr| dial_single_address(addr, attempt, None),
+            )
+            .await;
+        }
     }
-    Err(error)
+
+    let ordered = interleave_address_families(addresses);
+    race_dial_with(
+        &ordered,
+        HAPPY_EYEBALLS_DELAY,
+        HAPPY_EYEBALLS_MAX_IN_FLIGHT,
+        move |addr| dial_single_address(addr, attempt, bind),
+    )
+    .await
 }
 
 async fn connect_bound(
@@ -1957,9 +2114,73 @@ fn relay_blocks() -> (usize, usize) {
 
 /// 服务端原始 TLS 流与出站的中继入口：
 ///
+struct DirectUserCounted<S> {
+    inner: S,
+    counters: Arc<crate::telemetry::UserCounters>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for DirectUserCounted<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &res {
+            self.counters.add(true, buf.filled().len() - before);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for DirectUserCounted<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            self.counters.add(false, *n);
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            self.counters.add(false, *n);
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// 在 Linux 上若入站为 kTLS 且出站为直连 TCP，自动走内核 `splice(2)` 零拷贝转发；
 /// 其余场景透明回落至标准用户态 [`relay`]。
-#[cfg_attr(not(feature = "trojan"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "trojan", feature = "vless")), allow(dead_code))]
 pub(crate) async fn relay_server_tls(
     stream: crate::tls::ServerTlsStream,
     prefix: Vec<u8>,
@@ -1980,64 +2201,36 @@ pub(crate) async fn relay_server_tls(
 
     match user {
         Some(counters) => {
-            struct DirectUserCounted<S> {
-                inner: S,
-                counters: Arc<crate::telemetry::UserCounters>,
-            }
-            impl<S: AsyncRead + Unpin> AsyncRead for DirectUserCounted<S> {
-                fn poll_read(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    buf: &mut tokio::io::ReadBuf<'_>,
-                ) -> std::task::Poll<io::Result<()>> {
-                    let before = buf.filled().len();
-                    let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-                    if let std::task::Poll::Ready(Ok(())) = &res {
-                        self.counters.add(true, buf.filled().len() - before);
-                    }
-                    res
-                }
-            }
-            impl<S: AsyncWrite + Unpin> AsyncWrite for DirectUserCounted<S> {
-                fn poll_write(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    buf: &[u8],
-                ) -> std::task::Poll<io::Result<usize>> {
-                    let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-                    if let std::task::Poll::Ready(Ok(n)) = &res {
-                        self.counters.add(false, *n);
-                    }
-                    res
-                }
-                fn poll_flush(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<io::Result<()>> {
-                    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-                }
-                fn poll_shutdown(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<io::Result<()>> {
-                    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-                }
-                fn poll_write_vectored(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    bufs: &[io::IoSlice<'_>],
-                ) -> std::task::Poll<io::Result<usize>> {
-                    let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-                    if let std::task::Poll::Ready(Ok(n)) = &res {
-                        self.counters.add(false, *n);
-                    }
-                    res
-                }
-                fn is_write_vectored(&self) -> bool {
-                    self.inner.is_write_vectored()
-                }
-            }
             // `prefix` 在嗅探后已归入用户上行计数，因此 `Prefixed` 包裹在 `DirectUserCounted` 外层避免重复计数。
+            let counted = DirectUserCounted {
+                inner: stream,
+                counters,
+            };
+            relay(crate::sniff::Prefixed::new(prefix, counted), target, stats).await
+        }
+        None => relay(crate::sniff::Prefixed::new(prefix, stream), target, stats).await,
+    }
+}
+
+/// 在 Linux 上若入站为裸 TCP 且出站为直连 TCP，自动走内核 `splice(2)` 零拷贝转发；
+/// 其余平台与代理出站透明回落至标准用户态 [`relay`]。
+pub(crate) async fn relay_direct_tcp(
+    stream: TcpStream,
+    prefix: Vec<u8>,
+    target: Upstream,
+    stats: Arc<Stats>,
+    user: Option<Arc<crate::telemetry::UserCounters>>,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let target = match target.try_into_direct_tcp() {
+        Ok((tcp, session)) => {
+            return splice::relay_tcp_tcp(stream, prefix, tcp, session, stats, user).await;
+        }
+        Err(target) => target,
+    };
+
+    match user {
+        Some(counters) => {
             let counted = DirectUserCounted {
                 inner: stream,
                 counters,

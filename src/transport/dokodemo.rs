@@ -67,7 +67,7 @@ pub(crate) async fn serve(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dokodemo-door 连接目标超时"))??;
     drop(handshake);
-    crate::forward::relay(stream, upstream, ctx.stats.clone()).await
+    crate::forward::relay_direct_tcp(stream, Vec::new(), upstream, ctx.stats.clone(), None).await
 }
 
 /// 通过 `peek` 观察首包，返回可用于路由的域名。

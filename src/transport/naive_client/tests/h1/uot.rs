@@ -80,7 +80,7 @@ async fn padded_h1_routed_uot_keeps_packet_budget_and_recovers_slots_after_drop(
     drop(held);
     flow.send(b"ok").await.unwrap();
     let packet = timeout(WAIT, flow.recv()).await.unwrap().unwrap();
-    assert_eq!(packet.payload, b"ok");
+    assert_eq!(packet.payload.as_ref(), b"ok");
     assert_eq!(ctx.udp_bytes.available_permits(), 2);
     drop(packet);
     assert_eq!(ctx.udp_bytes.available_permits(), 4);

@@ -162,7 +162,7 @@ pub struct Server {
     addresses: HashMap<String, SocketAddr>,
     cert_reloads: tls::ReloadHandle,
     reload_fingerprint: Option<serde_json::Value>,
-    has_udp_listeners: bool,
+    blocks_hot_reload: bool,
     /// 配置应用状态；只由 CLI 重载协调器写入。库调用者默认 `None`，
     /// 此时 `/status` 返回 `503 apply_status_unavailable`，不给假版本号。
     apply: Option<Arc<crate::apply::ApplyState>>,
@@ -489,6 +489,7 @@ impl Server {
                             prepared,
                             Arc::new(WireguardRouteDialer {
                                 context: context.clone(),
+                                shared: shared.clone(),
                                 inbound: tag.clone(),
                             }),
                         )
@@ -1402,7 +1403,7 @@ impl Server {
             }
             None => (None, None),
         };
-        let has_udp_listeners = instances
+        let blocks_hot_reload = instances
             .iter()
             .any(|instance| instance.blocks_hot_reload())
             || services.iter().any(|service| !service.allows_hot_reload());
@@ -1418,7 +1419,7 @@ impl Server {
             addresses,
             cert_reloads: tls::ReloadHandle::with_slots(cert_reloads, cert_slots),
             reload_fingerprint: reload_fingerprint(&config),
-            has_udp_listeners,
+            blocks_hot_reload,
             apply: None,
         })
     }
@@ -1430,15 +1431,16 @@ impl Server {
         self.cert_reloads.clone()
     }
 
-    /// 零停机热重载句柄；仅在入口、limits、API 与 NW3 Egress 未变化且没有
-    /// UDP 监听器时生效，否则返回 `false` 由调用方走完整重启。
+    /// 零停机热重载句柄；仅在入口、limits、API 与后台服务配置未变化且不含
+    /// 不可热重载的入站/服务（如 NW3 Portal / Dokodemo UDP）时生效，否则返回
+    /// `false` 由调用方走完整重启。
     pub fn hot_reload_handle(&self) -> HotReloadHandle {
         HotReloadHandle {
             shared: self.shared.clone(),
             probe_stop: self.probe_stop.clone(),
             probe_root: self.probe_root.clone(),
             fingerprint: self.reload_fingerprint.clone(),
-            has_udp_listeners: self.has_udp_listeners,
+            blocks_hot_reload: self.blocks_hot_reload,
         }
     }
     /// 附加配置应用状态句柄。只由 CLI 重载协调器调用；重建与回退都必须

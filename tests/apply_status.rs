@@ -567,7 +567,7 @@ async fn tls_rotation_keeps_revision_and_deployment_id() {
     let rotated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     fs::write(certificate.dir.path().join("cert.pem"), rotated.cert.pem()).unwrap();
     let key = certificate.dir.path().join("key.pem");
-    fs::write(&key, rotated.key_pair.serialize_pem()).unwrap();
+    fs::write(&key, rotated.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

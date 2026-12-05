@@ -41,6 +41,7 @@ fn dispatcher() -> (
     (
         Dispatcher {
             ctx,
+            shared: crate::forward::SharedContext::new(),
             prepared,
             tag: "ss".into(),
             socket: Arc::new(UdpSocket::from_std(socket.into()).unwrap()),
@@ -115,7 +116,7 @@ fn encode_packet(
             .clone()
             .try_acquire_many_owned(wire.len() as u32)
             .unwrap(),
-        wire: wire.to_vec(),
+        wire: bytes::BytesMut::from(wire.as_ref()),
     }
 }
 
@@ -142,7 +143,7 @@ async fn counter_exhaustion_keeps_tombstone_and_slot_for_at_least_sixty_seconds(
         session: key,
         generation,
         target: Address::SocketAddress(destination),
-        payload: b"blocked".to_vec(),
+        payload: bytes::Bytes::from_static(b"blocked"),
         _budget: dispatcher
             .ctx
             .udp_bytes
@@ -204,7 +205,7 @@ async fn no_new_sessions_after_stop_and_old_generation_cannot_return_payload() {
         session: key,
         generation: generation + 1,
         target: Address::SocketAddress(destination),
-        payload: b"old".to_vec(),
+        payload: bytes::Bytes::from_static(b"old"),
         _budget: dispatcher
             .ctx
             .udp_bytes
@@ -514,7 +515,7 @@ async fn failed_client_socket_send_does_not_count_plaintext_or_reuse_packet_id()
             session: key,
             generation,
             target: Address::SocketAddress(destination),
-            payload: b"not-sent".to_vec(),
+            payload: bytes::Bytes::from_static(b"not-sent"),
             _budget: dispatcher
                 .ctx
                 .udp_bytes
@@ -756,7 +757,7 @@ async fn receiver_drops_when_shared_byte_budget_is_exhausted_and_recovers() {
         drop(held);
         client.send_to(&[8; 64], address).await.unwrap();
         let packet = rx.recv().await.unwrap();
-        assert_eq!(packet.wire, [8; 64]);
+        assert_eq!(packet.wire.as_ref(), &[8; 64]);
         assert_eq!(dispatcher.ctx.udp_bytes.available_permits(), 4096 - 64);
         drop(packet);
         done.cancel();

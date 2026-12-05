@@ -737,12 +737,12 @@ mod tests {
 
     use super::*;
 
-    fn fixture() -> (tempfile::TempDir, CertifiedKey) {
+    fn fixture() -> (tempfile::TempDir, CertifiedKey<rcgen::KeyPair>) {
         let directory = tempfile::tempdir().unwrap();
         let certified = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(directory.path().join("cert.pem"), certified.cert.pem()).unwrap();
         let key = directory.path().join("key.pem");
-        fs::write(&key, certified.key_pair.serialize_pem()).unwrap();
+        fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -808,7 +808,7 @@ mod tests {
     fn rejects_mismatched_private_key_without_disclosing_details() {
         let (directory, _) = fixture();
         let other = generate_simple_self_signed(vec!["other.test".into()]).unwrap();
-        let key_pem = other.key_pair.serialize_pem();
+        let key_pem = other.signing_key.serialize_pem();
         let key_path = directory.path().join("sensitive-private-key.pem");
         fs::write(&key_path, &key_pem).unwrap();
         #[cfg(unix)]

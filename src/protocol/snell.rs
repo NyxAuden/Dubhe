@@ -740,7 +740,7 @@ where
 
 struct UdpReply {
     address: SocketAddr,
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     /// 与关联共享的队列字节额度；drop 时归还。
     _budget: tokio::sync::OwnedSemaphorePermit,
 }
@@ -982,13 +982,15 @@ impl UdpAssociation {
             let last_used = Arc::new(Mutex::new(Instant::now()));
             let last_received = last_used.clone();
             let task = self.tasks.spawn(tracker.track_future(async move {
-                let mut buffer = vec![0u8; 65536];
+                let mut slab =
+                    crate::udp::UdpRecvSlab::new(task_ctx.limits.max_udp_payload.saturating_add(1));
                 loop {
-                    let count = match read_socket.recv(&mut buffer).await {
+                    let count = match slab.recv(&read_socket).await {
                         Ok(count) => count,
                         Err(_) => break,
                     };
                     if count > task_ctx.limits.max_udp_payload {
+                        slab.discard();
                         task_ctx.stats.drop_packet();
                         continue;
                     }
@@ -998,12 +1000,13 @@ impl UdpAssociation {
                         .try_acquire_many_owned(count.max(1) as u32)
                         .ok()
                     else {
+                        slab.discard();
                         task_ctx.stats.drop_packet();
                         continue;
                     };
                     let reply = UdpReply {
                         address,
-                        payload: buffer[..count].to_vec(),
+                        payload: slab.take_bytes(),
                         _budget: budget,
                     };
                     match tx.try_send(reply) {

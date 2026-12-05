@@ -93,7 +93,7 @@ async fn downstream_activity_preserves_mapping_and_cancel_waits_for_socket_drop(
     tokio::time::advance(Duration::from_secs(50)).await;
     target.send_to(b"push", peer).await.unwrap();
     let packet = replies.recv().await.unwrap();
-    assert_eq!(packet.payload, b"push");
+    assert_eq!(packet.payload.as_ref(), b"push");
     drop(packet);
     tokio::time::advance(Duration::from_secs(20)).await;
     assoc.expire();
@@ -104,6 +104,49 @@ async fn downstream_activity_preserves_mapping_and_cancel_waits_for_socket_drop(
     ctx.children.wait().await;
     assert_eq!(ctx.udp_bytes.available_permits(), 128);
     let _rebound = UdpSocket::bind(peer).await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_recv_slab_reclaims_buffer_with_zero_allocations_in_steady_state() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    receiver
+        .connect(sender.local_addr().unwrap())
+        .await
+        .unwrap();
+    sender
+        .connect(receiver.local_addr().unwrap())
+        .await
+        .unwrap();
+
+    let mut slab = UdpRecvSlab::new(2048);
+    // 预热一次，确保 slab 底层 Vec 已进入共享引用计数状态。
+    sender.send(&[0xAB; 1200]).await.unwrap();
+    let n = slab.recv(&receiver).await.unwrap();
+    assert_eq!(n, 1200);
+    drop(slab.take_bytes());
+
+    // 稳态连续收发 128 个 1200 字节包（总计 >150 KiB，超过单次 slab 容量），
+    // 验证 BytesMut::reserve 原位回收整块 slab，全过程 0 次堆分配。
+    let mut total_allocs = 0usize;
+    for seq in 0u8..128 {
+        let payload = [seq; 1200];
+        sender.send(&payload).await.unwrap();
+        let n = slab.recv(&receiver).await.unwrap();
+        assert_eq!(n, 1200);
+        let (_, allocs, _) = crate::alloc_count::measure(|| {
+            let bytes = slab.take_bytes();
+            assert_eq!(bytes.len(), n);
+            assert_eq!(bytes[0], seq);
+            drop(bytes);
+            slab.ensure_spare();
+        });
+        total_allocs += allocs;
+    }
+    assert_eq!(
+        total_allocs, 0,
+        "稳态 UDP slab 切分与回收不应触发堆分配，实际发生 {total_allocs} 次"
+    );
 }
 #[tokio::test]
 async fn direct_association_uses_and_rechecks_approved_peer() {
@@ -210,7 +253,7 @@ async fn prepared_fixes_target_without_probing_and_releases_owner_resources() {
         .unwrap();
     assert_eq!(&buffer[..length], b"hello");
     target.send_to(b"reply", peer).await.unwrap();
-    assert_eq!(prepared.recv().await.unwrap().payload, b"reply");
+    assert_eq!(prepared.recv().await.unwrap().payload.as_ref(), b"reply");
     prepared.send(b"").await.unwrap();
     let (length, _) = timeout(Duration::from_secs(1), target.recv_from(&mut buffer))
         .await
@@ -393,7 +436,7 @@ async fn snell_worker_budget_queue_and_drop_are_bounded() {
     .await
     .unwrap();
     assert_eq!(ctx.udp_bytes.available_permits(), 2);
-    assert_eq!(replies.recv().await.unwrap().payload, b"ok");
+    assert_eq!(replies.recv().await.unwrap().payload.as_ref(), b"ok");
     assert_eq!(ctx.udp_bytes.available_permits(), 4);
     drop(assoc);
     ctx.children.close();
@@ -463,7 +506,7 @@ async fn socks5_udp_relay_uses_control_associate_and_header_source() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(packet.payload, b"pong");
+    assert_eq!(packet.payload.as_ref(), b"pong");
     assert_eq!(
         packet.target,
         Target {

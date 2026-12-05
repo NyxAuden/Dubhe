@@ -805,6 +805,81 @@ async fn serve_plain_vless_scoped_boxed(
     }
 }
 
+/// 标准 TLS VLESS 入站分发：非 Mux/UoT 的单流 TCP 保留原始 [`tls::ServerTlsStream`]，
+/// 在 Linux 启用 kTLS 且出站为直连 TCP 时自动走 `splice(2)` 零拷贝转发。
+#[cfg(feature = "vless")]
+pub(super) async fn serve_plain_vless_tls(
+    stream: tls::ServerTlsStream,
+    accepted: vless::Accepted,
+    tag: &str,
+    ctx: Arc<Context>,
+    deadline: Duration,
+    allow_udp: bool,
+) -> io::Result<()> {
+    let is_direct_connect = matches!(
+        &accepted,
+        vless::Accepted::Single(request)
+            if request.command == Command::Connect
+                && !crate::mux::is_mux_target(&request.target)
+                && udp::uot_version(&request.target).is_none()
+    );
+    if !is_direct_connect {
+        return serve_plain_vless_scoped(stream, accepted, tag, ctx, deadline, allow_udp, None)
+            .await;
+    }
+    let vless::Accepted::Single(request) = accepted else {
+        unreachable!("已判定为 VLESS 单流 CONNECT");
+    };
+    let mut counted = ctx
+        .stats
+        .admit_counter(tag, request.user.as_deref(), stream)?;
+    let (prefix, route, dial) =
+        crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+    timeout(deadline, vless::reply(&mut counted))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+    let (stream, user_counters) = counted.into_parts();
+    forward::relay_server_tls(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+}
+
+/// 明文裸 TCP VLESS 入站分发：非 Mux/UoT 的单流 TCP 在 Linux 上自动走 `splice(2)` 零拷贝转发。
+#[cfg(feature = "vless")]
+pub(super) async fn serve_plain_vless_tcp(
+    stream: TcpStream,
+    accepted: vless::Accepted,
+    tag: &str,
+    ctx: Arc<Context>,
+    deadline: Duration,
+    allow_udp: bool,
+) -> io::Result<()> {
+    let is_direct_connect = matches!(
+        &accepted,
+        vless::Accepted::Single(request)
+            if request.command == Command::Connect
+                && !crate::mux::is_mux_target(&request.target)
+                && udp::uot_version(&request.target).is_none()
+    );
+    if !is_direct_connect {
+        return serve_plain_vless_scoped(stream, accepted, tag, ctx, deadline, allow_udp, None)
+            .await;
+    }
+    let vless::Accepted::Single(request) = accepted else {
+        unreachable!("已判定为 VLESS 单流 CONNECT");
+    };
+    let mut counted = ctx
+        .stats
+        .admit_counter(tag, request.user.as_deref(), stream)?;
+    let (prefix, route, dial) =
+        crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+    let upstream = ctx.connect_routed(tag, &route, &dial).await?;
+    timeout(deadline, vless::reply(&mut counted))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+    let (stream, user_counters) = counted.into_parts();
+    forward::relay_direct_tcp(stream, prefix, upstream, ctx.stats.clone(), user_counters).await
+}
+
 /// Trojan CONNECT 统一入口：先按策略嗅探首包，再建立上游连接并转发。
 ///
 /// 标准 TLS Trojan TCP 转发入口：保留原始 [`tls::ServerTlsStream`]，在 Linux 启用 kTLS 且
@@ -910,8 +985,40 @@ pub(super) async fn serve_socks5(
     let user = request.user.clone();
     match request.command {
         Command::Connect => {
-            let stream = ctx.stats.admit_counter(tag, user.as_deref(), stream)?;
-            serve_socks5_connect(stream, tag, ctx, deadline, request.target).await
+            let mut counted = ctx.stats.admit_counter(tag, user.as_deref(), stream)?;
+            let (prefix, route, dial) =
+                crate::sniff::sniff_route_parts(&ctx, tag, &mut counted, &request.target).await;
+            let target = match ctx.connect_routed(tag, &route, &dial).await {
+                Ok(target) => target,
+                Err(error) => {
+                    let code = match error.kind() {
+                        io::ErrorKind::PermissionDenied => 2,
+                        io::ErrorKind::ConnectionRefused => 5,
+                        io::ErrorKind::NotFound => 4,
+                        _ => 1,
+                    };
+                    let _ = timeout(
+                        deadline,
+                        socks5::reply(
+                            &mut counted,
+                            code,
+                            udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()),
+                        ),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            let bound = target
+                .local_addr()
+                .ok()
+                .unwrap_or_else(|| udp::wildcard(std::net::Ipv4Addr::UNSPECIFIED.into()));
+            timeout(deadline, socks5::reply(&mut counted, 0, bound))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "应答超时"))??;
+            let (stream, user_counters) = counted.into_parts();
+            forward::relay_direct_tcp(stream, prefix, target, ctx.stats.clone(), user_counters)
+                .await
         }
         Command::UdpAssociate => {
             udp::socks(

@@ -55,7 +55,6 @@ use std::{
 use std::{
     io::{self, Cursor, Seek, SeekFrom},
     rc::Rc,
-    slice,
     sync::Arc,
     time::SystemTime,
 };
@@ -289,10 +288,10 @@ fn decrypt_message(
             //
             // But still, we get the session_id for cache
             let session_id = {
-                let session_id_buf = &message[0..8];
-                let session_id_slice: &[u64] =
-                    unsafe { slice::from_raw_parts(session_id_buf.as_ptr() as *const _, 1) };
-                u64::from_be(session_id_slice[0])
+                let session_id_buf: [u8; 8] = message[0..8]
+                    .try_into()
+                    .expect("session_id length mismatch");
+                u64::from_be_bytes(session_id_buf)
             };
 
             let cipher = get_cipher(method, key, session_id);
@@ -312,10 +311,10 @@ fn decrypt_message(
             //
             // But still, we get the session_id for cache
             let session_id = {
-                let session_id_buf = &message[0..8];
-                let session_id_slice: &[u64] =
-                    unsafe { slice::from_raw_parts(session_id_buf.as_ptr() as *const _, 1) };
-                u64::from_be(session_id_slice[0])
+                let session_id_buf: [u8; 8] = message[0..8]
+                    .try_into()
+                    .expect("session_id length mismatch");
+                u64::from_be_bytes(session_id_buf)
             };
 
             let cipher = get_cipher(method, key, session_id);
@@ -352,10 +351,10 @@ fn decrypt_message(
             // Session ID is the first 64-bits
 
             let session_id = {
-                let session_id_buf = &packet_header[0..8];
-                let session_id_slice: &[u64] =
-                    unsafe { slice::from_raw_parts(session_id_buf.as_ptr() as *const _, 1) };
-                u64::from_be(session_id_slice[0])
+                let session_id_buf: [u8; 8] = packet_header[0..8]
+                    .try_into()
+                    .expect("session_id length mismatch");
+                u64::from_be_bytes(session_id_buf)
             };
 
             let cipher = if method_support_eih(method) {

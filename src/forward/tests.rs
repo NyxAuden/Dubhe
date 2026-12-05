@@ -218,4 +218,70 @@ mod lease_tests {
         let peer = accept.await.unwrap();
         assert_eq!(peer.ip(), bind.address);
     }
+
+    #[test]
+    fn interleave_address_families_alternates_keeping_primary_first() {
+        let v6_a: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_b: std::net::SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4_a: std::net::SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let v4_b: std::net::SocketAddr = "198.51.100.2:443".parse().unwrap();
+        assert_eq!(
+            super::interleave_address_families(&[v6_a, v6_b, v4_a, v4_b]),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+        assert_eq!(
+            super::interleave_address_families(&[v4_a, v4_b, v6_a]),
+            vec![v4_a, v6_a, v4_b]
+        );
+        assert_eq!(
+            super::interleave_address_families(&[v4_a, v4_b]),
+            vec![v4_a, v4_b]
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_stalled_first_candidate_after_stagger() {
+        let slow: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let fast: std::net::SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let started = std::time::Instant::now();
+        let winner = super::race_dial_with(
+            &[slow, fast],
+            Duration::from_millis(40),
+            4,
+            move |addr| async move {
+                if addr == slow {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled"))
+                } else {
+                    Ok(addr)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(winner, fast);
+        assert!(
+            elapsed >= Duration::from_millis(30) && elapsed < Duration::from_secs(1),
+            "unexpected Happy Eyeballs race duration: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_fails_over_immediately_on_fast_error_and_sets_keepalive() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { live_listener.accept().await.unwrap() });
+
+        let stream = super::dial_addresses(&[dead_addr, live_addr], Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        let _ = accept.await.unwrap();
+    }
 }

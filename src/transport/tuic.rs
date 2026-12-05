@@ -314,6 +314,7 @@ pub(crate) async fn serve(
     socket: std::net::UdpSocket,
     prepared: Prepared,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -356,7 +357,8 @@ pub(crate) async fn serve(
                     continue;
                 };
                 let prepared = prepared.clone();
-                let ctx = ctx.clone();
+                let ctx = shared.snapshot_or(&ctx);
+                let shared_ctx = shared.clone();
                 let stop = stop.clone();
                 let force = force.clone();
                 let tracker = ctx.children.clone();
@@ -394,6 +396,7 @@ pub(crate) async fn serve(
                         established,
                         prepared,
                         ctx,
+                        shared_ctx,
                         stop,
                         force,
                         crate::admission::HandshakePermits::new(handshake, None),
@@ -445,11 +448,13 @@ pub(crate) async fn serve(
 /// `established` 为 `Some` 表示连接已通过服务端 0.5-RTT 通道提前交付：流接收
 /// 循环必须立即启动，才能在握手完成前接受并按 `RecvStream::is_0rtt()` 标记
 /// 早期流。`None` 表示调用方已经等到完整握手。
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     connection: Connection,
     established: Option<ZeroRttAccepted>,
     prepared: Arc<Prepared>,
     ctx: Arc<Context>,
+    shared_ctx: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
     handshake: crate::admission::HandshakePermits,
@@ -462,6 +467,7 @@ async fn handle_connection(
         connection: connection.clone(),
         tag: prepared.options.tag.clone(),
         ctx: ctx.clone(),
+        shared_ctx,
         options: Arc::clone(&prepared.options),
         auth: auth_tx,
         handshake: handshake_tx,
@@ -542,6 +548,7 @@ struct SessionShared {
     connection: Connection,
     tag: String,
     ctx: Arc<Context>,
+    shared_ctx: Arc<crate::forward::SharedContext>,
     options: Arc<Options>,
     auth: watch::Sender<AuthState>,
     /// 服务端握手完成通知：`true` 表示等待握手的 future 已结束（服务端的
@@ -561,6 +568,10 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn current_ctx(&self) -> Arc<Context> {
+        self.shared_ctx.snapshot_or(&self.ctx)
+    }
+
     fn fail(&self) {
         // 认证失败必须计入 rejected：运维需要区分「无人连接」与
         // 「有人在反复猜密码」。四条失败路径共享，用 swap 去重。
@@ -639,7 +650,7 @@ impl SessionShared {
         };
         let traffic = user.map(|name| self.ctx.stats.user_counter(&self.tag, &name));
         let info = Arc::new(UdpSessionInfo {
-            shared: self.ctx.clone(),
+            shared: self.current_ctx(),
             tag: self.tag.clone(),
             traffic,
             max_udp_targets: self.options.max_udp_targets,
@@ -965,9 +976,10 @@ async fn handle_bi_stream(
     // 读到 TLS SNI / HTTP Host。未配置 `sniffing` 时直接返回空前缀。
     // 用 `sniff_route_parts` 而不是包装流：失败分支还要调用
     // `recv.stop()`，包装成 `Prefixed` 后就拿不到底层句柄了。
+    let ctx = shared.current_ctx();
     let (prefix, route, dial) =
-        crate::sniff::sniff_route_parts(&shared.ctx, &shared.tag, &mut recv, &target).await;
-    let upstream = match shared.ctx.connect_routed(&shared.tag, &route, &dial).await {
+        crate::sniff::sniff_route_parts(&ctx, &shared.tag, &mut recv, &target).await;
+    let upstream = match ctx.connect_routed(&shared.tag, &route, &dial).await {
         Ok(upstream) => upstream,
         Err(_) => {
             let _ = recv.stop(VarInt::from_u32(0));

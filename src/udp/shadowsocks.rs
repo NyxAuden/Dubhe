@@ -47,16 +47,14 @@ fn mapped(address: SocketAddr) -> SocketAddr {
     }
 }
 
-// 接收缓冲由本模块持有且已初始化；recvmsg返回的MSG_TRUNC不丢失。
-async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, bool, SocketAddr)> {
+async fn receive_uninit(
+    socket: &UdpSocket,
+    buffer: &mut [std::mem::MaybeUninit<u8>],
+) -> io::Result<(usize, bool, SocketAddr)> {
     loop {
         socket.readable().await?;
         match socket.try_io(tokio::io::Interest::READABLE, || {
-            // SAFETY: u8 与 MaybeUninit<u8> 布局相同；独占借用不跨 await。
-            // socket2 0.6.5 的 recv_from_vectored 继承 recv_vectored 的保证：不会写入未初始化字节。
-            let bytes =
-                unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast(), buffer.len()) };
-            let mut slices = [socket2::MaybeUninitSlice::new(bytes)];
+            let mut slices = [socket2::MaybeUninitSlice::new(buffer)];
             let (length, flags, source) =
                 socket2::SockRef::from(socket).recv_from_vectored(&mut slices)?;
             let source = source
@@ -70,8 +68,31 @@ async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, bo
     }
 }
 
+#[cfg(test)]
+async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, bool, SocketAddr)> {
+    // SAFETY: u8 与 MaybeUninit<u8> 布局相同；独占借用不跨 await，且 recv_from_vectored 不会写入未初始化字节。
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast(), buffer.len()) };
+    receive_uninit(socket, bytes).await
+}
+
+// 直接写入 UdpRecvSlab 未初始化空间；recvmsg 返回的 MSG_TRUNC 不丢失。
+async fn receive_into_slab(
+    socket: &UdpSocket,
+    slab: &mut UdpRecvSlab,
+) -> io::Result<(usize, bool, SocketAddr)> {
+    slab.ensure_spare();
+    let spare = slab.spare_capacity_mut();
+    let read_len = spare.len().min(65536);
+    let (length, truncated, source) = receive_uninit(socket, &mut spare[..read_len]).await?;
+    if !truncated {
+        // SAFETY: `recv_from_vectored` 已初始化 `length` 字节且未截断，不超过 `read_len`。
+        unsafe { slab.advance_mut(length.min(read_len)) };
+    }
+    Ok((length, truncated, source))
+}
+
 struct EncryptedPacket {
-    wire: Vec<u8>,
+    wire: bytes::BytesMut,
     source: SocketAddr,
     _budget: OwnedSemaphorePermit,
 }
@@ -82,24 +103,26 @@ async fn receiver(
     tx: mpsc::Sender<EncryptedPacket>,
     done: CancellationToken,
 ) -> io::Result<()> {
-    let mut buffer = vec![0; 65536];
+    let mut slab = UdpRecvSlab::shared(MAX_CIPHERTEXT + 1);
     loop {
         let received = tokio::select! {
             biased;
             _ = done.cancelled() => return Ok(()),
-            received = receive(&socket, &mut buffer) => received,
+            received = receive_into_slab(&socket, &mut slab) => received,
         };
         let (length, truncated, source) = received?;
         if truncated || length > MAX_CIPHERTEXT || length == 0 {
+            slab.discard();
             ctx.stats.drop_packet();
             continue;
         }
         let Ok(budget) = ctx.udp_bytes.clone().try_acquire_many_owned(length as u32) else {
+            slab.discard();
             ctx.stats.drop_packet();
             continue;
         };
         let packet = EncryptedPacket {
-            wire: buffer[..length].to_vec(),
+            wire: slab.take_mut(),
             source,
             _budget: budget,
         };
@@ -162,12 +185,13 @@ struct ModernReply {
     /// 回程地址。直连用 `recv_from` 的真实源地址；代理路径拿不到源地址，
     /// 用原目标（可能是域名），因此这里用 `Address` 而非 `SocketAddr`。
     target: Address,
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     _budget: OwnedSemaphorePermit,
 }
 
 struct Dispatcher {
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     prepared: Arc<Prepared>,
     tag: String,
     socket: Arc<UdpSocket>,
@@ -325,6 +349,7 @@ impl Dispatcher {
     }
 
     async fn process(&mut self, mut packet: EncryptedPacket, accepting: bool) -> io::Result<()> {
+        self.ctx = self.shared.snapshot_or(&self.ctx);
         let method = self.prepared.keys.method;
         let legacy_salt = if method.is_aead_2022() {
             None
@@ -562,8 +587,10 @@ impl Dispatcher {
         let task = self
             .readers
             .spawn(ctx.children.clone().track_future(async move {
-                let mut buffer = vec![0; 65536];
-                while let Ok((length, truncated, source)) = receive(&read, &mut buffer).await {
+                let mut slab = UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(1));
+                while let Ok((length, truncated, source)) =
+                    receive_into_slab(&read, &mut slab).await
+                {
                     let source = normalize(source);
                     if truncated
                         || length > ctx.limits.max_udp_payload
@@ -572,6 +599,7 @@ impl Dispatcher {
                             .unwrap_or_else(|error| error.into_inner())
                             .contains(&source)
                     {
+                        slab.discard();
                         ctx.stats.drop_packet();
                         continue;
                     }
@@ -580,6 +608,7 @@ impl Dispatcher {
                         .clone()
                         .try_acquire_many_owned(length.max(1) as u32)
                     else {
+                        slab.discard();
                         ctx.stats.drop_packet();
                         continue;
                     };
@@ -587,7 +616,7 @@ impl Dispatcher {
                         session,
                         generation,
                         target: Address::SocketAddress(source),
-                        payload: buffer[..length].to_vec(),
+                        payload: slab.take_bytes(),
                         _budget: budget,
                     };
                     if tx.try_send(reply).is_err() {
@@ -774,6 +803,7 @@ pub(crate) async fn serve(
     socket: UdpSocket,
     prepared: Arc<Prepared>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     tag: String,
     stop: CancellationToken,
     force: CancellationToken,
@@ -792,6 +822,7 @@ pub(crate) async fn serve(
     )));
     let mut dispatcher = Dispatcher {
         ctx: ctx.clone(),
+        shared,
         prepared,
         tag,
         socket,

@@ -29,12 +29,14 @@ use crate::{
     transport::v2ray_tunnel::dispatch,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     socket: UdpSocket,
     tls: Arc<rustls::ServerConfig>,
     config: Arc<Inbound>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -63,7 +65,8 @@ pub(crate) async fn serve(
                 let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else { continue };
                 let config = config.clone();
                 let vmess = vmess.clone();
-                let ctx = ctx.clone();
+                let ctx = shared.snapshot_or(&ctx);
+                let shared = shared.clone();
                 let stop = stop.clone();
                 let force = force.clone();
                 // 连接任务也可能在停机关闭后被暂停在「登记流」之前；登记父任务
@@ -74,7 +77,7 @@ pub(crate) async fn serve(
                     let _handshake_permit = handshake_permit;
                     let wait = Duration::from_millis(ctx.limits.handshake_timeout_ms);
                     let Ok(Ok(connection)) = timeout(wait, incoming).await else { return };
-                    let _ = serve_connection(connection, config, vmess, ctx, stop, force).await;
+                    let _ = serve_connection(connection, config, vmess, ctx, shared, stop, force).await;
                 }));
             }
             Some(_) = tasks.join_next() => {}
@@ -102,6 +105,7 @@ async fn serve_connection(
     config: Arc<Inbound>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
+    shared: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -120,7 +124,7 @@ async fn serve_connection(
                     + Duration::from_millis(ctx.limits.handshake_timeout_ms);
                 let config = config.clone();
                 let vmess = vmess.clone();
-                let ctx = ctx.clone();
+                let ctx = shared.snapshot_or(&ctx);
                 let tracker = ctx.children.clone();
                 streams.spawn(tracker.track_future(async move {
                     let stream = QuicStream { send, recv };

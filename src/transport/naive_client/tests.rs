@@ -18,7 +18,7 @@ fn fixture(version: NaiveHttpVersion, peer: std::net::SocketAddr) -> Fixture {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
     let key = dir.path().join("key.pem");
-    std::fs::write(&key, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key, cert.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -580,7 +580,7 @@ async fn routed_uot_budget_empty_packet_and_drop_release_all_permits() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
     let key = dir.path().join("key.pem");
-    std::fs::write(&key, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key, cert.signing_key.serialize_pem()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -616,7 +616,7 @@ async fn routed_uot_budget_empty_packet_and_drop_release_all_permits() {
     drop(held);
     flow.send(b"ok").await.unwrap();
     let packet = timeout(WAIT, flow.recv()).await.unwrap().unwrap();
-    assert_eq!(packet.payload, b"ok");
+    assert_eq!(packet.payload.as_ref(), b"ok");
     drop(packet);
     assert_eq!(ctx.udp_bytes.available_permits(), 4);
     flow.send(b"").await.unwrap();

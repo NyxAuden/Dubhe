@@ -8,7 +8,7 @@ pub struct HotReloadHandle {
     pub(super) probe_stop: Arc<std::sync::Mutex<CancellationToken>>,
     pub(super) probe_root: CancellationToken,
     pub(super) fingerprint: Option<serde_json::Value>,
-    pub(super) has_udp_listeners: bool,
+    pub(super) blocks_hot_reload: bool,
 }
 
 impl HotReloadHandle {
@@ -17,7 +17,7 @@ impl HotReloadHandle {
     /// 返回 `Ok(true)` 表示已热替换；`Ok(false)` 表示该配置需要完整重启；
     /// 错误表示新配置无效，旧实例保持运行。
     pub fn reload(&self, config: &Config) -> Result<bool> {
-        if self.has_udp_listeners {
+        if self.blocks_hot_reload {
             return Ok(false);
         }
         let Some(fingerprint) = &self.fingerprint else {

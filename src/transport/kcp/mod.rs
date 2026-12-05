@@ -79,6 +79,7 @@ pub(crate) async fn serve(
     config: Arc<Inbound>,
     vmess: Option<Arc<vmess::Prepared>>,
     ctx: Arc<Context>,
+    shared_ctx: Arc<crate::forward::SharedContext>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -162,7 +163,7 @@ pub(crate) async fn serve(
                 let config = config.clone();
                 let tls = tls.clone();
                 let vmess = vmess.clone();
-                let ctx = ctx.clone();
+                let ctx = shared_ctx.snapshot_or(&ctx);
                 let force = force.clone();
                 tasks.spawn(tracker.track_future(async move {
                     let _slot = slot;

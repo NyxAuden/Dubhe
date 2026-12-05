@@ -386,3 +386,139 @@ async fn splice_downlink(
     ktls.shutdown_write();
     Ok(())
 }
+
+/// 执行裸 TCP <-> 直连 TCP 的零拷贝双向 `splice(2)` 中继（适用于 SOCKS5 / Dokodemo / 明文入站）。
+pub(super) async fn relay_tcp_tcp(
+    client: TcpStream,
+    sniff_prefix: Vec<u8>,
+    target: TcpStream,
+    session: Option<Arc<Connection>>,
+    stats: Arc<Stats>,
+    user: Option<Arc<UserCounters>>,
+) -> io::Result<()> {
+    let _flow = stats.enter(Gauge::Tcp);
+    let _session_guard = session.clone();
+    let idle = stats.idle_timeout();
+
+    if !sniff_prefix.is_empty() {
+        check_session_open(session.as_ref())?;
+        write_all_tcp(&target, &sniff_prefix).await?;
+        stats.add_bytes(true, sniff_prefix.len());
+        if let Some(conn) = &session {
+            conn.add_upload(sniff_prefix.len() as u64);
+        }
+        // `sniff_prefix` 已在调用方归入 `user`，这里不再重复加 `user`。
+    }
+
+    let pipe_up = Pipe::new()?;
+    let pipe_dn = Pipe::new()?;
+    let active = Arc::new(AtomicBool::new(false));
+    let client_ref: &TcpStream = &client;
+    let target_ref: &TcpStream = &target;
+
+    let copy = async {
+        let up = splice_tcp_dir(
+            client_ref,
+            target_ref,
+            &pipe_up,
+            true,
+            session.as_ref(),
+            &stats,
+            user.as_ref(),
+            &active,
+        );
+        let dn = splice_tcp_dir(
+            target_ref,
+            client_ref,
+            &pipe_dn,
+            false,
+            session.as_ref(),
+            &stats,
+            user.as_ref(),
+            &active,
+        );
+        tokio::try_join!(up, dn)?;
+        Ok::<_, io::Error>(())
+    };
+
+    let Some(idle) = idle else {
+        return copy.await;
+    };
+    let watchdog_active = active.clone();
+    tokio::select! {
+        biased;
+        result = copy => result,
+        () = super::idle_watchdog(watchdog_active, idle) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "中继空闲超时"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn splice_tcp_dir(
+    src: &TcpStream,
+    dst: &TcpStream,
+    pipe: &Pipe,
+    uplink: bool,
+    session: Option<&Arc<Connection>>,
+    stats: &Stats,
+    user: Option<&Arc<UserCounters>>,
+    active: &AtomicBool,
+) -> io::Result<()> {
+    let src_fd = src.as_raw_fd();
+    let dst_fd = dst.as_raw_fd();
+    let pipe_rd = pipe.rd.as_raw_fd();
+    let pipe_wr = pipe.wr.as_raw_fd();
+
+    let mut in_pipe = 0usize;
+    loop {
+        check_session_open(session)?;
+        if in_pipe == 0 {
+            src.readable().await?;
+            match src.try_io(Interest::READABLE, || {
+                splice_once(src_fd, pipe_wr, DOWNLINK_SPLICE_CHUNK)
+            }) {
+                Ok(0) => break,
+                Ok(n) => {
+                    in_pipe = n;
+                    active.store(true, Ordering::Relaxed);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        while in_pipe > 0 {
+            check_session_open(session)?;
+            dst.writable().await?;
+            match dst.try_io(Interest::WRITABLE, || splice_once(pipe_rd, dst_fd, in_pipe)) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "直连 TCP splice 写入返回 0",
+                    ));
+                }
+                Ok(n) => {
+                    in_pipe -= n;
+                    active.store(true, Ordering::Relaxed);
+                    stats.add_bytes(uplink, n);
+                    if let Some(conn) = session {
+                        if uplink {
+                            conn.add_upload(n as u64);
+                        } else {
+                            conn.add_download(n as u64);
+                        }
+                    }
+                    if let Some(counter) = user {
+                        counter.add(uplink, n);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    shutdown_write_fd(dst_fd);
+    Ok(())
+}

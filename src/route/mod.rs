@@ -93,7 +93,7 @@ struct SuffixNode {
 }
 
 #[derive(Clone, Debug, Default)]
-struct SuffixTrie {
+pub(crate) struct SuffixTrie {
     root: SuffixNode,
     len: usize,
 }
@@ -103,7 +103,7 @@ impl SuffixTrie {
         self.len == 0
     }
 
-    fn insert_suffix(&mut self, raw: &str) {
+    pub(crate) fn insert_suffix(&mut self, raw: &str) {
         let core = raw.trim_start_matches('.');
         if core.is_empty() {
             return;
@@ -134,7 +134,7 @@ impl SuffixTrie {
         }
     }
 
-    fn matches(&self, domain: &str) -> bool {
+    pub(crate) fn matches(&self, domain: &str) -> bool {
         if self.len == 0 {
             return false;
         }
@@ -1388,17 +1388,6 @@ pub(crate) fn is_private_ip(ip: &IpAddr) -> bool {
 
 pub(crate) fn normalize_domain(domain: &str) -> String {
     domain.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// 域名后缀匹配：`example.com` 与 `.example.com` 都匹配自身及子域名，
-/// 但不会把 `badexample.com` 误判为后缀命中。
-pub(crate) fn matches_domain_suffix(domain: &str, suffix: &str) -> bool {
-    let core = suffix.trim_start_matches('.');
-    !core.is_empty()
-        && (domain == core
-            || domain
-                .strip_suffix(core)
-                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 #[cfg(test)]
