@@ -179,6 +179,11 @@ impl Connection {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// 等待管理接口请求关闭该连接；供 Linux `splice(2)` 等旁路直通中继即时响应强断。
+    pub async fn cancelled(&self) {
+        self.close.cancelled().await;
+    }
+
     pub fn add_upload(&self, bytes: u64) {
         self.upload.fetch_add(bytes, Ordering::Relaxed);
     }

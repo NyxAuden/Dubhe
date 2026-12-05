@@ -131,56 +131,31 @@ pub(crate) async fn serve(
     force: CancellationToken,
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
-    let peer = stream.peer_addr()?;
-    let local = stream.local_addr()?;
     let acceptor = tls.ok_or_else(|| io::Error::other("AnyTLS 入口需要 TLS"))?;
-    let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS TLS握手超时"))??;
-    let sni = accepted.server_name().map(str::to_owned);
-    let alpn = accepted
-        .alpn_protocol()
-        .map(<[u8]>::to_vec)
-        .and_then(|value| String::from_utf8(value).ok());
-    let fallbacks = prepared.fallbacks.as_slice();
-    let mut recording = crate::fallback::Recording::new(accepted);
-    let auth_attempt = timeout_at(deadline, read_password(&mut recording)).await;
-    let user = match auth_attempt {
-        Ok(Ok(password)) => authenticate(&password, &prepared.users).map(str::to_owned),
-        Ok(Err(error)) if fallbacks.is_empty() => return Err(error),
-        Err(_) if fallbacks.is_empty() => {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"));
-        }
-        _ => None,
+    let (mut accepted, user, handshake) = match crate::fallback::accept_tls_with_fallback(
+        stream,
+        &acceptor,
+        prepared.fallbacks.as_slice(),
+        &ctx,
+        handshake,
+        deadline,
+        "AnyTLS 认证失败",
+        async |recording| {
+            let password = read_password(recording).await?;
+            authenticate(&password, &prepared.users)
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "AnyTLS 认证失败"))
+        },
+    )
+    .await?
+    {
+        crate::fallback::TlsAuthOutcome::Authenticated {
+            stream,
+            value,
+            handshake,
+        } => (stream, value, handshake),
+        crate::fallback::TlsAuthOutcome::Fallback => return Ok(()),
     };
-    let Some(user) = user else {
-        if fallbacks.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "AnyTLS 认证失败",
-            ));
-        }
-        drop(handshake);
-        return match crate::fallback::relay(
-            recording,
-            fallbacks,
-            peer,
-            local,
-            &ctx,
-            sni.as_deref(),
-            alpn.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => Ok(()),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "AnyTLS 认证失败",
-            )),
-        };
-    };
-    // 认证成功后立即剥离 Recording，避免会话期产生任何额外字节复制开销。
-    let mut accepted = recording.into_inner();
     timeout_at(deadline, read_handshake_padding(&mut accepted))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 认证超时"))??;

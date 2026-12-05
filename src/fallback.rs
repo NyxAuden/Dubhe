@@ -39,9 +39,83 @@ impl<S> Recording<S> {
         (self.recorded, self.io, self.overflow)
     }
 
-    #[cfg_attr(not(feature = "anytls"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "trojan", feature = "vless", feature = "anytls")),
+        allow(dead_code)
+    )]
     pub(crate) fn into_inner(self) -> S {
         self.io
+    }
+}
+
+#[cfg(any(feature = "trojan", feature = "vless", feature = "anytls"))]
+pub(crate) enum TlsAuthOutcome<T> {
+    Authenticated {
+        stream: crate::tls::ServerTlsStream,
+        value: T,
+        handshake: crate::admission::HandshakePermits,
+    },
+    Fallback,
+}
+
+/// 统一的「TLS `accept_tcp` + `Recording` + 协议认证 + Fallback 回放」入站流程。
+///
+/// - 始终经由 `ServerTls::accept_tcp` 建连以保留 Linux kTLS / `splice(2)` 能力；
+/// - 认证成功后立即剥离 `Recording` 返回底层 `ServerTlsStream`，避免回放缓冲留在数据面；
+/// - 未配置 `fallbacks` 时原样透传认证错误或超时；配置了 `fallbacks` 时释放握手并发槽并
+///   将已消费字节交给 `fallback::relay`，无匹配目标则 fail-closed 返回 `PermissionDenied`。
+#[cfg(any(feature = "trojan", feature = "vless", feature = "anytls"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn accept_tls_with_fallback<T, F>(
+    stream: tokio::net::TcpStream,
+    acceptor: &crate::tls::ServerTls,
+    fallbacks: &[Fallback],
+    ctx: &Context,
+    handshake: crate::admission::HandshakePermits,
+    deadline: tokio::time::Instant,
+    auth_error: &'static str,
+    authenticate: F,
+) -> io::Result<TlsAuthOutcome<T>>
+where
+    F: std::ops::AsyncFnOnce(&mut Recording<crate::tls::ServerTlsStream>) -> io::Result<T>,
+{
+    let peer = stream.peer_addr()?;
+    let local = stream.local_addr()?;
+    let tls_stream = tokio::time::timeout_at(deadline, acceptor.accept_tcp(stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
+    let sni = tls_stream.server_name().map(str::to_owned);
+    let alpn = tls_stream
+        .alpn_protocol()
+        .map(<[u8]>::to_vec)
+        .and_then(|value| String::from_utf8(value).ok());
+    let mut recording = Recording::new(tls_stream);
+    let attempt = tokio::time::timeout_at(deadline, authenticate(&mut recording)).await;
+    match attempt {
+        Ok(Ok(value)) => Ok(TlsAuthOutcome::Authenticated {
+            stream: recording.into_inner(),
+            value,
+            handshake,
+        }),
+        Ok(Err(error)) if fallbacks.is_empty() => Err(error),
+        Err(_) if fallbacks.is_empty() => Err(io::Error::new(io::ErrorKind::TimedOut, "认证超时")),
+        _ => {
+            drop(handshake);
+            match relay(
+                recording,
+                fallbacks,
+                peer,
+                local,
+                ctx,
+                sni.as_deref(),
+                alpn.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => Ok(TlsAuthOutcome::Fallback),
+                Err(_) => Err(io::Error::new(io::ErrorKind::PermissionDenied, auth_error)),
+            }
+        }
     }
 }
 

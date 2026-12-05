@@ -1067,79 +1067,45 @@ impl TcpHandler for TrojanTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             stream.set_nodelay(true)?;
-            let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
-            let peer = stream.peer_addr()?;
-            let local = stream.local_addr()?;
-            let tls_stream = timeout(deadline, self.tls.accept_tcp(stream))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
-            let sni = tls_stream.server_name().map(str::to_owned);
-            let alpn = tls_stream
-                .alpn_protocol()
-                .map(<[u8]>::to_vec)
-                .and_then(|value| String::from_utf8(value).ok());
-            let mut stream = crate::fallback::Recording::new(tls_stream);
-            let attempt = timeout(deadline, async {
-                if self.fallbacks.is_empty() {
-                    trojan::handshake_prepared(&mut stream, &self.users).await
-                } else {
-                    trojan::read_request_prepared(&mut stream, &self.users).await
-                }
-            })
-            .await;
-            match attempt {
-                Ok(Ok(request)) => {
-                    drop(conn.handshake);
-                    match request.command {
-                        Command::Connect => {
-                            // 认证成功后立即剥离 Recording，释放回放缓冲并允许 Linux kTLS + 直连走 splice(2)。
-                            serve_trojan_connect_tls(
-                                stream.into_inner(),
-                                &self.tag,
-                                conn.ctx,
-                                &request,
-                            )
-                            .await
-                        }
-                        Command::UdpAssociate => {
-                            udp::trojan(
-                                stream.into_inner(),
-                                conn.ctx,
-                                self.tag.clone(),
-                                request.user.as_deref(),
-                            )
-                            .await
-                        }
-                        Command::Bind => Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "该协议不支持 BIND",
-                        )),
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
+            let (stream, request, handshake) = match crate::fallback::accept_tls_with_fallback(
+                stream,
+                &self.tls,
+                &self.fallbacks,
+                &conn.ctx,
+                conn.handshake,
+                deadline,
+                "Trojan 认证失败",
+                async |recording| {
+                    if self.fallbacks.is_empty() {
+                        trojan::handshake_prepared(recording, &self.users).await
+                    } else {
+                        trojan::read_request_prepared(recording, &self.users).await
                     }
+                },
+            )
+            .await?
+            {
+                crate::fallback::TlsAuthOutcome::Authenticated {
+                    stream,
+                    value,
+                    handshake,
+                } => (stream, value, handshake),
+                crate::fallback::TlsAuthOutcome::Fallback => return Ok(()),
+            };
+            drop(handshake);
+            match request.command {
+                Command::Connect => {
+                    serve_trojan_connect_tls(stream, &self.tag, conn.ctx, &request).await
                 }
-                Ok(Err(error)) if self.fallbacks.is_empty() => Err(error),
-                Err(_) if self.fallbacks.is_empty() => {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "认证超时"))
+                Command::UdpAssociate => {
+                    udp::trojan(stream, conn.ctx, self.tag.clone(), request.user.as_deref()).await
                 }
-                _ => {
-                    drop(conn.handshake);
-                    match crate::fallback::relay(
-                        stream,
-                        &self.fallbacks,
-                        peer,
-                        local,
-                        &conn.ctx,
-                        sni.as_deref(),
-                        alpn.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(()) => Ok(()),
-                        Err(_) => Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Trojan 认证失败",
-                        )),
-                    }
-                }
+                Command::Bind => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "该协议不支持 BIND",
+                )),
             }
         })
     }
@@ -1301,28 +1267,10 @@ impl TcpHandler for VlessTcpHandler {
                 )
                 .await;
             }
-            if self.fallbacks.is_empty() && self.vless_encryption.is_none() {
-                let mut tls_stream = timeout(deadline, acceptor.accept_tcp(stream))
+            if let Some(decryption) = &self.vless_encryption {
+                let tls_stream = timeout(deadline, acceptor.accept_tcp(stream))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
-                let request = timeout(
-                    deadline,
-                    vless::handshake_with_xudp_prepared(&mut tls_stream, &self.users, self.xudp),
-                )
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "认证超时"))??;
-                drop(conn.handshake);
-                return serve_plain_vless_tls(
-                    tls_stream, request, &self.tag, conn.ctx, deadline, self.xudp,
-                )
-                .await;
-            }
-            let peer = stream.peer_addr()?;
-            let local = stream.local_addr()?;
-            let tls_stream = timeout(deadline, acceptor.accept_tcp(stream))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS超时"))??;
-            if let Some(decryption) = &self.vless_encryption {
                 let mut stream = timeout(deadline, decryption.accept(tls_stream))
                     .await
                     .map_err(|_| {
@@ -1340,58 +1288,34 @@ impl TcpHandler for VlessTcpHandler {
                 )
                 .await;
             }
-            let sni = tls_stream.server_name().map(str::to_owned);
-            let alpn = tls_stream
-                .alpn_protocol()
-                .map(<[u8]>::to_vec)
-                .and_then(|value| String::from_utf8(value).ok());
-            let mut stream = crate::fallback::Recording::new(tls_stream);
-            let attempt = timeout(deadline, async {
-                if self.fallbacks.is_empty() {
-                    vless::handshake_with_xudp_prepared(&mut stream, &self.users, self.xudp).await
-                } else {
-                    vless::read_plain_request_prepared(&mut stream, &self.users, self.xudp).await
-                }
-            })
-            .await;
-            match attempt {
-                Ok(Ok(request)) => {
-                    drop(conn.handshake);
-                    serve_plain_vless_tls(
-                        stream.into_inner(),
-                        request,
-                        &self.tag,
-                        conn.ctx,
-                        deadline,
-                        self.xudp,
-                    )
-                    .await
-                }
-                Ok(Err(error)) if self.fallbacks.is_empty() => Err(error),
-                Err(_) if self.fallbacks.is_empty() => {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "认证超时"))
-                }
-                _ => {
-                    drop(conn.handshake);
-                    match crate::fallback::relay(
-                        stream,
-                        &self.fallbacks,
-                        peer,
-                        local,
-                        &conn.ctx,
-                        sni.as_deref(),
-                        alpn.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(()) => Ok(()),
-                        Err(_) => Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "VLESS 认证失败",
-                        )),
+            let absolute = tokio::time::Instant::now() + deadline;
+            let (stream, request, handshake) = match crate::fallback::accept_tls_with_fallback(
+                stream,
+                acceptor,
+                &self.fallbacks,
+                &conn.ctx,
+                conn.handshake,
+                absolute,
+                "VLESS 认证失败",
+                async |recording| {
+                    if self.fallbacks.is_empty() {
+                        vless::handshake_with_xudp_prepared(recording, &self.users, self.xudp).await
+                    } else {
+                        vless::read_plain_request_prepared(recording, &self.users, self.xudp).await
                     }
-                }
-            }
+                },
+            )
+            .await?
+            {
+                crate::fallback::TlsAuthOutcome::Authenticated {
+                    stream,
+                    value,
+                    handshake,
+                } => (stream, value, handshake),
+                crate::fallback::TlsAuthOutcome::Fallback => return Ok(()),
+            };
+            drop(handshake);
+            serve_plain_vless_tls(stream, request, &self.tag, conn.ctx, deadline, self.xudp).await
         })
     }
 }

@@ -95,6 +95,13 @@ fn check_session_open(session: Option<&Arc<Connection>>) -> io::Result<()> {
     Ok(())
 }
 
+async fn session_cancelled(session: Option<&Arc<Connection>>) {
+    match session {
+        Some(conn) => conn.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn write_all_tcp(tcp: &TcpStream, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         tcp.writable().await?;
@@ -178,14 +185,20 @@ pub(super) async fn relay_ktls_tcp(
         Ok::<_, io::Error>(())
     };
 
-    let Some(idle) = idle else {
-        return copy.await;
-    };
     let watchdog_active = active.clone();
+    let idle_fut = async move {
+        match idle {
+            Some(duration) => super::relay::idle_watchdog(watchdog_active, duration).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
+        () = session_cancelled(session.as_ref()) => {
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "连接已被管理接口关闭"))
+        }
         result = copy => result,
-        () = super::idle_watchdog(watchdog_active, idle) => {
+        () = idle_fut => {
             Err(io::Error::new(io::ErrorKind::TimedOut, "中继空闲超时"))
         }
     }
@@ -441,14 +454,20 @@ pub(super) async fn relay_tcp_tcp(
         Ok::<_, io::Error>(())
     };
 
-    let Some(idle) = idle else {
-        return copy.await;
-    };
     let watchdog_active = active.clone();
+    let idle_fut = async move {
+        match idle {
+            Some(duration) => super::relay::idle_watchdog(watchdog_active, duration).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
+        () = session_cancelled(session.as_ref()) => {
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "连接已被管理接口关闭"))
+        }
         result = copy => result,
-        () = super::idle_watchdog(watchdog_active, idle) => {
+        () = idle_fut => {
             Err(io::Error::new(io::ErrorKind::TimedOut, "中继空闲超时"))
         }
     }
