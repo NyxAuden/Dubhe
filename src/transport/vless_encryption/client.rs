@@ -421,7 +421,6 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::*;
     use crate::config::vless_encryption::{AuthenticationKey, Decryption};
     use tokio::io::AsyncReadExt;

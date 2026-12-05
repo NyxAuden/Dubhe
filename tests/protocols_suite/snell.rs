@@ -8,7 +8,7 @@
 
 use crate::common;
 // 复用同一 v6 shaped 编解码源做端到端接线；其内部测试另有独立 Python 参考向量。
-#[path = "../../src/protocol/snell_v6.rs"]
+#[path = "../../src/protocol/snell_v6/mod.rs"]
 mod snell_v6;
 
 use aes_gcm::{
