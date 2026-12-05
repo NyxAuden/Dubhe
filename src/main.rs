@@ -639,7 +639,8 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
 
                 if can_overlap_rebind(&config, &new_config) {
                     // Linux SO_REUSEPORT 重叠重绑：先绑新实例并等其 ready，再取消旧实例；
-                    // 候选绑定或 API 准备失败时，旧实例 0 中断继续服务。
+                    // 候选绑定或 API 准备失败时，旧实例 0 中断继续服务，并按状态契约报告
+                    // `rolled_back + candidate_bind_failed`。
                     let pending_api = match prepare_api_transition(
                         persistent_admin.as_ref(),
                         new_config.api.as_ref(),
@@ -650,9 +651,9 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                             apply.finish(
                                 attempt,
                                 ApplyMode::Rebind,
-                                ApplyResult::Rejected,
+                                ApplyResult::RolledBack,
                                 Some(ApplyErrorCode::CandidateBindFailed),
-                                None,
+                                config.deployment_id.clone(),
                             );
                             continue;
                         }
@@ -664,9 +665,9 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                             apply.finish(
                                 attempt,
                                 ApplyMode::Rebind,
-                                ApplyResult::Rejected,
+                                ApplyResult::RolledBack,
                                 Some(ApplyErrorCode::CandidateBindFailed),
-                                None,
+                                config.deployment_id.clone(),
                             );
                             continue;
                         }
@@ -676,13 +677,6 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     let next_binding = PersistentAdmin::binding(&next);
                     let next_stop = CancellationToken::new();
                     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                    apply.stage_commit(
-                        attempt,
-                        ApplyMode::Rebind,
-                        ApplyResult::Applied,
-                        None,
-                        new_config.deployment_id.clone(),
-                    );
                     let mut next_running = tokio::spawn(
                         next.with_apply_state(apply.clone())
                             .with_ready_signal(ready_tx)
@@ -713,12 +707,36 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                             tracing::error!(event = "reload_bind", reason = %error);
                         }
                         let old_stop = std::mem::replace(&mut stop, next_stop);
-                        let old_running = std::mem::replace(&mut running, next_running);
+                        let mut old_running = std::mem::replace(&mut running, next_running);
                         old_stop.cancel();
-                        draining = Some(old_running);
+                        // 给旧实例最多 100ms 快速退场：空闲旧实例毫秒级释放所有旧监听 FD；
+                        // 若仍有存量长连接，所有旧 accept 循环已完成 `drop(socket)`，转交后台
+                        // `draining` 槽继续优雅排空。
+                        let finished_fast = tokio::select! {
+                            biased;
+                            _ = interrupt.recv() => { exit = true; false }
+                            _ = terminate.recv() => { exit = true; false }
+                            res = &mut old_running => {
+                                if let Ok(Err(error)) = res {
+                                    tracing::error!(event = "reload_drain", reason = %error);
+                                }
+                                true
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => false,
+                        };
+                        if !finished_fast {
+                            draining = Some(old_running);
+                        }
                         config = new_config;
                         reload = next_reload;
                         hot = next_hot;
+                        apply.finish(
+                            attempt,
+                            ApplyMode::Rebind,
+                            ApplyResult::Applied,
+                            None,
+                            config.deployment_id.clone(),
+                        );
                         tracing::info!(event = "reload_overlap_rebind");
                         if exit {
                             break;
@@ -733,9 +751,9 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     apply.finish(
                         attempt,
                         ApplyMode::Rebind,
-                        ApplyResult::Rejected,
+                        ApplyResult::RolledBack,
                         Some(ApplyErrorCode::CandidateBindFailed),
-                        None,
+                        config.deployment_id.clone(),
                     );
                     continue;
                 }
