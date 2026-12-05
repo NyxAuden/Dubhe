@@ -1,0 +1,28 @@
+[package]
+name = "dubhe-config"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "Configuration schema and static validation for the dubhe proxy kernel"
+
+[features]
+default = []
+shadowsocks = ["dep:shadowsocks"]
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+dubhe-core = { workspace = true }
+dubhe-tls = { workspace = true }
+http = { workspace = true }
+ipnet = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shadowsocks = { workspace = true, optional = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

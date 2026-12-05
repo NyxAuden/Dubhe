@@ -850,17 +850,20 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "blake3",
- "boringtun",
  "bytes",
  "chacha20poly1305 0.11.0",
  "clap",
  "crc32fast",
  "cryptoxide",
  "ctr",
+ "dubhe-config",
  "dubhe-core",
+ "dubhe-dns",
  "dubhe-geo",
  "dubhe-mux",
  "dubhe-tls",
+ "dubhe-tools",
+ "dubhe-wg",
  "futures-util",
  "h2",
  "h3",
@@ -884,7 +887,6 @@ dependencies = [
  "sha2 0.10.9",
  "shadowsocks",
  "shake",
- "smoltcp",
  "socket2",
  "subtle",
  "tempfile",
@@ -901,15 +903,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "dubhe-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "dubhe-core",
+ "dubhe-tls",
+ "http",
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "shadowsocks",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "dubhe-core"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "ipnet",
  "serde",
  "serde_json",
  "socket2",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "dubhe-dns"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "dubhe-config",
+ "dubhe-core",
+ "dubhe-tls",
+ "h2",
+ "hickory-resolver",
+ "http",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -955,6 +993,36 @@ dependencies = [
  "tokio-rustls",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "dubhe-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "dubhe-config",
+ "dubhe-tls",
+ "ml-kem",
+ "serde_json",
+]
+
+[[package]]
+name = "dubhe-wg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "boringtun",
+ "dubhe-config",
+ "dubhe-core",
+ "getrandom 0.4.3",
+ "ipnet",
+ "smoltcp",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

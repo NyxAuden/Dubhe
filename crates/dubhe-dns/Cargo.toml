@@ -1,0 +1,21 @@
+[package]
+name = "dubhe-dns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "DNS resolver (UDP/DoT/DoH, Singleflight, SuffixTrie rules) for dubhe"
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+dubhe-config = { workspace = true }
+dubhe-core = { workspace = true }
+dubhe-tls = { workspace = true }
+h2 = { workspace = true }
+hickory-resolver = { workspace = true }
+http = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }

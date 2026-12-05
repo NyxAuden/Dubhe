@@ -7,14 +7,14 @@ use std::{
 };
 
 use base64::Engine as _;
-use boringtun::{
+use common::{Echo, Running};
+use dubhe::Config;
+use dubhe_wg::boringtun::{
     noise::{Tunn, TunnResult},
     x25519,
 };
-use common::{Echo, Running};
-use dubhe::Config;
-use serde_json::{Value, json};
-use smoltcp::{
+use dubhe_wg::smoltcp::{
+    self,
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::{tcp, udp},
@@ -23,6 +23,7 @@ use smoltcp::{
         HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address,
     },
 };
+use serde_json::{Value, json};
 use tokio::net::UdpSocket;
 
 const DATAGRAM: usize = 65_535 + 64;

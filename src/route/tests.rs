@@ -272,7 +272,7 @@ mod geo_expand_tests {
             eprintln!(
                 "rule0: domains={} suffix={} keyword={} regex={} inbounds={:?} networks={:?}",
                 rule.domain_group.exact.len(),
-                rule.domain_suffix.len,
+                rule.domain_suffix.len(),
                 rule.domain_keyword.len(),
                 rule.domain_regex.as_ref().map_or(0, regex::RegexSet::len),
                 rule.inbounds,
@@ -1499,5 +1499,113 @@ mod mux_udp_reverse_tests {
             selected.udp_proxied().is_err(),
             "Mux UDP 必须对 reverse 失败关闭"
         );
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn convert_mixed_domain_kinds_stay_a_union() {
+        let value = serde_json::json!({
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {
+                    "tag": "node",
+                    "protocol": "socks",
+                    "settings": {"servers": [{"address": "127.0.0.2", "port": 1080}]}
+                },
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {"rules": [{
+                "type": "field",
+                "domain": ["domain:ads.example", "keyword:tracker"],
+                "outboundTag": "direct"
+            }]}
+        });
+        let converted = crate::convert::from_xray(&value.to_string(), None).expect("应可转换");
+        let router = Router::new(&converted.config).expect("路由应可编译");
+        let select = |host: &str| {
+            router.select(
+                "in",
+                Network::Tcp,
+                &Target {
+                    host: Host::Domain(host.into()),
+                    port: 443,
+                },
+            )
+        };
+        assert_eq!(select("x.ads.example"), OutboundKind::Direct);
+        assert_eq!(select("cdn.tracker.example"), OutboundKind::Direct);
+        assert_ne!(select("other.example"), OutboundKind::Direct);
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn convert_bare_domain_is_a_substring_match_like_xray() {
+        let text = serde_json::json!({
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "node", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.2", "port": 1080}]}},
+                {"tag": "block", "protocol": "blackhole"}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["example.com"], "outboundTag": "block"}
+            ]}
+        })
+        .to_string();
+        let converted = crate::convert::from_xray(&text, None).expect("应可转换");
+        let rendered = serde_json::to_value(&converted.json).unwrap();
+        assert_eq!(
+            rendered["route"]["rules"][0]["domain_keyword"][0], "example.com",
+            "裸域名必须落到子串条件：{rendered}"
+        );
+        let router = Router::new(&converted.config).expect("路由应可编译");
+        let select = |host: &str| {
+            router.select(
+                "in",
+                Network::Tcp,
+                &Target {
+                    host: Host::Domain(host.into()),
+                    port: 443,
+                },
+            )
+        };
+        assert_eq!(select("example.com"), OutboundKind::Reject);
+        assert_eq!(select("www.example.com"), OutboundKind::Reject);
+        assert_eq!(select("notexample.com"), OutboundKind::Reject);
+        assert_ne!(select("other.test"), OutboundKind::Reject);
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn convert_dotless_becomes_the_same_regex() {
+        let text = serde_json::json!({
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "node", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.2", "port": 1080}]}},
+                {"tag": "block", "protocol": "blackhole"}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["dotless:"], "outboundTag": "block"}
+            ]}
+        })
+        .to_string();
+        let converted = crate::convert::from_xray(&text, None).expect("应可转换");
+        let rendered = serde_json::to_value(&converted.json).unwrap();
+        assert_eq!(
+            rendered["route"]["rules"][0]["domain_regex"][0], "^[^.]*$",
+            "{rendered}"
+        );
+        let router = Router::new(&converted.config).expect("路由应可编译");
+        let select = |host: &str| {
+            router.select(
+                "in",
+                Network::Tcp,
+                &Target {
+                    host: Host::Domain(host.into()),
+                    port: 443,
+                },
+            )
+        };
+        assert_eq!(select("localhost"), OutboundKind::Reject);
+        assert_ne!(select("a.b"), OutboundKind::Reject);
     }
 }

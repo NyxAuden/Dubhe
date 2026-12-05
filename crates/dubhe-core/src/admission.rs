@@ -5,6 +5,9 @@
 
 use std::sync::Arc;
 
+/// Tokio `Semaphore` 允许的单信号量最大许可数，供配置校验层无需直接依赖 `tokio` 时引用。
+pub const MAX_SEMAPHORE_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
 /// 按源 IP 计数的在途握手槽。
 ///
 /// 存在的理由：全局 `max_handshakes` 是每个入口一个闸门，单个 IP 开满它就

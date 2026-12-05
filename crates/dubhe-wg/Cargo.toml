@@ -1,0 +1,25 @@
+[package]
+name = "dubhe-wg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-3.0-only"
+description = "Userspace WireGuard client & server (boringtun + smoltcp) for dubhe"
+
+[features]
+default = []
+fuzzing = []
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+boringtun = { workspace = true }
+dubhe-config = { workspace = true }
+dubhe-core = { workspace = true }
+getrandom = { workspace = true }
+ipnet = { workspace = true }
+smoltcp = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

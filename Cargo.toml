@@ -44,7 +44,7 @@ vmess = [
     "dep:shake",
 ]
 trojan = []
-shadowsocks = ["dep:shadowsocks"]
+shadowsocks = ["dep:shadowsocks", "dubhe-config/shadowsocks"]
 quic = ["dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "dep:futures-util"]
 hysteria2 = ["quic", "dep:blake2"]
 tuic = ["quic"]
@@ -55,19 +55,23 @@ shadowtls = []
 transport-http = ["dep:tokio-tungstenite", "dep:tungstenite", "dep:futures-util", "dep:prost"]
 transport-quic = ["quic"]
 transport-kcp = []
-wireguard = ["dep:boringtun", "dep:smoltcp"]
+wireguard = ["dep:dubhe-wg"]
 nw3 = ["dep:nowhere"]
 geo = ["dep:dubhe-geo"]
-tools = []
+tools = ["dep:dubhe-tools"]
 
 # 仅用于独立 fuzz 包暴露公开解析入口；生产构建不启用。
-fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "hysteria2", "wireguard", "transport-http"]
+fuzzing = ["vless", "vmess", "trojan", "snell", "tuic", "hysteria2", "wireguard", "dubhe-wg/fuzzing", "transport-http"]
 
 [dependencies]
+dubhe-config = { workspace = true }
 dubhe-core = { workspace = true }
+dubhe-dns = { workspace = true }
 dubhe-geo = { workspace = true, optional = true }
 dubhe-mux = { workspace = true, optional = true }
 dubhe-tls = { workspace = true }
+dubhe-tools = { workspace = true, optional = true }
+dubhe-wg = { workspace = true, optional = true }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
@@ -87,7 +91,6 @@ prost = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 quinn-proto = { workspace = true, optional = true }
 shake = { workspace = true, optional = true }
-hickory-resolver = { workspace = true }
 http = { workspace = true }
 ml-kem = { workspace = true }
 nowhere = { workspace = true, optional = true }
@@ -102,8 +105,6 @@ rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-boringtun = { workspace = true, optional = true }
-smoltcp = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 subtle = { workspace = true }
 socket2 = { workspace = true }
@@ -122,6 +123,7 @@ libc = "0.2"
 
 [dev-dependencies]
 aes = "0.9"
+hickory-resolver = { workspace = true }
 prost = { workspace = true }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = { workspace = true }
@@ -168,10 +170,14 @@ default-members = [".", "crates/*"]
 exclude = ["fuzz", "vendor/blake3", "vendor/h3", "vendor/h3-quinn", "vendor/h3-datagram", "vendor/nowhere", "vendor/quinn-proto"]
 
 [workspace.dependencies]
+dubhe-config = { path = "crates/dubhe-config" }
 dubhe-core = { path = "crates/dubhe-core" }
+dubhe-dns = { path = "crates/dubhe-dns" }
 dubhe-geo = { path = "crates/dubhe-geo" }
 dubhe-mux = { path = "crates/dubhe-mux" }
 dubhe-tls = { path = "crates/dubhe-tls" }
+dubhe-tools = { path = "crates/dubhe-tools" }
+dubhe-wg = { path = "crates/dubhe-wg" }
 aes = { version = "=0.9.4", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"

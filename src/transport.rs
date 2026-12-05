@@ -61,7 +61,7 @@ pub(crate) mod websocket;
 #[cfg(feature = "wireguard")]
 pub(crate) mod wireguard;
 #[cfg(feature = "wireguard")]
-pub(crate) mod wireguard_server;
+pub(crate) use dubhe_wg::server as wireguard_server;
 #[cfg(feature = "transport-http")]
 pub(crate) mod xhttp;
 #[cfg(feature = "transport-http")]

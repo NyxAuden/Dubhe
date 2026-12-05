@@ -217,7 +217,7 @@ async fn every_record_mode_and_obfs_keep_single_salt_nonce_and_first_message_acr
     ] {
         let mut options = options(version, mode);
         options.obfs_mode = obfs.map(str::to_owned);
-        let selected = options.record_mode();
+        let selected = super::super::record_mode(&options);
         let psk = options.psk.0.as_bytes().to_vec();
         let pool = Arc::new(Pool::default());
         let tracker = TaskTracker::new();

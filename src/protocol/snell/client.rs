@@ -70,6 +70,17 @@ fn reply(bytes: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
+pub(crate) fn record_mode(options: &SnellClientOptions) -> Mode {
+    if options.version != 6 {
+        return Mode::Shaped;
+    }
+    match options.mode.as_deref() {
+        Some("unshaped") => Mode::Unshaped,
+        Some("unsafe-raw") => Mode::UnsafeRaw,
+        _ => Mode::Default,
+    }
+}
+
 async fn begin(
     stream: Upstream,
     options: &SnellClientOptions,
@@ -79,7 +90,7 @@ async fn begin(
         .validate()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Snell出站参数无效"))?;
     let bytes = request(options, target)?;
-    let mode = options.record_mode();
+    let mode = record_mode(options);
     let obfs = super::obfs::Mode::parse(options.obfs_mode.as_deref())?;
     let stream = if obfs != super::obfs::Mode::None {
         let local = stream.local_addr().ok();
@@ -128,7 +139,7 @@ pub(crate) async fn connect(
 ) -> io::Result<ClientStream> {
     let (read, write) = begin(stream, options, Some(target)).await?;
     let maximum = write.max_payload();
-    let mode = options.record_mode();
+    let mode = record_mode(options);
     let psk = options.psk.0.as_bytes().to_vec();
     // 固定上游可将ReplyTunnel与目标首次响应合并，必须先允许业务写入。
     // future从salt开始拥有整个首应答解析，外层read取消后仍保留已读位置。
@@ -408,7 +419,7 @@ pub(crate) async fn open_udp(
         }
     }
     let (raw, write) = begin(stream, options, None).await?;
-    let (read, cached) = read_reply(raw, options.record_mode(), options.psk.0.as_bytes()).await?;
+    let (read, cached) = read_reply(raw, record_mode(options), options.psk.0.as_bytes()).await?;
     if !cached.is_empty() {
         return Err(invalid("Snell UDP首应答含多余数据"));
     }

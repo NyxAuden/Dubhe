@@ -2,8 +2,8 @@
 //! 全部只连接回环，不运行官方客户端，不改变系统网络。
 use crate::common;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use boringtun::x25519;
 use common::{Echo, Running};
+use dubhe_wg::boringtun::x25519;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{

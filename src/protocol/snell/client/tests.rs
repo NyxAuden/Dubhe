@@ -108,7 +108,7 @@ async fn owned_record_futures_preserve_cancelled_write_and_first_reply() {
         (6, Some("unsafe-raw")),
     ] {
         let options = options(version, mode);
-        let selected = options.record_mode();
+        let selected = record_mode(&options);
         let psk = options.psk.0.as_bytes().to_vec();
         let (wire, mut peer) = tokio::io::duplex(16384);
         let blocked = Arc::new(AtomicBool::new(false));

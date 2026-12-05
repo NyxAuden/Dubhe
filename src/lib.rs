@@ -1,15 +1,15 @@
 //! 独立服务端内核：协议处理与共享运行机制分离。
 mod admin;
+pub use dubhe_config as config;
 pub(crate) use dubhe_core::admission;
 pub use dubhe_core::apply;
-pub mod config;
 pub(crate) use dubhe_core::connections;
-#[cfg(feature = "tools")]
-pub mod convert;
-pub mod dns;
-#[cfg(feature = "tools")]
-pub mod export;
 pub use dubhe_core::extensions;
+pub use dubhe_dns as dns;
+#[cfg(feature = "tools")]
+pub use dubhe_tools::convert;
+#[cfg(feature = "tools")]
+pub use dubhe_tools::export;
 #[cfg(any(feature = "vless", feature = "trojan"))]
 mod fallback;
 pub mod forward;

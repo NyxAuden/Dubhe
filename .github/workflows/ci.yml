@@ -85,7 +85,7 @@ jobs:
       - name: Check --features fuzzing
         run: cargo clippy --locked --no-default-features --features fuzzing --all-targets -- -D warnings
       - name: Test standalone workspace crates
-        run: cargo test --locked -p dubhe-core -p dubhe-geo -p dubhe-mux -p dubhe-tls
+        run: cargo test --locked -p dubhe-core -p dubhe-geo -p dubhe-mux -p dubhe-tls -p dubhe-config -p dubhe-tools -p dubhe-dns -p dubhe-wg
 
   latest-stable:
     name: latest-stable

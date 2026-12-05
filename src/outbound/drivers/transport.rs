@@ -163,7 +163,8 @@ impl OutboundDriver for Nw3VectorDriver {
                 .connect_udp(&host, target.port)
                 .await
                 .map_err(|error| io::Error::other(format!("NW3 UDP Flow 打开失败: {error}")))?;
-            Ok(Box::new(flow) as Box<dyn crate::transport::tunnel_udp::DatagramSession>)
+            Ok(Box::new(crate::transport::tunnel_udp::Nw3Datagram(flow))
+                as Box<dyn crate::transport::tunnel_udp::DatagramSession>)
         })
     }
 }

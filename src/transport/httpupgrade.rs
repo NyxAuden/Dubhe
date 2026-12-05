@@ -91,15 +91,6 @@ pub(crate) async fn serve(
     }
 }
 
-impl Inbound {
-    fn httpupgrade(&self) -> Option<&HttpUpgrade> {
-        match &self.transport {
-            Some(crate::config::InboundTransport::HttpUpgrade(httpupgrade)) => Some(httpupgrade),
-            _ => None,
-        }
-    }
-}
-
 /// 成功时 101 已完整写出，`early` 是升级前同一 TCP 段里夹带的业务字节。
 async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
