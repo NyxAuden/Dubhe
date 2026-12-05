@@ -44,7 +44,6 @@ impl TcpHandler for VlessTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let has_vision = self.users.has_vision();
             let Some(acceptor) = &self.tls else {
@@ -197,7 +196,6 @@ impl TcpHandler for VlessRealityTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let absolute = tokio::time::Instant::now() + deadline;
             let has_vision = self.users.has_vision();

@@ -51,17 +51,19 @@ pub(super) async fn bind_tcp_inbound(
                     .is_some_and(|(_, udp)| udp)
         );
     let (socket, mut bound_udp) = if paired_udp {
-        let (tcp, udp) = bind_tcp_udp(inbound.listen()).await.map_err(|error| {
-            anyhow::anyhow!(
-                "入口 {} TCP/UDP联合绑定失败: {:?}",
-                inbound.tag(),
-                error.kind()
-            )
-        })?;
+        let (tcp, udp) = bind_tcp_udp(inbound.listen(), state.reuse_port)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "入口 {} TCP/UDP联合绑定失败: {:?}",
+                    inbound.tag(),
+                    error.kind()
+                )
+            })?;
         (tcp, Some(udp))
     } else {
         (
-            TcpListener::bind(inbound.listen()).await.map_err(|error| {
+            bind_tcp_listener(inbound.listen(), state.reuse_port).map_err(|error| {
                 anyhow::anyhow!("入口 {} 绑定失败: {:?}", inbound.tag(), error.kind())
             })?,
             None,

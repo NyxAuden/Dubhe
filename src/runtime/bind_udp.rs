@@ -29,7 +29,7 @@ pub(super) async fn try_bind_udp_inbound(
                 wg.max_handshake_inits_per_sec,
                 wg.peer_idle_timeout_secs,
             )?;
-            let socket = UdpSocket::bind(listen).await.map_err(|error| {
+            let socket = bind_udp_socket(listen, state.reuse_port).map_err(|error| {
                 anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
             })?;
             let bound = socket.local_addr()?;
@@ -171,7 +171,7 @@ pub(super) async fn try_bind_udp_inbound(
         )
         .map_err(|error| anyhow::anyhow!("入口 {} Hysteria2 配置无效: {error}", inbound.tag()))?
         .with_congestion(congestion_control, hy2.disable_loss_compensation);
-        let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen, state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
         })?;
         let address = socket.local_addr()?;
@@ -237,7 +237,7 @@ pub(super) async fn try_bind_udp_inbound(
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
         let prepared = crate::transport::tuic::prepare(options, loaded)?;
-        let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen, state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
         })?;
         let address = socket.local_addr()?;
@@ -293,7 +293,7 @@ pub(super) async fn try_bind_udp_inbound(
             state.context.shutdown.clone(),
             Some(state.context.children.clone()),
         );
-        let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen(), state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
         })?;
         let address = socket.local_addr()?;
@@ -313,7 +313,7 @@ pub(super) async fn try_bind_udp_inbound(
     if let InboundSpec::DokodemoDoor(dokodemo) = &inbound.spec
         && crate::config::dokodemo_networks(&dokodemo.network).is_some_and(|(tcp, udp)| udp && !tcp)
     {
-        let socket = UdpSocket::bind(inbound.listen).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen, state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag, error.kind())
         })?;
         let address = socket.local_addr()?;
@@ -338,7 +338,7 @@ pub(super) async fn try_bind_udp_inbound(
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
         let vmess = prepare_vmess(inbound, state.vmess_replay.clone())?;
-        let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen(), state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
         })?;
         let address = socket.local_addr()?;
@@ -368,7 +368,7 @@ pub(super) async fn try_bind_udp_inbound(
             None => None,
         };
         let vmess = prepare_vmess(inbound, state.vmess_replay.clone())?;
-        let socket = UdpSocket::bind(inbound.listen()).await.map_err(|error| {
+        let socket = bind_udp_socket(inbound.listen(), state.reuse_port).map_err(|error| {
             anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
         })?;
         let address = socket.local_addr()?;

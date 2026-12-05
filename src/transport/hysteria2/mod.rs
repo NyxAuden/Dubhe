@@ -1156,14 +1156,18 @@ async fn forward_to(
         let tracker = ctx.children.clone();
         let destination = wire::format_host_port(&address.ip().to_string(), address.port());
         let reader = tasks.spawn(tracker.track_future(async move {
-            let mut buffer = vec![0u8; wire::MAX_UDP_PAYLOAD];
+            let mut slab = crate::udp::UdpRecvSlab::new(wire::MAX_UDP_PAYLOAD + 1);
             loop {
-                let length = match reader_socket.recv(&mut buffer).await {
-                    Ok(0) => continue,
+                let length = match slab.recv(&reader_socket).await {
+                    Ok(0) => {
+                        slab.discard();
+                        continue;
+                    }
                     Ok(length) => length,
                     Err(_) => break,
                 };
                 if length > wire::MAX_UDP_PAYLOAD {
+                    slab.discard();
                     reader_ctx.stats.drop_packet();
                     continue;
                 }
@@ -1176,15 +1180,17 @@ async fn forward_to(
                     session_id,
                     id,
                     &destination,
-                    &buffer[..length],
+                    slab.as_slice(),
                     mtu,
                 ) {
                     Ok(fragments) => fragments,
                     Err(_) => {
+                        slab.discard();
                         reader_ctx.stats.drop_packet();
                         continue;
                     }
                 };
+                slab.discard();
                 let mut conn_lost = false;
                 for fragment in fragments {
                     if let Err(error) = reader_connection.send_datagram(fragment.into()) {

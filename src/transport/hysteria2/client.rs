@@ -1,12 +1,15 @@
-//! Hysteria2 出站（TCP）。
+//! Hysteria2 出站（TCP 与多路复用 UDP）。
 //!
 //! 每个出站共享一条 QUIC 连接；先用 HTTP/3 `POST https://hysteria/auth`
-//! 完成密码认证，之后每个目标打开一条 QUIC 双向流，按 0x401 TCP 请求帧
-//! 携带目标地址。UDP DATAGRAM 使用专用连接，按关联独立认证与回收。
+//! 完成密码认证，之后每个 TCP 目标打开一条 QUIC 双向流（0x401 帧），
+//! 每个 UDP 关联也在同一条共享 QUIC 连接上分配唯一非零 `session_id`
+//! 复用 DATAGRAM 通道，实现 0-RTT UDP 会话开启与单连接 GSO 摊薄。
 
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -15,7 +18,8 @@ use quinn::{Endpoint, RecvStream, SendStream};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::forward::{Context, Upstream};
 use crate::session::Target;
@@ -42,6 +46,100 @@ pub(crate) struct ClientPrepared {
     state: Mutex<Option<Arc<State>>>,
 }
 
+/// 单会话有界 DATAGRAM 缓冲槽；满时丢弃新包，防止单个慢会话拖垮共享接收循环。
+const UDP_SESSION_CHANNEL: usize = 256;
+
+struct UdpDemux {
+    sessions: Arc<super::client_udp::DemuxMap>,
+    started: AtomicBool,
+    cancel: CancellationToken,
+}
+
+impl UdpDemux {
+    fn new() -> Self {
+        Self {
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            started: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn open_session(
+        &self,
+        connection: quinn::Connection,
+    ) -> io::Result<(
+        super::client_udp::UdpSessionSender,
+        super::client_udp::UdpSessionReceiver,
+    )> {
+        let (session_id, rx) = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut attempts = 0usize;
+            let session_id = loop {
+                let candidate = super::client_udp::random_session_id()?;
+                if !map.contains_key(&candidate) {
+                    break candidate;
+                }
+                attempts += 1;
+                if attempts >= 64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "Hysteria2 UDP 会话 ID 耗尽",
+                    ));
+                }
+            };
+            let (tx, rx) = mpsc::channel(UDP_SESSION_CHANNEL);
+            map.insert(session_id, tx);
+            (session_id, rx)
+        };
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let weak_sessions = Arc::downgrade(&self.sessions);
+            let cancel = self.cancel.clone();
+            let conn = connection.clone();
+            tokio::spawn(async move {
+                loop {
+                    let datagram = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        received = conn.read_datagram() => match received {
+                            Ok(datagram) => datagram,
+                            Err(_) => break,
+                        },
+                    };
+                    if datagram.len() < 4 {
+                        continue;
+                    }
+                    let sid =
+                        u32::from_be_bytes([datagram[0], datagram[1], datagram[2], datagram[3]]);
+                    let Some(sessions) = weak_sessions.upgrade() else {
+                        break;
+                    };
+                    let tx = {
+                        let guard = sessions.lock().unwrap_or_else(|error| error.into_inner());
+                        guard.get(&sid).cloned()
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(datagram);
+                    }
+                }
+                if let Some(sessions) = weak_sessions.upgrade() {
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                }
+            });
+        }
+        let sender = super::client_udp::UdpSessionSender::with_session_id(connection, session_id)?;
+        let guard =
+            super::client_udp::SessionGuard::new(Arc::downgrade(&self.sessions), session_id);
+        let receiver = super::client_udp::UdpSessionReceiver::from_channel(session_id, rx, guard)?;
+        Ok((sender, receiver))
+    }
+}
+
 struct State {
     connection: quinn::Connection,
     /// h3 控制连接必须存活；Drop 会关闭整个 QUIC 连接。
@@ -50,15 +148,17 @@ struct State {
     udp: bool,
     /// 客户端上行为 Brutal 控制器；`None` 表示未配置 `up_mbps`。
     _brutal: Option<Arc<BrutalControl>>,
+    udp_demux: UdpDemux,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.udp_demux.cancel.cancel();
         self.connection.close(quinn::VarInt::from_u32(0), b"");
     }
 }
 
-/// 每个 UDP 关联使用独立 QUIC 连接，保证只有一个 DATAGRAM 接收循环。
+/// 共享 QUIC 连接的 UDP 会话保活句柄。
 #[derive(Clone)]
 pub(crate) struct UdpKeepalive(#[allow(dead_code)] Arc<State>);
 
@@ -137,17 +237,19 @@ impl ClientPrepared {
         Ok(Upstream::new(Box::new(stream), None))
     }
 
-    /// 为一条 UDP 关联建立专用 QUIC 连接并拆分数据报会话。
+    /// 在共享 QUIC 连接上按唯一 `session_id` 打开一条多路复用 UDP 会话。
     pub(crate) async fn open_udp(&self, context: &Context) -> io::Result<UdpParts> {
-        let state = Arc::new(self.start(context, true).await?);
+        let state = self.state(context).await?;
         if !state.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Hysteria2 服务端未启用 UDP",
             ));
         }
-        let (sender, receiver) =
-            super::client_udp::split(state.connection.clone()).map_err(|error| {
+        let (sender, receiver) = state
+            .udp_demux
+            .open_session(state.connection.clone())
+            .map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("Hysteria2 UDP 会话初始化失败: {error}"),
@@ -167,12 +269,12 @@ impl ClientPrepared {
         {
             return Ok(state.clone());
         }
-        let state = Arc::new(self.start(context, true).await?);
+        let state = Arc::new(self.start(context).await?);
         *guard = Some(state.clone());
         Ok(state)
     }
 
-    async fn start(&self, context: &Context, prefer_gso: bool) -> io::Result<State> {
+    async fn start(&self, context: &Context) -> io::Result<State> {
         let addresses = context.dns.resolve(&self.endpoint).await?;
         let peer = addresses.first().copied().ok_or_else(|| {
             io::Error::new(
@@ -186,9 +288,7 @@ impl ClientPrepared {
             "[::]:0".parse().expect("IPv6 通配地址")
         };
         let socket = UdpSocket::bind(bind).await?;
-        if prefer_gso {
-            crate::util::prepare_quic_udp_buffers(&socket);
-        }
+        crate::util::prepare_quic_udp_buffers(&socket);
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())
             .map_err(|error| io::Error::other(format!("Hysteria2 TLS 配置无效: {error}")))?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
@@ -209,19 +309,8 @@ impl ClientPrepared {
             transport.congestion_controller_factory(self.congestion_control.build_factory());
         }
         client.transport_config(Arc::new(transport));
-        // 共享 TCP 连接按出站单例摊薄内存，无混淆时使用原生 quinn socket 恢复 Linux 发送端 GSO；
-        // 每 UDP 关联独立 endpoint 继续使用轻量 ObfsUdpSocket（无混淆时不分配 65 KiB 暂存区）。
-        let mut endpoint = if prefer_gso {
-            ObfsUdpSocket::endpoint(socket, self.obfs.clone(), None)?
-        } else {
-            let abstract_socket = ObfsUdpSocket::new(socket, self.obfs.clone())?;
-            Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                None,
-                abstract_socket,
-                Arc::new(quinn::TokioRuntime),
-            )?
-        };
+        // 整个出站共享一条 QUIC 连接与单 endpoint，无混淆时直接走原生 quinn socket 恢复 Linux GSO。
+        let mut endpoint = ObfsUdpSocket::endpoint(socket, self.obfs.clone(), None)?;
         endpoint.set_default_client_config(client);
         let connection = endpoint
             .connect(peer, &self.server_name)
@@ -290,6 +379,7 @@ impl ClientPrepared {
             _endpoint: endpoint,
             udp,
             _brutal: brutal,
+            udp_demux: UdpDemux::new(),
         })
     }
 }

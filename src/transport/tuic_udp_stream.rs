@@ -14,11 +14,14 @@
 //! 流；版本、命令、长度、地址或分片字段非法的消息全部丢弃后继续，不信任对端
 //! 输入。连接关闭时统一返回 [`io::ErrorKind::UnexpectedEof`]。
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use quinn::{Connection, VarInt};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::session::{Host, Target};
@@ -26,11 +29,12 @@ use crate::session::{Host, Target};
 use super::tuic::wire::{self, WireAddress};
 
 /// 单条回包流的读取超时，避免半开流长期占用接收循环。
-const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// 单条发送流的打开/写入超时，避免被 QUIC 流控永久阻塞。
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单条回包流允许的最大字节数：命令头 + 固定头 + 最长地址 + 最大载荷。
-const MAX_FRAME_LEN: usize = 2 + wire::UDP_FIXED_LEN + wire::MAX_ADDRESS_LEN + wire::MAX_UDP_DATA;
+pub(crate) const MAX_FRAME_LEN: usize =
+    2 + wire::UDP_FIXED_LEN + wire::MAX_ADDRESS_LEN + wire::MAX_UDP_DATA;
 
 /// TUIC UDP 单向流发送端。
 ///
@@ -45,12 +49,22 @@ pub(crate) struct StreamSender {
 
 impl StreamSender {
     /// 基于一条已认证的 QUIC 连接创建发送端，同时生成随机非零 session ID。
+    #[allow(dead_code)]
     pub(crate) fn new(connection: Connection) -> io::Result<Self> {
         Ok(Self {
             connection,
             session_id: random_session_id()?,
             packet_id: 0,
         })
+    }
+
+    /// 使用指定非零 session ID 创建发送端（用于共享 QUIC 连接多路复用）。
+    pub(crate) fn with_session_id(connection: Connection, session_id: u16) -> Self {
+        Self {
+            connection,
+            session_id,
+            packet_id: 0,
+        }
     }
 
     /// 当前会话的 session ID，接收端必须使用同一个值过滤。
@@ -94,6 +108,51 @@ impl StreamSender {
     }
 }
 
+pub(crate) type StreamDemuxMap = StdMutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>;
+
+/// 共享 QUIC 连接上的 TUIC Quic 单向流 UDP 会话释放守卫：
+/// 注销分发表条目并向服务端发送尽力而为的 `Command::Dissociate`。
+pub(crate) struct StreamSessionGuard {
+    sessions: Weak<StreamDemuxMap>,
+    connection: Connection,
+    session_id: u16,
+}
+
+impl StreamSessionGuard {
+    pub(crate) fn new(
+        sessions: Weak<StreamDemuxMap>,
+        connection: Connection,
+        session_id: u16,
+    ) -> Self {
+        Self {
+            sessions,
+            connection,
+            session_id,
+        }
+    }
+}
+
+impl Drop for StreamSessionGuard {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.session_id);
+        }
+        super::tuic_udp::send_dissociate_best_effort(&self.connection, self.session_id);
+    }
+}
+
+enum StreamRecvSource {
+    #[allow(dead_code)]
+    Direct(Connection),
+    Muxed {
+        rx: mpsc::Receiver<Vec<u8>>,
+        _guard: StreamSessionGuard,
+    },
+}
+
 /// TUIC UDP 单向流接收端。
 ///
 /// 循环接受服务端打开的单向流，只接受与构造时 session ID 相同、版本/命令/
@@ -101,15 +160,28 @@ impl StreamSender {
 /// [`io::ErrorKind::UnexpectedEof`]；单条流超时、被重置、超限或格式非法时
 /// 只丢弃该流并继续等待。
 pub(crate) struct StreamReceiver {
-    connection: Connection,
+    source: StreamRecvSource,
     session_id: u16,
 }
 
 impl StreamReceiver {
-    /// 基于一条已认证的 QUIC 连接与发送端共享的 session ID 创建接收端。
+    /// 基于一条已认证的 QUIC 连接与发送端共享的 session ID 创建独立接收端。
+    #[allow(dead_code)]
     pub(crate) fn new(connection: Connection, session_id: u16) -> Self {
         Self {
-            connection,
+            source: StreamRecvSource::Direct(connection),
+            session_id,
+        }
+    }
+
+    /// 由共享 QUIC 连接的单向流分发器构造多路复用接收端。
+    pub(crate) fn from_channel(
+        session_id: u16,
+        rx: mpsc::Receiver<Vec<u8>>,
+        guard: StreamSessionGuard,
+    ) -> Self {
+        Self {
+            source: StreamRecvSource::Muxed { rx, _guard: guard },
             session_id,
         }
     }
@@ -121,27 +193,29 @@ impl StreamReceiver {
     /// 返回错误，以区分单个流的异常与整个会话的结束。
     pub(crate) async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
         loop {
-            // `accept_uni` 在空闲时应当挂起等待（由连接空闲超时兜底），
-            // 因此这里不额外加超时；返回错误即表示整条连接已不可用。
-            let mut stream = self.connection.accept_uni().await.map_err(|_| closed())?;
+            let frame = match &mut self.source {
+                StreamRecvSource::Direct(connection) => {
+                    // `accept_uni` 在空闲时应当挂起等待（由连接空闲超时兜底），
+                    // 因此这里不额外加超时；返回错误即表示整条连接已不可用。
+                    let mut stream = connection.accept_uni().await.map_err(|_| closed())?;
 
-            let reading = timeout(STREAM_READ_TIMEOUT, stream.read_to_end(MAX_FRAME_LEN));
-            let frame = match reading.await {
-                Ok(Ok(frame)) => frame,
-                Ok(Err(_)) => {
-                    // 连接已关闭时统一上报 EOF；否则只是单条流异常
-                    // （被重置或超过字节上限），停止该流后继续等待。
-                    if self.connection.close_reason().is_some() {
-                        return Err(closed());
+                    let reading = timeout(STREAM_READ_TIMEOUT, stream.read_to_end(MAX_FRAME_LEN));
+                    match reading.await {
+                        Ok(Ok(frame)) => frame,
+                        Ok(Err(_)) => {
+                            if connection.close_reason().is_some() {
+                                return Err(closed());
+                            }
+                            let _ = stream.stop(VarInt::from_u32(0));
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = stream.stop(VarInt::from_u32(0));
+                            continue;
+                        }
                     }
-                    let _ = stream.stop(VarInt::from_u32(0));
-                    continue;
                 }
-                Err(_) => {
-                    // 超时的半开流主动停止，避免继续占用接收窗口。
-                    let _ = stream.stop(VarInt::from_u32(0));
-                    continue;
-                }
+                StreamRecvSource::Muxed { rx, .. } => rx.recv().await.ok_or_else(closed)?,
             };
 
             let message = match parse_frame(&frame, self.session_id) {
@@ -154,6 +228,15 @@ impl StreamReceiver {
             return Ok(message);
         }
     }
+}
+
+/// 仅供共享单向流分发器提取路由键（`session_id`）。
+pub(crate) fn decode_frame_session_id(frame: &[u8]) -> Option<u16> {
+    if wire::decode_command_header(frame).ok()? != wire::Command::Packet {
+        return None;
+    }
+    let body = wire::decode_udp_body(&frame[2..]).ok()?;
+    Some(body.session_id)
 }
 
 /// 解析一条回包流并做 session ID 过滤；任何不合法输入都返回 `None`。
@@ -178,6 +261,7 @@ fn parse_frame(frame: &[u8], session_id: u16) -> Option<(WireAddress, Vec<u8>)> 
 ///
 /// 两端共享同一个随机非零 session ID；QUIC 连接本身可廉价克隆，调用方
 /// 不需要拆分连接所有权。
+#[allow(dead_code)]
 pub(crate) fn split(connection: Connection) -> io::Result<(StreamSender, StreamReceiver)> {
     let sender = StreamSender::new(connection.clone())?;
     let receiver = StreamReceiver::new(connection, sender.session_id());
@@ -185,6 +269,7 @@ pub(crate) fn split(connection: Connection) -> io::Result<(StreamSender, StreamR
 }
 
 /// 生成随机的非零 session ID；零值保留给上游的 Empty/未指定语义。
+#[allow(dead_code)]
 fn random_session_id() -> io::Result<u16> {
     let mut bytes = [0u8; 2];
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| io::Error::other("TUIC UDP 会话 ID 生成失败"))?;

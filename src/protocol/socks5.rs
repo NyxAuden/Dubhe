@@ -132,7 +132,8 @@ pub async fn reply<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
-pub fn decode_datagram(bytes: &[u8]) -> io::Result<(Target, Vec<u8>)> {
+/// 解析 SOCKS5 UDP 数据报头，返回目标地址及头部字节长度（零拷贝切分载荷用）。
+pub fn decode_datagram_header(bytes: &[u8]) -> io::Result<(Target, usize)> {
     let header = bytes
         .get(..3)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "SOCKS5 数据报头被截断"))?;
@@ -140,7 +141,12 @@ pub fn decode_datagram(bytes: &[u8]) -> io::Result<(Target, Vec<u8>)> {
         return Err(invalid("无效 SOCKS5 数据报保留位或分片字段"));
     }
     let (target, used) = address::decode(&bytes[3..])?;
-    Ok((target, bytes[3 + used..].to_vec()))
+    Ok((target, 3 + used))
+}
+
+pub fn decode_datagram(bytes: &[u8]) -> io::Result<(Target, Vec<u8>)> {
+    let (target, header_len) = decode_datagram_header(bytes)?;
+    Ok((target, bytes[header_len..].to_vec()))
 }
 
 pub fn encode_datagram(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {

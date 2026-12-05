@@ -82,7 +82,7 @@ async fn paired_ephemeral_binding_retries_only_udp_address_conflicts() {
 
     let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let fixed = occupied.local_addr().unwrap();
-    let error = bind_tcp_udp(fixed).await.err().unwrap();
+    let error = bind_tcp_udp(fixed, false).await.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     // 这里断言的是「失败路径回收了已准备的 TCP」，不是「内核零延迟交接」。
     // 并行跑多个测试二进制时，另一个 bind(":0") 可能在 drop 与本次重绑之间

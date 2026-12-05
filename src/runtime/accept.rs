@@ -76,8 +76,13 @@ pub(super) async fn accept_loop(
                     Err(error) => { failure = Some(error); break; }
                 };
                 // 统一对所有 TCP 入站禁用 Nagle 算法，避免小控制帧（AnyTLS SYNACK/PSH、
-                // HTTP/2 SETTINGS/WINDOW_UPDATE、WS/gRPC 帧头等）触发 Linux 40ms Delayed ACK 停顿。
+                // HTTP/2 SETTINGS/WINDOW_UPDATE、WS/gRPC 帧头等）触发 Linux 40ms Delayed ACK 停顿，
+                // 并启用 TCP Keepalive（60s 空闲 / 15s 探测）及时回收 NAT/移动网络半开僵尸连接。
                 let _ = stream.set_nodelay(true);
+                let keepalive = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(60))
+                    .with_interval(Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let Some(ctx) = shared.current() else {
                     failure = Some(io::Error::other("共享 Context 未初始化"));
                     break;

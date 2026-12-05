@@ -16,10 +16,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn::Connection;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::session::{Host, Target};
@@ -47,12 +49,22 @@ pub(crate) struct UdpSessionSender {
 
 impl UdpSessionSender {
     /// 基于一条已认证的 QUIC 连接创建发送端，同时生成随机非零 session ID。
+    #[allow(dead_code)]
     pub(crate) fn new(connection: Connection) -> io::Result<Self> {
         Ok(Self {
             connection,
             session_id: random_session_id()?,
             packet_id: 0,
         })
+    }
+
+    /// 使用指定非零 session ID 创建发送端（用于共享 QUIC 连接多路复用）。
+    pub(crate) fn with_session_id(connection: Connection, session_id: u16) -> Self {
+        Self {
+            connection,
+            session_id,
+            packet_id: 0,
+        }
     }
 
     /// 当前会话的 session ID，接收端必须使用同一个值过滤。
@@ -147,22 +159,103 @@ impl UdpSessionSender {
     }
 }
 
+pub(crate) type DemuxMap = StdMutex<HashMap<u16, mpsc::Sender<Bytes>>>;
+
+/// 共享 QUIC 连接上的 TUIC Native UDP 会话释放守卫：
+/// 注销分发表条目并向服务端发送尽力而为的 `Command::Dissociate`。
+pub(crate) struct SessionGuard {
+    sessions: Weak<DemuxMap>,
+    connection: Connection,
+    session_id: u16,
+}
+
+impl SessionGuard {
+    pub(crate) fn new(sessions: Weak<DemuxMap>, connection: Connection, session_id: u16) -> Self {
+        Self {
+            sessions,
+            connection,
+            session_id,
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.session_id);
+        }
+        send_dissociate_best_effort(&self.connection, self.session_id);
+    }
+}
+
+pub(crate) fn send_dissociate_best_effort(connection: &Connection, session_id: u16) {
+    if connection.close_reason().is_some() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let connection = connection.clone();
+    handle.spawn(async move {
+        let frame = [
+            wire::VERSION,
+            wire::COMMAND_DISSOCIATE,
+            (session_id >> 8) as u8,
+            session_id as u8,
+        ];
+        let _ = timeout(Duration::from_secs(2), async move {
+            if let Ok(mut stream) = connection.open_uni().await
+                && stream.write_all(&frame).await.is_ok()
+            {
+                let _ = stream.finish();
+            }
+        })
+        .await;
+    });
+}
+
+enum RecvSource {
+    #[allow(dead_code)]
+    Direct(Connection),
+    Muxed {
+        rx: mpsc::Receiver<Bytes>,
+        _guard: SessionGuard,
+    },
+}
+
 /// TUIC UDP 接收端。
 ///
 /// 只接受与构造时 session ID 相同的 `Packet` 数据报；按 packet ID 与
 /// fragment ID 重组后返回目标地址和完整载荷。连接关闭时返回
 /// [`io::ErrorKind::UnexpectedEof`]。
 pub(crate) struct UdpSessionReceiver {
-    connection: Connection,
+    source: RecvSource,
     session_id: u16,
     reassembly: Reassembly,
 }
 
 impl UdpSessionReceiver {
-    /// 基于一条已认证的 QUIC 连接与发送端共享的 session ID 创建接收端。
+    /// 基于一条已认证的 QUIC 连接与发送端共享的 session ID 创建独立接收端。
+    #[allow(dead_code)]
     pub(crate) fn new(connection: Connection, session_id: u16) -> Self {
         Self {
-            connection,
+            source: RecvSource::Direct(connection),
+            session_id,
+            reassembly: Reassembly::new(),
+        }
+    }
+
+    /// 由共享 QUIC 连接的 Native UDP 分发器构造多路复用接收端。
+    pub(crate) fn from_channel(
+        session_id: u16,
+        rx: mpsc::Receiver<Bytes>,
+        guard: SessionGuard,
+    ) -> Self {
+        Self {
+            source: RecvSource::Muxed { rx, _guard: guard },
             session_id,
             reassembly: Reassembly::new(),
         }
@@ -174,11 +267,12 @@ impl UdpSessionReceiver {
     /// 重组上限的数据报都会被丢弃，然后继续等待；只有连接关闭才返回错误。
     pub(crate) async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
         loop {
-            let datagram = self
-                .connection
-                .read_datagram()
-                .await
-                .map_err(|_| closed())?;
+            let datagram = match &mut self.source {
+                RecvSource::Direct(connection) => {
+                    connection.read_datagram().await.map_err(|_| closed())?
+                }
+                RecvSource::Muxed { rx, .. } => rx.recv().await.ok_or_else(closed)?,
+            };
             // 每次收到数据报顺手清理过期半包；开销与组数成正比且有上界。
             self.reassembly.expire();
 
@@ -221,6 +315,7 @@ impl UdpSessionReceiver {
 ///
 /// 两端共享同一个随机非零 session ID；QUIC 连接本身可廉价克隆，调用方
 /// 不需要拆分连接所有权。
+#[allow(dead_code)]
 pub(crate) fn split(connection: Connection) -> io::Result<(UdpSessionSender, UdpSessionReceiver)> {
     let sender = UdpSessionSender::new(connection.clone())?;
     let receiver = UdpSessionReceiver::new(connection, sender.session_id());
@@ -228,7 +323,7 @@ pub(crate) fn split(connection: Connection) -> io::Result<(UdpSessionSender, Udp
 }
 
 /// 生成随机的非零 session ID；零值保留给上游的 Empty/未指定语义。
-fn random_session_id() -> io::Result<u16> {
+pub(crate) fn random_session_id() -> io::Result<u16> {
     let mut bytes = [0u8; 2];
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| io::Error::other("TUIC UDP 会话 ID 生成失败"))?;
     let id = u16::from_be_bytes(bytes);

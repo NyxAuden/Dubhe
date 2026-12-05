@@ -443,20 +443,21 @@ fn spawn_proxied_reply_reader(
 fn spawn_reply_reader(socket: Arc<UdpSocket>, info: Arc<UdpSessionInfo>) -> JoinHandle<()> {
     let children = info.shared.children.clone();
     children.spawn(async move {
-        let mut buffer = vec![0u8; 65536];
+        let mut slab = crate::udp::UdpRecvSlab::new(info.max_udp_payload.saturating_add(1));
         loop {
             tokio::select! {
                 biased;
                 _ = info.cancel.cancelled() => return,
-                received = socket.recv_from(&mut buffer) => {
+                received = slab.recv_from(&socket) => {
                     let Ok((length, source)) = received else { return; };
                     info.touch();
                     if length > info.max_udp_payload {
+                        slab.discard();
                         info.shared.stats.drop_packet();
                         continue;
                     }
-                    let payload = buffer[..length].to_vec();
-                    let Some(_budget) = reserve_budget(&info.shared, payload.len()) else {
+                    let Some(_budget) = reserve_budget(&info.shared, length) else {
+                        slab.discard();
                         info.shared.stats.drop_packet();
                         continue;
                     };
@@ -468,7 +469,7 @@ fn spawn_reply_reader(socket: Arc<UdpSocket>, info: Arc<UdpSessionInfo>) -> Join
                         info.session_id,
                         packet_id,
                         &destination,
-                        &payload,
+                        slab.as_slice(),
                     )
                     .await
                     {
@@ -476,13 +477,14 @@ fn spawn_reply_reader(socket: Arc<UdpSocket>, info: Arc<UdpSessionInfo>) -> Join
                             info.shared
                                 .stats
                                 .downlink
-                                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                .fetch_add(length as u64, Ordering::Relaxed);
                             if let Some(traffic) = &info.traffic {
-                                traffic.add(false, payload.len());
+                                traffic.add(false, length);
                             }
                         }
                         Err(_) => info.shared.stats.drop_packet(),
                     }
+                    slab.discard();
                 }
             }
         }

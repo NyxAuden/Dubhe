@@ -231,7 +231,6 @@ impl TcpHandler for ShadowTlsTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             match crate::transport::shadowtls::accept(
                 stream,
                 self.prepared.clone(),

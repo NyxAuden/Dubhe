@@ -287,6 +287,11 @@ async fn both_udp_carriers_resume_with_heartbeat_but_send_business_after_authent
         let context = context();
         let (first, _, _) = exchange(&client, &context).await;
         tickets.wait_for(1).await;
+        // 断开预热连接，使下一次 `open_udp` 建立带 0-RTT 票据的新连接以验证复用恢复语义。
+        drop(first);
+        if let Some(state) = client.state.lock().await.take() {
+            state.connection.close(0u32.into(), b"reset for 0rtt");
+        }
         let mut parts = client.open_udp(&context, mode).await.unwrap();
         assert!(parts.keepalive.0.attempted_early);
         assert!(parts.keepalive.0.accepted_early);
@@ -299,7 +304,6 @@ async fn both_udp_carriers_resume_with_heartbeat_but_send_business_after_authent
         assert_eq!(source, target);
         assert_eq!(payload, b"udp-resume");
         drop(parts);
-        drop(first);
         drop(client);
         timeout(WAIT, server).await.unwrap().unwrap();
         endpoint.close(0u32.into(), b"done");
@@ -319,15 +323,11 @@ async fn native_udp_requires_negotiated_datagrams_before_business_packets() {
     let incoming = endpoint.clone();
     let (authenticated, wait_authenticated) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        // Native 失败连接可能在认证帧被服务端读完前关闭；先接收两条连接，
-        // 避免等待其关闭拖过客户端第二次握手的期限。
-        let failed = incoming.accept().await.unwrap().await.unwrap();
-        let streamed = incoming.accept().await.unwrap().await.unwrap();
-        // 流载体连接必须完成正式认证；客户端等确认后再释放会话。
-        auth(&streamed).await;
+        // 共享 QUIC 连接：Native 拒绝后，随后的 Quic 流载体直接复用同一条已认证连接。
+        let shared = incoming.accept().await.unwrap().await.unwrap();
+        auth(&shared).await;
         let _ = authenticated.send(());
-        let _ = timeout(WAIT, failed.closed()).await;
-        let _ = streamed.closed().await;
+        let _ = timeout(WAIT, shared.closed()).await;
     });
     let client = ClientPrepared::new(
         address.into(),
@@ -345,13 +345,94 @@ async fn native_udp_requires_negotiated_datagrams_before_business_packets() {
         .err()
         .expect("未协商DATAGRAM的Native载体必须提前失败");
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    // 流载体不依赖QUIC DATAGRAM，不能因Native能力缺失被误拒绝。
+    // 流载体不依赖QUIC DATAGRAM，复用共享连接且不能因Native能力缺失被误拒绝。
     let parts = client
         .open_udp(&context, crate::config::TuicUdpRelayMode::Quic)
         .await
         .unwrap();
     timeout(WAIT, wait_authenticated).await.unwrap().unwrap();
     drop(parts);
+    drop(client);
+    timeout(WAIT, server).await.unwrap().unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn concurrent_udp_sessions_share_one_quic_connection_and_dissociate_on_drop() {
+    let (server_tls, client_tls, _) = tls();
+    let endpoint =
+        Endpoint::server(quic_server(server_tls), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let incoming = endpoint.clone();
+    let (dissociate_tx, dissociate_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let connection = incoming.accept().await.unwrap().await.unwrap();
+        auth(&connection).await;
+        let conn_dgram = connection.clone();
+        let dgram_echo = tokio::spawn(async move {
+            for _ in 0..2 {
+                let frame = timeout(WAIT, conn_dgram.read_datagram())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                conn_dgram.send_datagram(frame).unwrap();
+            }
+        });
+        let mut uni = timeout(WAIT, connection.accept_uni())
+            .await
+            .unwrap()
+            .unwrap();
+        let frame = uni.read_to_end(16).await.unwrap();
+        assert_eq!(frame.len(), 4);
+        assert_eq!(frame[0], wire::VERSION);
+        assert_eq!(frame[1], wire::COMMAND_DISSOCIATE);
+        let _ = dissociate_tx.send(u16::from_be_bytes([frame[2], frame[3]]));
+        dgram_echo.await.unwrap();
+        let _ = timeout(WAIT, connection.closed()).await;
+    });
+    let client = ClientPrepared::new(
+        address.into(),
+        client_tls,
+        "localhost".into(),
+        UUID,
+        PASSWORD.into(),
+        TuicClientOptions::default(),
+    )
+    .unwrap();
+    let context = context();
+    let mut first = client
+        .open_udp(&context, crate::config::TuicUdpRelayMode::Native)
+        .await
+        .unwrap();
+    let mut second = client
+        .open_udp(&context, crate::config::TuicUdpRelayMode::Native)
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&first.keepalive.0, &second.keepalive.0),
+        "多条并发 TUIC UDP 会话必须共享同一条 QUIC 连接"
+    );
+    let target: Target = "127.0.0.1:53"
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .into();
+    first.sender.send(&target, b"session-one").await.unwrap();
+    second.sender.send(&target, b"session-two").await.unwrap();
+    let (_, p1) = timeout(WAIT, first.receiver.recv()).await.unwrap().unwrap();
+    let (_, p2) = timeout(WAIT, second.receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p1, b"session-one");
+    assert_eq!(p2, b"session-two");
+    let expected_dissociate = match &first.sender {
+        UdpSender::Native(s) => s.session_id(),
+        UdpSender::Stream(_) => unreachable!(),
+    };
+    drop(first);
+    let got_dissociate = timeout(WAIT, dissociate_rx).await.unwrap().unwrap();
+    assert_eq!(got_dissociate, expected_dissociate);
+    drop(second);
     drop(client);
     timeout(WAIT, server).await.unwrap().unwrap();
     endpoint.close(0u32.into(), b"done");

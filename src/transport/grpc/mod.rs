@@ -46,7 +46,6 @@ pub(crate) async fn serve(
     let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let deadline = Instant::now() + duration;
     let per_connection = ctx.limits.max_grpc_streams_per_connection;
-    stream.set_nodelay(true)?;
     let (ack_tx, mut ack_rx) = watch::channel(false);
     let budget = IoBudget::new();
     // 首HEADERS起点记录上限为每连接流上限加reset保留数，不按任意ID建无界map。

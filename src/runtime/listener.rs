@@ -3,14 +3,89 @@
 use super::*;
 use crate::plugin::{BoxFuture, InboundInstance, InboundRunContext, StreamHandler, TcpHandler};
 
-/// TCP 的临时端口分配不检查 UDP 命名空间；只对 :0 的该类冲突做有限重选。
-/// 显式端口及其他错误原样失败，不能静默改写用户配置。
-pub(super) async fn bind_tcp_udp(address: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
-    bind_tcp_udp_with(address, UdpSocket::bind).await
+/// TCP 监听队列长度（Linux 内核会按 `net.core.somaxconn` 自动钳制，不报错）。
+const TCP_LISTEN_BACKLOG: i32 = 1024;
+
+/// 使用 `socket2` 构造 TCP 监听器：开启 `SO_REUSEADDR`、高 backlog（1024）、
+/// Linux 尽力而为 `TCP_FASTOPEN`，以及仅在 Linux 非 `:0` 显式端口按需开启 `SO_REUSEPORT`。
+pub(crate) fn bind_tcp_listener(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if reuse_port && address.port() != 0 {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(TCP_LISTEN_BACKLOG)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let qlen: libc::c_int = 256;
+        // SAFETY: `socket` 是已打开的有效 TCP fd，传入合法 `c_int` 指针及长度。
+        let _ = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN,
+                (&raw const qlen).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener)
 }
 
+/// 使用 `socket2` 构造 UDP 监听套接字：开启 `SO_REUSEADDR`，并仅在 Linux 非 `:0` 显式端口
+/// 按需开启 `SO_REUSEPORT`。
+pub(crate) fn bind_udp_socket(address: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if reuse_port && address.port() != 0 {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
+}
+
+/// TCP 的临时端口分配不检查 UDP 命名空间；只对 :0 的该类冲突做有限重选。
+/// 显式端口及其他错误原样失败，不能静默改写用户配置。
+pub(super) async fn bind_tcp_udp(
+    address: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<(TcpListener, UdpSocket)> {
+    bind_tcp_udp_with_reuse(address, reuse_port, move |addr| async move {
+        bind_udp_socket(addr, reuse_port)
+    })
+    .await
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) async fn bind_tcp_udp_with<F, Fut>(
     address: SocketAddr,
+    bind_udp: F,
+) -> io::Result<(TcpListener, UdpSocket)>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<UdpSocket>>,
+{
+    bind_tcp_udp_with_reuse(address, false, bind_udp).await
+}
+
+async fn bind_tcp_udp_with_reuse<F, Fut>(
+    address: SocketAddr,
+    reuse_port: bool,
     mut bind_udp: F,
 ) -> io::Result<(TcpListener, UdpSocket)>
 where
@@ -18,7 +93,7 @@ where
     Fut: Future<Output = io::Result<UdpSocket>>,
 {
     for attempt in 0..32 {
-        let tcp = TcpListener::bind(address).await?;
+        let tcp = bind_tcp_listener(address, reuse_port)?;
         match bind_udp(tcp.local_addr()?).await {
             Ok(udp) => return Ok((tcp, udp)),
             Err(error)

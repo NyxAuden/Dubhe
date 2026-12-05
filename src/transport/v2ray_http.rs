@@ -47,7 +47,6 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     let http = http_config(&inbound)?.clone();
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
-    stream.set_nodelay(true)?;
     match tls {
         Some(acceptor) => {
             let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))

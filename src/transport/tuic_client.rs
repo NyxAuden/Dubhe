@@ -1,22 +1,26 @@
-//! TUIC v5 出站（TCP 与 native/quic UDP），可选真实CC与早期握手策略。
+//! TUIC v5 出站（TCP 与多路复用 native/quic UDP），可选真实CC与早期握手策略。
 //!
 //! 每个出站共享一条 QUIC 连接；连接建立后以单向流发送
-//! `版本(5)+Authenticate(0)+UUID+TLS exporter token`，随后每个目标打开一条
-//! 双向流发送 `版本(5)+Connect(1)+地址`。UDP 的 native/quic 承载分别
-//! 使用专用连接，避免同一条连接上多个关联争抢数据报或单向流。
+//! `版本(5)+Authenticate(0)+UUID+TLS exporter token`，随后每个 TCP 目标打开一条
+//! 双向流发送 `版本(5)+Connect(1)+地址`，每个 UDP 关联也在同一共享 QUIC 连接上
+//! 分配唯一非零 `assoc_id` 多路复用 DATAGRAM 或单向流通道，会话释放时发送
+//! `Dissociate` 及时回收服务端槽位。
 //! 0-RTT默认关闭，只提前Connect元数据/Heartbeat；业务不自动重放，标准exporter
 //! 仍在完整握手后使用。端点按地址族有界复用票据，活流持有最后所有权。
 
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use quinn::{Endpoint, RecvStream, SendStream};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::TuicClientOptions;
 use crate::forward::{Context, Upstream};
@@ -58,9 +62,214 @@ impl Drop for CachedEndpoint {
     }
 }
 
+const UDP_SESSION_CHANNEL: usize = 256;
+const MAX_CONCURRENT_UNI_READS: usize = 64;
+
+struct NativeUdpDemux {
+    sessions: Arc<crate::transport::tuic_udp::DemuxMap>,
+    started: AtomicBool,
+}
+
+impl NativeUdpDemux {
+    fn new() -> Self {
+        Self {
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    fn open_session(
+        &self,
+        connection: quinn::Connection,
+        cancel: &CancellationToken,
+    ) -> io::Result<(
+        crate::transport::tuic_udp::UdpSessionSender,
+        crate::transport::tuic_udp::UdpSessionReceiver,
+    )> {
+        let (session_id, rx) = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let session_id = allocate_unique_u16(&map)?;
+            let (tx, rx) = mpsc::channel(UDP_SESSION_CHANNEL);
+            map.insert(session_id, tx);
+            (session_id, rx)
+        };
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let weak_sessions = Arc::downgrade(&self.sessions);
+            let cancel = cancel.clone();
+            let conn = connection.clone();
+            tokio::spawn(async move {
+                loop {
+                    let datagram = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        received = conn.read_datagram() => match received {
+                            Ok(datagram) => datagram,
+                            Err(_) => break,
+                        },
+                    };
+                    if datagram.len() < 4
+                        || datagram[0] != wire::VERSION
+                        || datagram[1] != wire::COMMAND_PACKET
+                    {
+                        continue;
+                    }
+                    let sid = u16::from_be_bytes([datagram[2], datagram[3]]);
+                    let Some(sessions) = weak_sessions.upgrade() else {
+                        break;
+                    };
+                    let tx = {
+                        let guard = sessions.lock().unwrap_or_else(|error| error.into_inner());
+                        guard.get(&sid).cloned()
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(datagram);
+                    }
+                }
+                if let Some(sessions) = weak_sessions.upgrade() {
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                }
+            });
+        }
+        let sender = crate::transport::tuic_udp::UdpSessionSender::with_session_id(
+            connection.clone(),
+            session_id,
+        );
+        let guard = crate::transport::tuic_udp::SessionGuard::new(
+            Arc::downgrade(&self.sessions),
+            connection,
+            session_id,
+        );
+        let receiver =
+            crate::transport::tuic_udp::UdpSessionReceiver::from_channel(session_id, rx, guard);
+        Ok((sender, receiver))
+    }
+}
+
+struct StreamUdpDemux {
+    sessions: Arc<crate::transport::tuic_udp_stream::StreamDemuxMap>,
+    started: AtomicBool,
+}
+
+impl StreamUdpDemux {
+    fn new() -> Self {
+        Self {
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    fn open_session(
+        &self,
+        connection: quinn::Connection,
+        cancel: &CancellationToken,
+    ) -> io::Result<(
+        crate::transport::tuic_udp_stream::StreamSender,
+        crate::transport::tuic_udp_stream::StreamReceiver,
+    )> {
+        let (session_id, rx) = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let session_id = allocate_unique_u16(&map)?;
+            let (tx, rx) = mpsc::channel(UDP_SESSION_CHANNEL);
+            map.insert(session_id, tx);
+            (session_id, rx)
+        };
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let weak_sessions = Arc::downgrade(&self.sessions);
+            let cancel = cancel.clone();
+            let conn = connection.clone();
+            tokio::spawn(async move {
+                let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_READS));
+                loop {
+                    let mut stream = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        accepted = conn.accept_uni() => match accepted {
+                            Ok(stream) => stream,
+                            Err(_) => break,
+                        },
+                    };
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        let _ = stream.stop(quinn::VarInt::from_u32(0));
+                        continue;
+                    };
+                    let weak = weak_sessions.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let reading = tokio::time::timeout(
+                            crate::transport::tuic_udp_stream::STREAM_READ_TIMEOUT,
+                            stream.read_to_end(crate::transport::tuic_udp_stream::MAX_FRAME_LEN),
+                        );
+                        let Ok(Ok(frame)) = reading.await else {
+                            let _ = stream.stop(quinn::VarInt::from_u32(0));
+                            return;
+                        };
+                        let Some(sid) =
+                            crate::transport::tuic_udp_stream::decode_frame_session_id(&frame)
+                        else {
+                            return;
+                        };
+                        let Some(sessions) = weak.upgrade() else {
+                            return;
+                        };
+                        let tx = {
+                            let guard = sessions.lock().unwrap_or_else(|error| error.into_inner());
+                            guard.get(&sid).cloned()
+                        };
+                        if let Some(tx) = tx {
+                            let _ = tx.try_send(frame);
+                        }
+                    });
+                }
+                if let Some(sessions) = weak_sessions.upgrade() {
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                }
+            });
+        }
+        let sender = crate::transport::tuic_udp_stream::StreamSender::with_session_id(
+            connection.clone(),
+            session_id,
+        );
+        let guard = crate::transport::tuic_udp_stream::StreamSessionGuard::new(
+            Arc::downgrade(&self.sessions),
+            connection,
+            session_id,
+        );
+        let receiver =
+            crate::transport::tuic_udp_stream::StreamReceiver::from_channel(session_id, rx, guard);
+        Ok((sender, receiver))
+    }
+}
+
+fn allocate_unique_u16<V>(map: &HashMap<u16, V>) -> io::Result<u16> {
+    for _ in 0..128 {
+        let candidate = crate::transport::tuic_udp::random_session_id()?;
+        if !map.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    (1..=u16::MAX)
+        .find(|candidate| !map.contains_key(candidate))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "TUIC UDP 会话 ID 耗尽"))
+}
+
 struct State {
     connection: quinn::Connection,
     _endpoint: Arc<CachedEndpoint>,
+    cancel: CancellationToken,
+    native_demux: NativeUdpDemux,
+    stream_demux: StreamUdpDemux,
     #[cfg(test)]
     attempted_early: bool,
     #[cfg(test)]
@@ -82,11 +291,12 @@ impl Drop for PendingConnection {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.cancel.cancel();
         self.connection.close(quinn::VarInt::from_u32(0), b"");
     }
 }
 
-/// 每个 UDP 关联使用独立 QUIC 连接，保证只有一个 DATAGRAM 接收循环。
+/// 共享 QUIC 连接的 UDP 会话保活句柄。
 #[derive(Clone)]
 pub(crate) struct UdpKeepalive(#[allow(dead_code)] Arc<State>);
 
@@ -235,14 +445,26 @@ impl ClientPrepared {
         ))
     }
 
-    /// 为一条 UDP 关联建立专用 QUIC 连接并拆分数据报会话。
+    async fn shared_state(&self, context: &Context) -> io::Result<Arc<State>> {
+        let mut guard = self.state.lock().await;
+        if let Some(state) = guard.as_ref()
+            && state.connection.close_reason().is_none()
+        {
+            return Ok(state.clone());
+        }
+        let (state, _) = self.start(context, None).await?;
+        let state = Arc::new(state);
+        *guard = Some(state.clone());
+        Ok(state)
+    }
+
+    /// 在共享 QUIC 连接上按唯一 `assoc_id` 打开一条多路复用 UDP 会话。
     pub(crate) async fn open_udp(
         &self,
         context: &Context,
         mode: crate::config::TuicUdpRelayMode,
     ) -> io::Result<UdpParts> {
-        let (state, _) = self.start(context, None).await?;
-        let state = Arc::new(state);
+        let state = self.shared_state(context).await?;
         let (sender, receiver) = match mode {
             crate::config::TuicUdpRelayMode::Native => {
                 // 对端是否协商QUIC数据报在握手后即可确定；固定目标准备在
@@ -253,13 +475,15 @@ impl ClientPrepared {
                         "TUIC 对端未协商QUIC数据报",
                     ));
                 }
-                let (sender, receiver) =
-                    crate::transport::tuic_udp::split(state.connection.clone())?;
+                let (sender, receiver) = state
+                    .native_demux
+                    .open_session(state.connection.clone(), &state.cancel)?;
                 (UdpSender::Native(sender), UdpReceiver::Native(receiver))
             }
             crate::config::TuicUdpRelayMode::Quic => {
-                let (sender, receiver) =
-                    crate::transport::tuic_udp_stream::split(state.connection.clone())?;
+                let (sender, receiver) = state
+                    .stream_demux
+                    .open_session(state.connection.clone(), &state.cancel)?;
                 (UdpSender::Stream(sender), UdpReceiver::Stream(receiver))
             }
         };
@@ -400,6 +624,9 @@ impl ClientPrepared {
             State {
                 connection,
                 _endpoint: endpoint,
+                cancel: CancellationToken::new(),
+                native_demux: NativeUdpDemux::new(),
+                stream_demux: StreamUdpDemux::new(),
                 #[cfg(test)]
                 attempted_early,
                 #[cfg(test)]

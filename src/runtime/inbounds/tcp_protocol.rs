@@ -16,7 +16,6 @@ impl TcpHandler for SnellTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             snell::serve(
                 stream,
                 self.prepared.clone(),
@@ -97,7 +96,6 @@ impl TcpHandler for Socks5TcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             serve_socks5(
                 stream,
@@ -125,7 +123,6 @@ impl TcpHandler for HttpTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             serve_http_tcp(
                 stream,
@@ -156,7 +153,6 @@ impl TcpHandler for MixedTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let absolute = tokio::time::Instant::now() + deadline;
             let (stream, socks5): (Box<dyn tls::Io>, bool) = match self.tls.clone() {
@@ -229,7 +225,6 @@ impl TcpHandler for ShadowsocksTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             shadowsocks::serve_tcp(
                 stream,
                 self.prepared.clone(),
@@ -258,7 +253,6 @@ impl TcpHandler for TrojanTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             let (stream, request, handshake) = match crate::fallback::accept_tls_with_fallback(
@@ -324,7 +318,6 @@ impl TcpHandler for TrojanRealityTcpHandler {
         conn: TcpConnectionContext,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            stream.set_nodelay(true)?;
             let deadline = Duration::from_millis(conn.ctx.limits.handshake_timeout_ms);
             serve_trojan_reality(
                 stream,

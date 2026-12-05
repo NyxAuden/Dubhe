@@ -173,7 +173,13 @@ impl Association {
                     let _lease = lease;
                     let _failure = failure;
                     let expected_session = client_session;
-                    let mut buffer = vec![0; 65536];
+                    let mut buffer = vec![
+                        0;
+                        ctx.limits
+                            .max_udp_payload
+                            .saturating_add(300)
+                            .clamp(2048, 65536)
+                    ];
                     loop {
                         let (length, address, _, control) =
                             match read.recv_with_ctrl(&mut buffer).await {

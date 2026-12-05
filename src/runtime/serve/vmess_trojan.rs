@@ -45,7 +45,6 @@ pub(in crate::runtime) async fn handle_vmess_reality(
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
-    stream.set_nodelay(true)?;
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let absolute = tokio::time::Instant::now() + deadline;
     let mut stream = match reality.accept(stream, &ctx, absolute).await? {
@@ -72,7 +71,6 @@ pub(in crate::runtime) async fn handle_vmess(
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
-    stream.set_nodelay(true)?;
     let deadline = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let (stream, accepted) = timeout(deadline, async {
         let tls_enabled = tls.is_some();
@@ -213,7 +211,6 @@ pub(in crate::runtime) async fn handle_websocket(
     ctx: Arc<Context>,
     handshake: crate::admission::HandshakePermits,
 ) -> io::Result<()> {
-    stream.set_nodelay(true)?;
     let Some(InboundTransport::Ws(websocket)) = &config.transport else {
         return Err(io::Error::other("入口不是 WebSocket"));
     };

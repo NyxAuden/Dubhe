@@ -61,6 +61,19 @@ impl UdpRecvSlab {
         socket.recv_buf(&mut self.buf).await
     }
 
+    pub(crate) async fn recv_from(
+        &mut self,
+        socket: &UdpSocket,
+    ) -> io::Result<(usize, SocketAddr)> {
+        self.ensure_spare();
+        socket.recv_buf_from(&mut self.buf).await
+    }
+
+    pub(crate) fn try_recv_from(&mut self, socket: &UdpSocket) -> io::Result<(usize, SocketAddr)> {
+        self.ensure_spare();
+        socket.try_recv_buf_from(&mut self.buf)
+    }
+
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.buf

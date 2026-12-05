@@ -51,7 +51,6 @@ pub(crate) async fn serve(
         }
         _ => return Err(io::Error::other("入口不是 dokodemo-door")),
     };
-    stream.set_nodelay(true)?;
     // 嗅探按 dest_override 改写目标域名（端口不变），与 Xray 的 destOverride
     // 语义一致；它只看首包，不消费业务字节。
     let mut target = target;
@@ -123,7 +122,7 @@ async fn sniff_server_name(
 
 /// 一个待发送的上游数据报；额度在真正写出前一直持有。
 struct Datagram {
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     _budget: OwnedSemaphorePermit,
 }
 
@@ -199,7 +198,7 @@ pub(crate) async fn serve_udp(
         }
     };
 
-    let mut buffer = vec![0u8; 65536];
+    let mut slab = crate::udp::UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(1));
     let Some(destination) = destination else {
         // 保持监听存活但丢弃全部数据报；与“失败关闭”一致，不回落到直连。
         loop {
@@ -207,7 +206,8 @@ pub(crate) async fn serve_udp(
                 biased;
                 _ = stop.cancelled() => return Ok(()),
                 _ = force.cancelled() => return Ok(()),
-                received = socket.recv_from(&mut buffer) => {
+                received = slab.recv_from(&socket) => {
+                    slab.discard();
                     if received.is_err() {
                         return Ok(());
                     }
@@ -231,7 +231,7 @@ pub(crate) async fn serve_udp(
             biased;
             _ = stop.cancelled() => break,
             _ = force.cancelled() => break,
-            received = socket.recv_from(&mut buffer) => {
+            received = slab.recv_from(&socket) => {
                 let (length, peer) = match received {
                     Ok(value) => value,
                     Err(error)
@@ -242,6 +242,7 @@ pub(crate) async fn serve_udp(
                                 | io::ErrorKind::ConnectionReset
                         ) =>
                     {
+                        slab.discard();
                         continue;
                     }
                     Err(error) => {
@@ -250,6 +251,7 @@ pub(crate) async fn serve_udp(
                     }
                 };
                 if length > ctx.limits.max_udp_payload {
+                    slab.discard();
                     ctx.stats.drop_packet();
                     continue;
                 }
@@ -258,10 +260,11 @@ pub(crate) async fn serve_udp(
                     .clone()
                     .try_acquire_many_owned(length.max(1) as u32)
                 else {
+                    slab.discard();
                     ctx.stats.drop_packet();
                     continue;
                 };
-                let payload = buffer[..length].to_vec();
+                let payload = slab.take_bytes();
                 if let Some(session) = sessions.get_mut(&peer) {
                     *session.last_used.lock().unwrap_or_else(|error| error.into_inner()) = Instant::now();
                     if session
@@ -381,17 +384,20 @@ async fn send_upstream(upstream: &Upstream, target: &Target, payload: &[u8]) -> 
     }
 }
 
-async fn recv_upstream(upstream: &Upstream, buffer: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
-    let length = match upstream {
-        Upstream::Direct(socket) => socket.recv(buffer).await?,
-        Upstream::Proxy(relay) => relay.socket.recv(buffer).await?,
-    };
+async fn recv_upstream(
+    upstream: &Upstream,
+    slab: &mut crate::udp::UdpRecvSlab,
+) -> io::Result<Option<usize>> {
     match upstream {
-        Upstream::Direct(_) => Ok(Some(buffer[..length].to_vec())),
-        Upstream::Proxy(_) => {
+        Upstream::Direct(socket) => {
+            let _ = slab.recv(socket).await?;
+            Ok(Some(0))
+        }
+        Upstream::Proxy(relay) => {
+            let _ = slab.recv(&relay.socket).await?;
             // 固定目标关联不依赖回程源地址；分片与畸形报文直接丢弃。
-            Ok(crate::outbound::socks5_udp_parse(&buffer[..length])
-                .map(|(_, payload)| payload.to_vec()))
+            Ok(crate::outbound::socks5_udp_parse(slab.as_slice())
+                .map(|(_, payload)| slab.as_slice().len() - payload.len()))
         }
     }
 }
@@ -405,7 +411,7 @@ async fn run_session(
     ctx: Arc<Context>,
     last_used: Arc<Mutex<Instant>>,
 ) {
-    let mut buffer = vec![0u8; 65536];
+    let mut slab = crate::udp::UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(300));
     loop {
         tokio::select! {
             biased;
@@ -424,21 +430,24 @@ async fn run_session(
                 }
                 None => break,
             },
-            received = recv_upstream(&upstream, &mut buffer) => {
-                let payload = match received {
-                    Ok(Some(payload)) => payload,
+            received = recv_upstream(&upstream, &mut slab) => {
+                let offset = match received {
+                    Ok(Some(offset)) => offset,
                     // 无法解析或分片的报文：丢弃并继续。
                     Ok(None) => {
+                        slab.discard();
                         ctx.stats.drop_packet();
                         continue;
                     }
                     Err(_) => break,
                 };
+                let payload = &slab.as_slice()[offset..];
                 if payload.len() > ctx.limits.max_udp_payload {
+                    slab.discard();
                     ctx.stats.drop_packet();
                     continue;
                 }
-                match socket.send_to(&payload, peer).await {
+                match socket.send_to(payload, peer).await {
                     Ok(sent) if sent == payload.len() => {
                         ctx.stats
                             .downlink
@@ -447,6 +456,7 @@ async fn run_session(
                     }
                     _ => ctx.stats.drop_packet(),
                 }
+                slab.discard();
             }
         }
     }

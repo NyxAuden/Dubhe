@@ -68,14 +68,14 @@ pub async fn socks(
     assoc.traffic = traffic.clone();
     let idle = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
     let mut deadline = Instant::now() + idle;
-    let mut buffer = vec![0; 65536];
+    let mut slab = UdpRecvSlab::new(ctx.limits.max_udp_payload.saturating_add(300));
     let mut control_buffer = [0; 1];
     let result = async {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
                 _ = control.read(&mut control_buffer) => break,
-                received = socket.recv_from(&mut buffer) => {
+                received = slab.recv_from(&socket) => {
                     const MAX_UDP_BURST: usize = 16;
                     let dial_timeout = Duration::from_millis(ctx.limits.dial_timeout_ms);
                     let mut first = Some(received?);
@@ -83,28 +83,39 @@ pub async fn socks(
                     while burst < MAX_UDP_BURST {
                         let (n, source) = match first.take() {
                             Some(item) => item,
-                            None => match socket.try_recv_from(&mut buffer) {
+                            None => match slab.try_recv_from(&socket) {
                                 Ok(item) => item,
-                                Err(_) => break,
+                                Err(_) => {
+                                    slab.discard();
+                                    break;
+                                }
                             },
                         };
                         burst += 1;
                         if source.ip() != requested_ip || expected.is_some_and(|p| p != source) {
+                            slab.discard();
                             ctx.stats.drop_packet();
                             continue;
                         }
-                        let (target, payload) = match socks5::decode_datagram(&buffer[..n]) {
+                        let (target, header_len) = match socks5::decode_datagram_header(slab.as_slice()) {
                             Ok(packet) => packet,
                             Err(_) => {
+                                slab.discard();
                                 ctx.stats.drop_packet();
                                 continue;
                             }
                         };
                         expected = Some(source);
-                        let Some(packet) = Packet::reserve(&ctx, target, payload) else {
+                        let payload_len = n.saturating_sub(header_len);
+                        let Some(permit) = u32::try_from(payload_len.max(1)).ok().and_then(|bytes| {
+                            ctx.udp_bytes.clone().try_acquire_many_owned(bytes).ok()
+                        }) else {
+                            slab.discard();
                             ctx.stats.drop_packet();
                             continue;
                         };
+                        let payload = slab.take_bytes_after(header_len);
+                        let packet = Packet::with_permit(target, payload, permit);
                         if timeout(dial_timeout, assoc.send_with_flush(packet.target, &packet.payload, false))
                             .await
                             .is_ok_and(|r| r.is_ok())

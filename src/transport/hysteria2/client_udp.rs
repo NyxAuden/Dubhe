@@ -18,9 +18,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::{Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use quinn::Connection;
+use tokio::sync::mpsc;
 
 use crate::session::{Host, Target};
 
@@ -35,7 +38,7 @@ const MAX_REASSEMBLY_BYTES: usize = 256 * 1024;
 const REASSEMBLY_TTL: Duration = Duration::from_secs(8);
 
 /// 使用现有密码学后端的随机源，不另行设计会话 ID 随机生成器。
-fn random_session_id() -> io::Result<u32> {
+pub(crate) fn random_session_id() -> io::Result<u32> {
     loop {
         let mut bytes = [0; 4];
         aws_lc_rs::rand::fill(&mut bytes)
@@ -165,23 +168,75 @@ impl UdpSessionSender {
     }
 }
 
+pub(crate) type DemuxMap = StdMutex<HashMap<u32, mpsc::Sender<Bytes>>>;
+
+/// 会话释放时从共享 QUIC 连接的 UDP 分发表中注销 `session_id`。
+pub(crate) struct SessionGuard {
+    sessions: Weak<DemuxMap>,
+    session_id: u32,
+}
+
+impl SessionGuard {
+    pub(crate) fn new(sessions: Weak<DemuxMap>, session_id: u32) -> Self {
+        Self {
+            sessions,
+            session_id,
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.session_id);
+        }
+    }
+}
+
+enum RecvSource {
+    #[allow(dead_code)]
+    Direct(Connection),
+    Muxed {
+        rx: mpsc::Receiver<Bytes>,
+        _guard: SessionGuard,
+    },
+}
+
 /// 一个 UDP 会话的接收端。
 ///
 /// `recv` 只返回本会话 ID 的完整消息；其余会话、非法报文和不完整分片都会
 /// 被丢弃。连接关闭（包括本地 close、对端关闭、空闲超时）时返回
 /// `ErrorKind::UnexpectedEof`，调用方可据此结束读取。
 pub(crate) struct UdpSessionReceiver {
-    connection: Connection,
+    source: RecvSource,
     session_id: u32,
     reassembler: Reassembler,
 }
 
 impl UdpSessionReceiver {
-    /// 使用显式会话 ID 创建接收端；ID 必须非 0。
+    /// 使用显式会话 ID 创建独立连接接收端（供单测与独立会话使用）；ID 必须非 0。
+    #[allow(dead_code)]
     pub(crate) fn with_session_id(connection: Connection, session_id: u32) -> io::Result<Self> {
         validate_session_id(session_id)?;
         Ok(Self {
-            connection,
+            source: RecvSource::Direct(connection),
+            session_id,
+            reassembler: Reassembler::default(),
+        })
+    }
+
+    /// 由共享 QUIC 连接的 UDP 分发器构造多路复用接收端。
+    pub(crate) fn from_channel(
+        session_id: u32,
+        rx: mpsc::Receiver<Bytes>,
+        guard: SessionGuard,
+    ) -> io::Result<Self> {
+        validate_session_id(session_id)?;
+        Ok(Self {
+            source: RecvSource::Muxed { rx, _guard: guard },
             session_id,
             reassembler: Reassembler::default(),
         })
@@ -189,14 +244,21 @@ impl UdpSessionReceiver {
 
     /// 等待下一条完整的 UDP 消息。
     ///
-    /// 该 future 只在 `read_datagram` 上等待，可安全放入 `tokio::select!`；
+    /// 该 future 只在通道或 `read_datagram` 上等待，可安全放入 `tokio::select!`；
     /// 取消（丢弃 future）不会破坏重组状态。连接关闭时返回
     /// `ErrorKind::UnexpectedEof`。
     pub(crate) async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
         loop {
-            let datagram = self.connection.read_datagram().await.map_err(|_| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "Hysteria2 UDP 连接已关闭")
-            })?;
+            let datagram = match &mut self.source {
+                RecvSource::Direct(connection) => {
+                    connection.read_datagram().await.map_err(|_| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "Hysteria2 UDP 连接已关闭")
+                    })?
+                }
+                RecvSource::Muxed { rx, .. } => rx.recv().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "Hysteria2 UDP 连接已关闭")
+                })?,
+            };
             let message = match wire::decode_udp_message(&datagram) {
                 Ok(message) => message,
                 // 非法报文直接丢弃，不中断会话。
@@ -219,11 +281,13 @@ impl UdpSessionReceiver {
 /// 一条 UDP 会话的收发两端。
 ///
 /// 构造时生成共享的会话 ID；`into_split` 后发送与接收可分别放进不同任务。
+#[allow(dead_code)]
 pub(crate) struct UdpSession {
     sender: UdpSessionSender,
     receiver: UdpSessionReceiver,
 }
 
+#[allow(dead_code)]
 impl UdpSession {
     /// 在已认证的 QUIC 连接上创建一个 UDP 会话。
     pub(crate) fn new(connection: Connection) -> io::Result<Self> {
@@ -244,6 +308,7 @@ impl UdpSession {
 ///
 /// 等价于 `UdpSession::new(connection)?.into_split()`，方便只需要 split
 /// 接口的调用方直接使用。
+#[allow(dead_code)]
 pub(crate) fn split(connection: Connection) -> io::Result<(UdpSessionSender, UdpSessionReceiver)> {
     Ok(UdpSession::new(connection)?.into_split())
 }

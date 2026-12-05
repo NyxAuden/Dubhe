@@ -68,15 +68,30 @@ pub(super) struct BindState<'a> {
     pub(super) addresses: HashMap<String, SocketAddr>,
     #[cfg(feature = "nw3")]
     pub(super) relay_auth: HashMap<String, (String, String)>,
+    pub(super) reuse_port: bool,
 }
 
 impl Server {
     pub async fn bind(config: Config) -> Result<Self> {
-        Self::bind_with_udp_probe(config, udp::dual_stack_socket).await
+        Self::bind_with_options(config, false, udp::dual_stack_socket).await
     }
 
+    /// 带可选 Linux `SO_REUSEPORT` 标记的绑定入口（供 SIGHUP 重叠重绑使用）。
+    pub async fn bind_with_reuse_port(config: Config, reuse_port: bool) -> Result<Self> {
+        Self::bind_with_options(config, reuse_port, udp::dual_stack_socket).await
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn bind_with_udp_probe(
         config: Config,
+        probe: fn() -> io::Result<UdpSocket>,
+    ) -> Result<Self> {
+        Self::bind_with_options(config, false, probe).await
+    }
+
+    async fn bind_with_options(
+        config: Config,
+        reuse_port: bool,
         #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] probe: fn()
             -> io::Result<
             UdpSocket,
@@ -173,6 +188,7 @@ impl Server {
             addresses: HashMap::new(),
             #[cfg(feature = "nw3")]
             relay_auth,
+            reuse_port,
         };
         for (index, inbound) in inbounds.iter().enumerate() {
             if bind_udp::try_bind_udp_inbound(&mut state, index, inbound).await? {
@@ -186,8 +202,7 @@ impl Server {
         let services = services::prepare_services(&config, &context)?;
         let (api, api_address) = match &config.api {
             Some(api) => {
-                let listener = TcpListener::bind(api.listen)
-                    .await
+                let listener = bind_tcp_listener(api.listen, reuse_port)
                     .map_err(|error| anyhow::anyhow!("API 绑定失败: {:?}", error.kind()))?;
                 let address = listener.local_addr()?;
                 (Some((listener, api.clone())), Some(address))
