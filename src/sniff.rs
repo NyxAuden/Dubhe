@@ -46,35 +46,99 @@ fn valid_domain(value: &str) -> bool {
         && value.parse::<std::net::IpAddr>().is_err()
 }
 
+/// 单个 TLS ClientHello 最多跨越的握手记录数（防止空/极小记录泛洪）。
+const MAX_TLS_RECORDS: usize = 16;
+/// RFC 8446 §5.1 允许的最大 TLS 明文记录载荷长度。
+const MAX_TLS_RECORD_LEN: usize = 16_384;
+/// 单个 QUIC Initial 解密载荷中最多解析的帧数（防帧泛洪 DoS）。
+const QUIC_MAX_FRAMES: usize = 64;
+
 /// 解析 TLS 记录层中的 ClientHello SNI。
 ///
-/// 只接受单个完整握手记录；跨记录分片的 ClientHello 视为不可嗅探。
+/// 支持跨多个连续 TLS `0x16` 握手记录分片的 ClientHello（总长度受
+/// [`MAX_SNIFF`] 与 [`MAX_TLS_RECORDS`] 严格约束，防止资源耗尽）。
 pub(crate) fn tls_server_name(input: &[u8]) -> Sniffed {
-    if input.len() < 5 {
-        return Sniffed::NeedMore;
+    let mut offset = 0usize;
+    let mut records = 0usize;
+    let mut assembled: Option<Vec<u8>> = None;
+
+    loop {
+        if input.len() < offset + 5 {
+            return if input.len() >= MAX_SNIFF {
+                Sniffed::Invalid
+            } else {
+                Sniffed::NeedMore
+            };
+        }
+        if input[offset] != 0x16 || input[offset + 1] != 0x03 {
+            return Sniffed::Invalid;
+        }
+        let record_len = u16::from_be_bytes([input[offset + 3], input[offset + 4]]) as usize;
+        if record_len == 0 || record_len > MAX_TLS_RECORD_LEN {
+            return Sniffed::Invalid;
+        }
+        let Some(record_end) = offset
+            .checked_add(5)
+            .and_then(|start| start.checked_add(record_len))
+        else {
+            return Sniffed::Invalid;
+        };
+        if record_end > MAX_SNIFF {
+            return Sniffed::Invalid;
+        }
+        if input.len() < record_end {
+            return Sniffed::NeedMore;
+        }
+
+        let record = &input[offset + 5..record_end];
+        offset = record_end;
+        records += 1;
+
+        // 单记录快速路径：首条记录即包含完整 ClientHello 时零分配。
+        if records == 1 && assembled.is_none() {
+            if record.first() != Some(&0x01) {
+                return Sniffed::Invalid;
+            }
+            if let Some(header) = record.get(1..4) {
+                let hello_len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                if hello_len == 0 || 4usize.saturating_add(hello_len) > MAX_SNIFF {
+                    return Sniffed::Invalid;
+                }
+                if let Some(hello) = record.get(4..4 + hello_len) {
+                    return client_hello(hello);
+                }
+            }
+            if records >= MAX_TLS_RECORDS {
+                return Sniffed::Invalid;
+            }
+            let mut buf = Vec::with_capacity(record.len().min(MAX_SNIFF));
+            buf.extend_from_slice(record);
+            assembled = Some(buf);
+            continue;
+        }
+
+        let buf = assembled.get_or_insert_with(Vec::new);
+        if buf.len().saturating_add(record.len()) > MAX_SNIFF {
+            return Sniffed::Invalid;
+        }
+        buf.extend_from_slice(record);
+
+        if buf.first() != Some(&0x01) {
+            return Sniffed::Invalid;
+        }
+        if let Some(header) = buf.get(1..4) {
+            let hello_len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            if hello_len == 0 || 4usize.saturating_add(hello_len) > MAX_SNIFF {
+                return Sniffed::Invalid;
+            }
+            if let Some(hello) = buf.get(4..4 + hello_len) {
+                return client_hello(hello);
+            }
+        }
+        if records >= MAX_TLS_RECORDS {
+            return Sniffed::Invalid;
+        }
     }
-    if input[0] != 0x16 || input[1] != 0x03 {
-        return Sniffed::Invalid;
-    }
-    let record_len = u16::from_be_bytes([input[3], input[4]]) as usize;
-    if record_len == 0 {
-        return Sniffed::Invalid;
-    }
-    if input.len() < 5 + record_len {
-        return Sniffed::NeedMore;
-    }
-    let record = &input[5..5 + record_len];
-    if record.first() != Some(&0x01) {
-        return Sniffed::Invalid;
-    }
-    let Some(header) = record.get(1..4) else {
-        return Sniffed::Invalid;
-    };
-    let hello_len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-    let Some(hello) = record.get(4..4 + hello_len) else {
-        return Sniffed::Invalid;
-    };
-    client_hello(hello)
 }
 
 fn client_hello(body: &[u8]) -> Sniffed {
@@ -440,6 +504,10 @@ fn initial_server_name(packet: &[u8]) -> Option<String> {
     }
     let length = usize::try_from(varint(packet, &mut offset)?).ok()?;
     let pn_offset = offset;
+    // 在执行 HKDF 与 AES-GCM 之前先做长度上下界校验，防止伪造包触发 CPU/内存 DoS。
+    if !(20..=MAX_SNIFF).contains(&length) || pn_offset.checked_add(length)? > packet.len() {
+        return None;
+    }
     let sample = packet.get(pn_offset + 4..pn_offset + 20)?;
 
     let initial_secret = hkdf_extract(salt, dcid);
@@ -551,15 +619,59 @@ fn hkdf_expand(secret: &[u8], info: &[u8], length: usize) -> Vec<u8> {
     output
 }
 
-/// 从 Initial 载荷中取第一个 CRYPTO 帧并解析 TLS ClientHello。
+/// 从 QUIC Initial 解密载荷中解析 CRYPTO 帧（RFC 9000 §19.6，类型 `0x06`）
+/// 并提取 TLS ClientHello SNI。
+///
+/// 跳过前置 `PADDING`（`0x00`）与 `PING`（`0x01`）帧，支持多帧与乱序 CRYPTO
+/// 重组；总重组字节与帧数严格受 [`MAX_SNIFF`] / [`QUIC_MAX_FRAMES`] 约束，
+/// 防止伪造大偏移或帧泛洪耗尽资源。
 fn crypto_frame_sni(payload: &[u8]) -> Option<String> {
-    let mut offset = 0;
-    if varint(payload, &mut offset)? != 0 {
-        return None;
+    let mut offset = 0usize;
+    let mut frames = 0usize;
+    let mut assembled = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    while offset < payload.len() && frames < QUIC_MAX_FRAMES {
+        // 连续 PADDING(0x00) 合并跳过，不计入多帧，避免正常 QUIC Initial 补齐耗尽配额。
+        if payload[offset] == 0x00 {
+            while offset < payload.len() && payload[offset] == 0x00 {
+                offset += 1;
+            }
+            continue;
+        }
+        frames += 1;
+        let frame_type = varint(payload, &mut offset)?;
+        match frame_type {
+            0x01 => continue, // PING
+            0x06 => {
+                // CRYPTO: offset(varint) | length(varint) | data
+                let frame_offset = usize::try_from(varint(payload, &mut offset)?).ok()?;
+                let length = usize::try_from(varint(payload, &mut offset)?).ok()?;
+                let data_end = offset.checked_add(length)?;
+                let data = payload.get(offset..data_end)?;
+                offset = data_end;
+
+                if length == 0 {
+                    continue;
+                }
+                let end = frame_offset.checked_add(length)?;
+                if end > MAX_SNIFF {
+                    return None;
+                }
+                if assembled.len() < end {
+                    assembled.resize(end, 0);
+                }
+                assembled[frame_offset..end].copy_from_slice(data);
+                insert_covered_range(&mut ranges, frame_offset, end);
+            }
+            _ => break,
+        }
     }
-    let _frame_offset = varint(payload, &mut offset)?;
-    let length = usize::try_from(varint(payload, &mut offset)?).ok()?;
-    let handshake = payload.get(offset..offset + length)?;
+
+    let contiguous = ranges
+        .first()
+        .and_then(|&(start, end)| (start == 0).then_some(end))?;
+    let handshake = assembled.get(..contiguous)?;
     if handshake.first() != Some(&0x01) {
         return None;
     }
@@ -569,11 +681,34 @@ fn crypto_frame_sni(payload: &[u8]) -> Option<String> {
         *handshake.get(2)?,
         *handshake.get(3)?,
     ]) as usize;
-    let hello = handshake.get(4..4 + hello_len)?;
+    let hello = handshake.get(4..4usize.checked_add(hello_len)?)?;
     match client_hello(hello) {
         Sniffed::Domain(domain) => Some(domain),
         _ => None,
     }
+}
+
+fn insert_covered_range(ranges: &mut Vec<(usize, usize)>, mut start: usize, mut end: usize) {
+    let mut merged = Vec::with_capacity(ranges.len() + 1);
+    let mut inserted = false;
+    for &(cur_start, cur_end) in ranges.iter() {
+        if cur_end < start {
+            merged.push((cur_start, cur_end));
+        } else if end < cur_start {
+            if !inserted {
+                merged.push((start, end));
+                inserted = true;
+            }
+            merged.push((cur_start, cur_end));
+        } else {
+            start = start.min(cur_start);
+            end = end.max(cur_end);
+        }
+    }
+    if !inserted {
+        merged.push((start, end));
+    }
+    *ranges = merged;
 }
 
 /// 先返回已消费首包、再读取内层流的包装器。
@@ -803,16 +938,8 @@ mod tests {
     }
 
     /// 按 RFC 9001 构造一个 v1 Initial 包，用于验证解密与 SNI 提取。
-    fn quic_initial(server_name: &str) -> Vec<u8> {
+    fn quic_initial_with_payload(payload: &[u8]) -> Vec<u8> {
         use aes_gcm::aead::Aead as _;
-
-        let record = client_hello(server_name);
-        let handshake = &record[5..];
-        let mut payload = Vec::new();
-        payload.push(0x00); // CRYPTO
-        payload.push(0x00); // offset 0
-        put_varint(&mut payload, handshake.len());
-        payload.extend_from_slice(handshake);
 
         let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
         let initial_secret = hkdf_extract(&QUIC_V1_SALT, &dcid);
@@ -838,7 +965,7 @@ mod tests {
             .encrypt(
                 &nonce,
                 Payload {
-                    msg: &payload,
+                    msg: payload,
                     aad: &header,
                 },
             )
@@ -854,6 +981,95 @@ mod tests {
         packet[0] ^= mask[0] & 0x0f;
         packet[pn_offset] ^= mask[1];
         packet
+    }
+
+    fn quic_initial(server_name: &str) -> Vec<u8> {
+        let record = client_hello(server_name);
+        let handshake = &record[5..];
+        let mut payload = Vec::new();
+        payload.push(0x06); // RFC 9000 CRYPTO frame
+        payload.push(0x00); // offset 0
+        put_varint(&mut payload, handshake.len());
+        payload.extend_from_slice(handshake);
+        quic_initial_with_payload(&payload)
+    }
+
+    #[test]
+    fn multi_record_tls_client_hello_sni_is_extracted() {
+        let single = client_hello("fragmented.example");
+        let handshake = &single[5..];
+        // 将单个 ClientHello 拆成 3 条 TLS 握手记录（含跨 4 字节握手头边界）。
+        let cuts = [2usize, 24, handshake.len()];
+        let mut multi = Vec::new();
+        let mut prev = 0;
+        for &end in &cuts {
+            let chunk = &handshake[prev..end];
+            multi.push(0x16);
+            multi.extend_from_slice(&[0x03, 0x01]);
+            multi.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            multi.extend_from_slice(chunk);
+            prev = end;
+        }
+        assert_eq!(
+            tls_server_name(&multi),
+            Sniffed::Domain("fragmented.example".into())
+        );
+        // 仅到达前两条记录时返回 NeedMore，等待后续记录。
+        let first_two_len = (5 + cuts[0]) + (5 + (cuts[1] - cuts[0]));
+        assert_eq!(tls_server_name(&multi[..first_two_len]), Sniffed::NeedMore);
+
+        // 超过 MAX_TLS_RECORDS 的碎记录泛洪直接返回 Invalid。
+        let mut flood = Vec::new();
+        for &byte in handshake.iter().take(MAX_TLS_RECORDS + 1) {
+            flood.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x01, byte]);
+        }
+        assert_eq!(tls_server_name(&flood), Sniffed::Invalid);
+    }
+
+    #[test]
+    fn quic_initial_supports_padding_ping_and_split_out_of_order_crypto_frames() {
+        let record = client_hello("multi-crypto.example");
+        let handshake = &record[5..];
+        let split = handshake.len() / 2;
+
+        // 前置 PADDING(0x00) + PING(0x01) + 乱序两片 CRYPTO(0x06) 帧 + 尾部 PADDING。
+        let mut payload = vec![0x00, 0x00, 0x01];
+        // 后半片先到
+        payload.push(0x06);
+        put_varint(&mut payload, split);
+        put_varint(&mut payload, handshake.len() - split);
+        payload.extend_from_slice(&handshake[split..]);
+        // 前半片后到
+        payload.push(0x06);
+        put_varint(&mut payload, 0);
+        put_varint(&mut payload, split);
+        payload.extend_from_slice(&handshake[..split]);
+        payload.extend_from_slice(&[0x00; 16]);
+
+        let packet = quic_initial_with_payload(&payload);
+        assert_eq!(
+            quic_server_name(&packet),
+            Some("multi-crypto.example".into())
+        );
+
+        // 恶意极大 CRYPTO 偏移必须直接拒绝（不 OOM）。
+        let mut dos = vec![0x06];
+        put_varint(&mut dos, 10_000);
+        put_varint(&mut dos, 4);
+        dos.extend_from_slice(b"test");
+        let dos_packet = quic_initial_with_payload(&dos);
+        assert_eq!(quic_server_name(&dos_packet), None);
+
+        // 存在缺口的 CRYPTO 帧不能用零填充伪造解析。
+        let mut gapped = vec![0x06];
+        put_varint(&mut gapped, 0);
+        put_varint(&mut gapped, 4);
+        gapped.extend_from_slice(&handshake[..4]);
+        gapped.push(0x06);
+        put_varint(&mut gapped, 8);
+        put_varint(&mut gapped, handshake.len() - 8);
+        gapped.extend_from_slice(&handshake[8..]);
+        assert_eq!(crypto_frame_sni(&gapped), None);
     }
 
     #[test]
