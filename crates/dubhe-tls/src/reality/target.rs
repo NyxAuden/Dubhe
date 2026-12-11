@@ -99,11 +99,26 @@ impl Target {
         };
         timeout(dialer.dial_timeout(), async {
             let addresses = dialer.resolve(&destination).await?;
+            let local_ips = local_interface_ips();
             // 先检查整个解析结果，不能先拨一项后才发现其余项指向本 Server。
             for address in &addresses {
-                check_address(*address, listeners)?;
+                check_address_with_locals(*address, listeners, &local_ips)?;
             }
             let mut stream = dialer.dial_addresses(&addresses).await?;
+            // 建连后再校验一次对端地址与本端地址不重合，防止通配监听下经由网卡别名回环。
+            if let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr())
+                && canonical(local.ip()) == canonical(peer.ip())
+                && listeners.iter().any(|listener| {
+                    let listening_ip = canonical(listener.ip());
+                    listener.port() == peer.port()
+                        && (listening_ip.is_unspecified() || listening_ip == canonical(peer.ip()))
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "REALITY 固定目标不能指向本 Server 或未指定地址",
+                ));
+            }
             stream.write_all(prefix).await?;
             Ok(Self {
                 stream,
@@ -184,16 +199,22 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn check_address(address: SocketAddr, listeners: &[SocketAddr]) -> io::Result<()> {
+fn check_address_with_locals(
+    address: SocketAddr,
+    listeners: &[SocketAddr],
+    local_ips: &[IpAddr],
+) -> io::Result<()> {
     let ip = canonical(address.ip());
     if address.port() == 0
         || ip.is_unspecified()
         || listeners.iter().any(|listener| {
             let listening_ip = canonical(listener.ip());
             listener.port() == address.port()
-                && (listening_ip.is_unspecified()
-                    || listening_ip == ip
-                    || (listening_ip.is_loopback() && ip.is_loopback()))
+                && (listening_ip == ip
+                    || ((listening_ip.is_loopback() || listening_ip.is_unspecified())
+                        && ip.is_loopback())
+                    || (listening_ip.is_unspecified()
+                        && local_ips.iter().any(|local| canonical(*local) == ip)))
         })
     {
         return Err(io::Error::new(
@@ -202,6 +223,46 @@ fn check_address(address: SocketAddr, listeners: &[SocketAddr]) -> io::Result<()
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn local_interface_ips() -> Vec<IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut ips = Vec::new();
+    let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list of interface addresses freed by `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut ifaddrs) } != 0 {
+        return ips;
+    }
+    let mut cur = ifaddrs;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node from `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr`.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            if family == libc::AF_INET {
+                // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                ips.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))));
+            } else if family == libc::AF_INET6 {
+                // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                ips.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `ifaddrs` was allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(ifaddrs) };
+    ips
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_interface_ips() -> Vec<IpAddr> {
+    Vec::new()
 }
 
 #[derive(Default)]
@@ -600,7 +661,12 @@ mod tests {
 
     #[test]
     fn target_self_loop_guards_include_all_listeners_and_ip_aliases() {
-        let listeners: Vec<SocketAddr> = ["192.0.2.1:443", "127.0.0.1:8443", "[::]:9443"]
+        let listeners: Vec<SocketAddr> =
+            ["192.0.2.1:443", "127.0.0.1:8443", "[::]:9443", "[::]:443"]
+                .iter()
+                .map(|v| v.parse().unwrap())
+                .collect();
+        let local_ips: Vec<IpAddr> = ["192.0.2.1", "198.51.100.2"]
             .iter()
             .map(|v| v.parse().unwrap())
             .collect();
@@ -609,15 +675,33 @@ mod tests {
             "127.0.0.2:8443",
             "[::1]:8443",
             "[::ffff:127.0.0.2]:8443",
+            "[::1]:9443",
+            "127.0.0.1:443",
             "198.51.100.2:9443",
+            "198.51.100.2:443",
             "0.0.0.0:9999",
             "[::]:9999",
             "[::ffff:0.0.0.0]:9999",
         ] {
-            assert!(check_address(address.parse().unwrap(), &listeners).is_err());
+            assert!(
+                check_address_with_locals(address.parse().unwrap(), &listeners, &local_ips)
+                    .is_err(),
+                "{address} should be rejected"
+            );
         }
-        assert!(check_address("127.0.0.2:8444".parse().unwrap(), &listeners).is_ok());
-        assert!(check_address("192.0.2.2:443".parse().unwrap(), &listeners).is_ok());
+        assert!(
+            check_address_with_locals("127.0.0.2:8444".parse().unwrap(), &listeners, &local_ips)
+                .is_ok()
+        );
+        // 通配监听 [::]:443 不应误拦外部公网目标（如 www.microsoft.com:443）。
+        assert!(
+            check_address_with_locals("192.0.2.2:443".parse().unwrap(), &listeners, &local_ips)
+                .is_ok()
+        );
+        assert!(
+            check_address_with_locals("203.0.113.10:9443".parse().unwrap(), &listeners, &local_ips)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
