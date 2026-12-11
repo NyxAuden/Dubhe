@@ -44,16 +44,18 @@ pub(crate) fn authenticate(
     if hello.session_id.len() != 32 || !hello.supported_versions.contains(&0x0304) {
         return Ok(None);
     }
-    let Some(hybrid) = &hello.hybrid else {
-        return Ok(None);
-    };
-    if hybrid.len() != 1216 {
+    if let Some(hybrid) = &hello.hybrid
+        && hybrid.len() != 1216
+    {
         return Err(invalid());
     }
-    let selected: &[u8] = hello
-        .x25519
-        .as_ref()
-        .map_or(&hybrid[1184..], |key| key.as_slice());
+    let selected: &[u8] = if let Some(key) = hello.x25519.as_ref() {
+        key.as_slice()
+    } else if let Some(hybrid) = &hello.hybrid {
+        &hybrid[1184..]
+    } else {
+        return Ok(None);
+    };
     let peer = UnparsedPublicKey::new(&X25519, selected);
     let result = agreement::agree(&prepared.static_private, peer, (), |shared| {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &hello.random[..20]);
@@ -407,8 +409,14 @@ mod tests {
         let mut h = parsed(fixture(false, false)).await;
         h.hybrid.as_mut().unwrap()[1184..].fill(0);
         assert!(authenticate(&config, &p, &h, now).unwrap().is_none());
+        // 纯 X25519 客户端（如 Mihomo / FlClash / Shadowrocket）无 MLKEM768 hybrid 时也应正常认证。
         let mut h = parsed(fixture(true, false)).await;
         h.hybrid = None;
+        assert!(authenticate(&config, &p, &h, now).unwrap().is_some());
+        // 同时缺失 hybrid 与 x25519 key_share 时回落固定目标。
+        let mut h = parsed(fixture(true, false)).await;
+        h.hybrid = None;
+        h.x25519 = None;
         assert!(authenticate(&config, &p, &h, now).unwrap().is_none());
         let mut h = parsed(fixture(true, false)).await;
         h.session_id = 39..70;
