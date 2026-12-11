@@ -1,16 +1,16 @@
 // Copyright (C) 2026 NodePassProject <https://github.com/NodePassProject>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! UDP target dialing and whole-datagram relay across stream and QUIC transports.
+//! UDP socket setup and whole-datagram relay across stream and QUIC transports.
 
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 
-use crate::common::OutboundUdpSocket;
+use crate::common::{OutboundUdpSocket, UdpSendState};
 use crate::portal::egress;
-use crate::protocol::{SetupResult, Target};
+use crate::protocol::SetupResult;
 use crate::vector::UdpTunnel;
 
 use super::{ActiveFlow, Forwarder, Incoming, Outlet};
@@ -19,23 +19,17 @@ impl Forwarder {
     pub(super) async fn udp(
         &self,
         mut incoming: Incoming,
-        target: &Target,
         cancel: CancellationToken,
     ) -> Result<()> {
         let dial = async {
             match &self.outbound {
                 Outlet::Network(dialer) => dialer
-                    .dial_udp_target(target, self.runtime.udp_dial_timeout)
+                    .open_udp(self.runtime.udp_dial_timeout)
                     .await
                     .map(UdpTarget::Network),
                 Outlet::Egress(registry) => tokio::time::timeout(
                     crate::common::flow_setup_timeout(),
-                    egress::open_udp(
-                        registry,
-                        target,
-                        self.stats.clone(),
-                        self.runtime.handshake_timeout,
-                    ),
+                    egress::open_udp(registry, self.stats.clone(), self.runtime.handshake_timeout),
                 )
                 .await
                 .context("Egress UDP setup timeout")?
@@ -137,9 +131,9 @@ impl UdpTarget {
 }
 
 impl TargetSender<'_> {
-    async fn send(&mut self, payload: &[u8], scratch: &mut Vec<u8>) -> Result<bool> {
+    async fn send(&mut self, payload: &[u8], state: &mut UdpSendState) -> Result<bool> {
         match self {
-            Self::Network(socket) => Ok(socket.send(payload, scratch).await? == payload.len()),
+            Self::Network(socket) => Ok(socket.send(payload, state).await),
             Self::Tunnel(sender) => sender.send(payload).await,
         }
     }
@@ -153,7 +147,7 @@ impl TargetReceiver<'_> {
         match self {
             Self::Network(socket) => {
                 *buffer = Vec::new();
-                *buffer = socket.recv().await?;
+                socket.recv_into(buffer).await?;
                 Ok(Some(crate::vector::ReceivedUdpPacket::Buffered(
                     0..buffer.len(),
                 )))
@@ -177,8 +171,8 @@ async fn relay_udp(
     let (mut target_send, mut target_recv) = target.split_mut();
     let activity = tokio::sync::Notify::new();
     let mut input_buffer = Vec::new();
-    let mut scratch = Vec::new();
     let upload = async {
+        let mut state = UdpSendState::default();
         loop {
             let Some(packet) = recv.recv_into(&mut input_buffer).await? else {
                 return Ok::<_, anyhow::Error>(());
@@ -187,13 +181,13 @@ async fn relay_udp(
             if let Some(rate) = &forward.rate {
                 rate.wait_read(payload.len() as i64).await;
             }
-            if target_send.send(payload, &mut scratch).await? {
+            if target_send.send(payload, &mut state).await? {
                 forward
                     .stats
                     .udp_upload_bytes
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                activity.notify_one();
             }
-            activity.notify_one();
         }
     };
     let download = async {
@@ -210,8 +204,8 @@ async fn relay_udp(
                     .stats
                     .udp_download_bytes
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                activity.notify_one();
             }
-            activity.notify_one();
         }
     };
     tokio::pin!(upload);

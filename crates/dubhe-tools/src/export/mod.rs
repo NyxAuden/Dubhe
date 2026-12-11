@@ -142,6 +142,8 @@ pub enum Credential {
     Nw3 {
         key: String,
         morph: bool,
+        grade: Option<dubhe_config::Nw3MorphGrade>,
+        cipher: Option<dubhe_config::Nw3MorphCipher>,
     },
 }
 
@@ -644,6 +646,8 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             Credential::Nw3 {
                 key: nw3.key.clone(),
                 morph: nw3.morph,
+                grade: nw3.grade,
+                cipher: nw3.cipher,
             },
             None,
         ),

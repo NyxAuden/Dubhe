@@ -391,6 +391,12 @@ pub struct Nw3Inbound {
     /// Morph 线格式伪装；默认开启，必须与客户端配置一致。
     #[serde(default = "default_true")]
     pub morph: bool,
+    /// Morph 掩码级别（`core` 或 `full`）；省略时使用 Nowhere 3.6 默认值（`core`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<Nw3MorphGrade>,
+    /// Morph 流密码（`aes` 或 `chacha`）；省略时使用 Nowhere 3.6 默认值（`aes`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<Nw3MorphCipher>,
     /// 出口选择：默认直连目标；`egress` 交给同 Portal 注册的 Egress 服务；
     /// 其余取值为 `[USER:PASS@]HOST:PORT` 形式的 SOCKS5 上游。
     #[serde(default)]
@@ -418,6 +424,8 @@ impl fmt::Debug for Nw3Inbound {
         formatter
             .debug_struct("Nw3")
             .field("morph", &self.morph)
+            .field("grade", &self.grade)
+            .field("cipher", &self.cipher)
             .field("out", &self.out)
             .finish()
     }

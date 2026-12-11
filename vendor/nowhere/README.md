@@ -63,7 +63,7 @@ Compare this fingerprint with Portal's startup log obtained through a trusted
 channel, then set `pin=<sha256>`:
 
 ```bash
-./target/release/nowhere fingerprint "nowhere://<generated-key>@portal.example:2000?morph=1"
+./target/release/nowhere fingerprint "nowhere://<generated-key>@portal.example:2000"
 ```
 
 ### 5. Connect applications
@@ -121,9 +121,11 @@ families through the endpoint path. See [Configuration](docs/configuration.md).
 ### Connection and flow
 
 TLS dedicates a connection to each Flow. QUIC shares a connection across Flows,
-using streams for TCP and streams plus DATAGRAMs for UDP. Egress opens its own
-outbound connection to Portal, so its host needs no inbound relay port. See the
-[Egress Extension](docs/egress.md) for the connection model.
+using streams for TCP and streams plus DATAGRAMs for UDP. A UDP Flow can carry
+datagrams to multiple destinations and return their actual source addresses.
+Egress opens its own outbound connection to Portal, so its host needs no
+inbound relay port. See the [UDP Socket Extension](docs/udp-socket.md) and
+[Egress Extension](docs/egress.md).
 
 ## Wire design
 
@@ -133,7 +135,7 @@ the Core contract and documents Nowhere's extensions.
 
 ### Wire masking
 
-Full Morph with ChaCha20-IETF is the default. Core Morph masks selected byte ranges.
+Core Morph with AES-128-CTR is the default and masks selected byte ranges.
 Set `morph=0` to disable Morph. With Morph enabled, peers use the same
 [grade](docs/grade.md) and [cipher](docs/cipher.md).
 
@@ -170,6 +172,7 @@ nowhere "vector://<generated-key>@portal.example:2000?in=127.0.0.1:1080"
 | [Configuration](docs/configuration.md) | URLs, defaults and runtime settings |
 | [Grade Extension](docs/grade.md) | Full and Core Morph |
 | [Cipher Extension](docs/cipher.md) | ChaCha20-IETF and AES-128-CTR |
+| [UDP Socket Extension](docs/udp-socket.md) | Multi-target UDP Flows and addressed datagrams |
 | [Prelude Extension](docs/prelude.md) | Morph TCP and UDP Prelude |
 | [Egress Extension](docs/egress.md) | Remote exits and registration |
 | [Platforms](docs/platforms.md) | Native targets and containers |

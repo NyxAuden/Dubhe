@@ -32,7 +32,6 @@ pub(crate) use self::tls::fetch_certificate_fingerprint;
 pub(crate) use self::udp_flow::{ReceivedUdpPacket, UdpTunnel, UdpTunnelReceiver, UdpTunnelSender};
 
 const SOCKS_CLIENT_RESOURCE_LIMIT: usize = 1024;
-const SOCKS_UDP_TARGET_RESOURCE_LIMIT: usize = 1024;
 
 pub struct Vector {
     runtime: VectorRuntime,
@@ -61,7 +60,6 @@ pub(super) struct VectorInner {
     client: Arc<PortalClient>,
     local_udp_budget: Arc<Semaphore>,
     socks_client_admission: Arc<Semaphore>,
-    socks_udp_target_admission: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
@@ -104,9 +102,6 @@ impl VectorRuntime {
                 client,
                 local_udp_budget: Arc::new(Semaphore::new(udp_queue_bytes)),
                 socks_client_admission: Arc::new(Semaphore::new(SOCKS_CLIENT_RESOURCE_LIMIT)),
-                socks_udp_target_admission: Arc::new(Semaphore::new(
-                    SOCKS_UDP_TARGET_RESOURCE_LIMIT,
-                )),
                 shutdown,
             }),
         })
@@ -259,17 +254,20 @@ impl VectorClient {
         Ok(VectorStream { tunnel })
     }
 
-    /// 使用原上游 UDP Flow 打开固定目标数据报会话，不改变 TLS/QUIC 线格式。
+    /// 使用上游 3.6 UDP Socket Extension 打开固定目标数据报会话，不改变 TLS/QUIC 线格式。
     pub async fn connect_udp(&self, host: &str, port: u16) -> Result<VectorDatagram> {
         let target = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => crate::protocol::Target::ip(std::net::SocketAddr::new(ip, port))?,
             Err(_) => crate::protocol::Target::domain(host, port)?,
         };
-        let tunnel = udp_flow::open_udp(self.client.clone(), &target)
+        let mut encoded = [0u8; crate::protocol::TARGET_MAX_ENCODED_LEN];
+        let encoded_len = crate::protocol::encode_target_into(&target, &mut encoded)?;
+        let tunnel = udp_flow::open_udp(self.client.clone())
             .await
             .map_err(|error| anyhow::anyhow!("Vector UDP 打开失败: {error}"))?;
         Ok(VectorDatagram {
             tunnel,
+            encoded_target: encoded[..encoded_len].to_vec(),
             buffer: Vec::new(),
         })
     }
@@ -278,18 +276,36 @@ impl VectorClient {
 /// 可嵌入的固定目标 UDP Flow；内部生命周期和报文完全由上游 UdpTunnel 管理。
 pub struct VectorDatagram {
     tunnel: UdpTunnel,
+    encoded_target: Vec<u8>,
     buffer: Vec<u8>,
 }
 
 impl VectorDatagram {
     pub async fn send(&mut self, payload: &[u8]) -> Result<bool> {
-        self.tunnel.send(payload).await
+        let mut framed = Vec::with_capacity(self.encoded_target.len() + payload.len());
+        framed.extend_from_slice(&self.encoded_target);
+        framed.extend_from_slice(payload);
+        self.tunnel.split_mut().0.send(&framed).await
     }
 
     /// `None` 为 Flow 结束，`Some(empty)` 为真实空数据报。
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let packet = self.tunnel.recv_into(&mut self.buffer).await?;
-        Ok(packet.map(|packet| packet.payload(&self.buffer).to_vec()))
+        loop {
+            let Some(packet) = self
+                .tunnel
+                .split_mut()
+                .1
+                .recv_into(&mut self.buffer)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let raw = packet.payload(&self.buffer);
+            let Ok((_, header_len)) = crate::protocol::decode_target(raw) else {
+                continue;
+            };
+            return Ok(Some(raw[header_len..].to_vec()));
+        }
     }
 
     pub async fn close(&mut self) {

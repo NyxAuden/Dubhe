@@ -78,10 +78,24 @@ pub(super) fn anywhere_proxy(node: &Node, index: usize) -> std::result::Result<V
             out.insert("protocol".into(), json!("anytls"));
             out.insert("password".into(), json!(password));
         }
-        (Protocol::Nw3, Credential::Nw3 { key, morph }) => {
+        (
+            Protocol::Nw3,
+            Credential::Nw3 {
+                key,
+                morph,
+                grade,
+                cipher,
+            },
+        ) => {
             out.insert("protocol".into(), json!("nowhere"));
             out.insert("key".into(), json!(key));
             out.insert("morph".into(), json!(morph));
+            if let Some(grade) = grade {
+                out.insert("grade".into(), json!(grade.as_str()));
+            }
+            if let Some(cipher) = cipher {
+                out.insert("cipher".into(), json!(cipher.as_str()));
+            }
         }
         _ => {
             return Err(format!(

@@ -29,21 +29,23 @@ fn flow_requests_encode_all_targets_into_the_supplied_buffer() {
         )
         .unwrap(),
     ] {
-        for kind in [FlowKind::Tcp, FlowKind::Udp] {
+        {
             let mut buffer = [0xa5; TARGET_MAX_ENCODED_LEN + 2];
-            let length = encode_flow_request_into(kind, &target, &mut buffer).unwrap();
-            assert_eq!(buffer[0], kind as u8);
+            let length = encode_flow_request_into(FlowRequest::Tcp(&target), &mut buffer).unwrap();
+            assert_eq!(buffer[0], 0);
             let (decoded, consumed) = decode_target(&buffer[1..length]).unwrap();
             assert_eq!(decoded, target);
             assert_eq!(consumed + 1, length);
             assert!(buffer[length..].iter().all(|&byte| byte == 0xa5));
-            assert!(encode_flow_request_into(kind, &target, &mut buffer[..length - 1]).is_err());
+            assert!(
+                encode_flow_request_into(FlowRequest::Tcp(&target), &mut buffer[..length - 1])
+                    .is_err()
+            );
         }
     }
     assert!(
         encode_flow_request_into(
-            FlowKind::Tcp,
-            &Target::Ip("127.0.0.1:80".parse().unwrap()),
+            FlowRequest::Tcp(&Target::Ip("127.0.0.1:80".parse().unwrap())),
             &mut []
         )
         .is_err()
@@ -205,4 +207,14 @@ fn honest_address_accessors_distinguish_ip_and_domain() {
     assert_eq!(domain.domain_name(), Some("example.com"));
     assert_eq!(domain.port(), 80);
     assert_eq!(domain.socket_addr(), None);
+}
+
+#[test]
+fn udp_request_is_only_flow_start() {
+    let mut buffer = [0xa5; 8];
+    assert_eq!(
+        encode_flow_request_into(FlowRequest::Udp, &mut buffer).unwrap(),
+        1
+    );
+    assert_eq!(buffer, [1, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
 }

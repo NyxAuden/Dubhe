@@ -3,7 +3,61 @@
 
 //! Portal Egress availability, shared exit bridging, counters, and disconnect cleanup tests.
 
+use crate::protocol::test_support::addressed_datagram;
+
 use super::*;
+
+#[tokio::test]
+async fn egress_direct_delivers_repeated_domain_datagrams_and_preserves_reply_source() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let domain = Target::domain("localhost", address.port()).unwrap();
+        for carrier in ["tcp", "udp"] {
+            let h = Harness::new("egress", false).await;
+            let mut url = h.url("egress", carrier, false);
+            url.query_pairs_mut().append_pair("dial", "127.0.0.1");
+            let egress = crate::Egress::new(url, Logger).unwrap();
+            let task = tokio::spawn(egress.run());
+            while !h.inner.egress_registry.as_ref().unwrap().online() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let client = h.client(carrier, false);
+            let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+                .await
+                .unwrap();
+            let mut buffer = Vec::new();
+            let mut source = None;
+            for payload in [b"first".as_slice(), b"second"] {
+                assert!(
+                    tunnel
+                        .send(&addressed_datagram(&domain, payload))
+                        .await
+                        .unwrap()
+                );
+                let mut received = [0; 16];
+                let (size, from) = peer.recv_from(&mut received).await.unwrap();
+                assert_eq!(&received[..size], payload);
+                assert_eq!(*source.get_or_insert(from), from);
+                peer.send_to(payload, from).await.unwrap();
+                let packet = tunnel.recv_into(&mut buffer).await.unwrap().unwrap();
+                assert_eq!(
+                    packet.payload(&buffer),
+                    addressed_datagram(&Target::Ip(address), payload)
+                );
+            }
+            tunnel.close().await;
+            client
+                .close(tokio::time::Instant::now() + Duration::from_secs(1))
+                .await;
+            task.abort();
+            let _ = task.await;
+            h.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
 
 #[test]
 fn configured_udp_budget_is_consumed_by_each_quic_role() {
@@ -17,7 +71,7 @@ fn configured_udp_budget_is_consumed_by_each_quic_role() {
             .env("NOW_TEST_UDP_BUDGET_ROLE", role)
             .env(
                 "NOW_QUIC_UDP_QUEUE_BYTES",
-                if role == "egress" { "1" } else { "8192" },
+                if role == "egress" { "8" } else { "8192" },
             )
             .output()
             .unwrap();
@@ -39,7 +93,7 @@ async fn configured_udp_budget_child() {
         if role == "egress" { "egress" } else { "direct" },
         false,
         "127.0.0.1",
-        |runtime| runtime.udp_queue_bytes = if role == "portal" { 1 } else { 8192 },
+        |runtime| runtime.udp_queue_bytes = if role == "portal" { 8 } else { 8192 },
     )
     .await;
     let egress_task = if role == "egress" {
@@ -61,30 +115,32 @@ async fn configured_udp_budget_child() {
     let client = PortalClient::new(
         config,
         &credentials,
-        if role == "vector" { 1 } else { 8192 },
+        if role == "vector" { 8 } else { 8192 },
         Arc::new(crate::transport::Stats::default()),
         true,
         CancellationToken::new(),
     )
     .unwrap();
     let (target, echo) = udp_echo().await;
-    let mut tunnel = crate::vector::udp_flow::open_udp(client.clone(), &target)
+    let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
         .await
         .unwrap();
     let mut buffer = Vec::new();
-    assert!(tunnel.send(b"xx").await.unwrap());
+    let big = crate::protocol::test_support::addressed_datagram(&target, b"xx");
+    assert!(tunnel.send(&big).await.unwrap());
     assert!(
         tokio::time::timeout(Duration::from_millis(100), tunnel.recv_into(&mut buffer))
             .await
             .is_err()
     );
-    assert!(tunnel.send(b"x").await.unwrap());
+    let small = crate::protocol::test_support::addressed_datagram(&target, b"x");
+    assert!(tunnel.send(&small).await.unwrap());
     let packet = tokio::time::timeout(Duration::from_secs(2), tunnel.recv_into(&mut buffer))
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(packet.payload(&buffer), b"x");
+    assert_eq!(packet.payload(&buffer), small);
     drop(packet);
     tunnel.close().await;
     client
@@ -145,7 +201,10 @@ async fn egress_bridges_multiple_vectors_and_cleans_up_on_disconnect() {
         let quic = h.client("udp", morph);
         tokio::join!(exchange(&tls, &tcp, &udp), exchange(&quic, &tcp, &udp));
         let stats = &h.inner.forward.stats;
-        let udp_bytes = 2 * udp_sizes().iter().sum::<usize>() as u64;
+        let udp_bytes = 2 * udp_sizes()
+            .iter()
+            .map(|size| udp.encoded_len().unwrap() + size)
+            .sum::<usize>() as u64;
         assert_eq!(
             stats
                 .tcp_upload_bytes

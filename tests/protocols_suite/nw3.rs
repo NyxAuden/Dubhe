@@ -770,3 +770,152 @@ async fn mixed_direct_and_egress_portals_keep_their_own_out() {
 
     server.shutdown().await;
 }
+
+/// Nowhere 3.6 默认 Morph 路径（`morph=true`，默认 `grade=core` + `cipher=aes`）
+/// 的 TCP 与 UDP 回环验收，补齐此前全量测试均设 `morph=false` 的缺口。
+#[tokio::test]
+async fn nw3_portal_morph_default_core_aes_tcp_and_udp() {
+    let cert = Certificate::new();
+    let port = free_port();
+    let server = Running::start(json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "nw3",
+            "tag": "nw3-morph-default",
+            "listen": format!("127.0.0.1:{port}"),
+            "key": KEY,
+            "morph": true,
+            "out": "direct",
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"default": "direct"},
+        "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}
+    }))
+    .await;
+
+    let tcp_echo = Echo::tcp("127.0.0.1", false).await;
+    let udp_echo = Echo::udp("127.0.0.1").await;
+
+    // 省略 grade/cipher，验证默认 core + aes（TCP 载波与 QUIC 载波）。
+    let tcp_url = format!(
+        "vector://{KEY}@127.0.0.1/tcp:{port}?morph=1&sni=localhost&pin={}",
+        pin(&cert)
+    );
+    let tcp_client = nowhere::VectorClient::new(tcp_url.parse().unwrap(), nowhere::Logger).unwrap();
+    let mut stream = timeout(READY, async {
+        loop {
+            match tcp_client
+                .connect_tcp("127.0.0.1", tcp_echo.address.port())
+                .await
+            {
+                Ok(stream) => break stream,
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("Morph 默认核心路径 TCP 未就绪");
+    stream.write_all(b"nw3-morph-core-aes-tcp").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut echoed = vec![0; b"nw3-morph-core-aes-tcp".len()];
+    timeout(REPLY, stream.read_exact(&mut echoed))
+        .await
+        .expect("Morph 默认核心路径 TCP 回显超时")
+        .unwrap();
+    assert_eq!(&echoed, b"nw3-morph-core-aes-tcp");
+    drop(stream);
+
+    let udp_url = format!(
+        "vector://{KEY}@127.0.0.1/udp:{port}?morph=1&sni=localhost&pin={}",
+        pin(&cert)
+    );
+    let udp_client = nowhere::VectorClient::new(udp_url.parse().unwrap(), nowhere::Logger).unwrap();
+    let mut datagram = timeout(READY, async {
+        loop {
+            match udp_client
+                .connect_udp("127.0.0.1", udp_echo.address.port())
+                .await
+            {
+                Ok(flow) => break flow,
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("Morph 默认核心路径 UDP 未就绪");
+    assert!(
+        datagram.send(b"nw3-morph-core-aes-udp").await.unwrap(),
+        "UDP 发送失败"
+    );
+    let reply = timeout(REPLY, datagram.recv())
+        .await
+        .expect("Morph 默认核心路径 UDP 回显超时")
+        .unwrap()
+        .expect("UDP Flow 提前结束");
+    assert_eq!(&reply, b"nw3-morph-core-aes-udp");
+    datagram.close().await;
+
+    server.shutdown().await;
+}
+
+/// 显式 `grade=full` + `cipher=chacha` 兼容旧版 Morph 参数，可与匹配客户端互通。
+#[tokio::test]
+async fn nw3_portal_morph_explicit_full_chacha() {
+    let cert = Certificate::new();
+    let port = free_port();
+    let server = Running::start(json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "nw3",
+            "tag": "nw3-morph-full",
+            "listen": format!("127.0.0.1:{port}"),
+            "key": KEY,
+            "morph": true,
+            "grade": "full",
+            "cipher": "chacha",
+            "out": "direct",
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"default": "direct"},
+        "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}
+    }))
+    .await;
+
+    let echo = Echo::tcp("127.0.0.1", false).await;
+    let url = format!(
+        "vector://{KEY}@127.0.0.1/tcp:{port}?morph=1&grade=full&cipher=chacha&sni=localhost&pin={}",
+        pin(&cert)
+    );
+    let client = nowhere::VectorClient::new(url.parse().unwrap(), nowhere::Logger).unwrap();
+    let mut stream = timeout(READY, async {
+        loop {
+            match client.connect_tcp("127.0.0.1", echo.address.port()).await {
+                Ok(stream) => break stream,
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("Morph full+chacha 未就绪");
+    stream.write_all(b"full-chacha").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut echoed = vec![0; b"full-chacha".len()];
+    timeout(REPLY, stream.read_exact(&mut echoed))
+        .await
+        .expect("Morph full+chacha 回显超时")
+        .unwrap();
+    assert_eq!(&echoed, b"full-chacha");
+    drop(stream);
+
+    server.shutdown().await;
+}

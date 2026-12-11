@@ -3,7 +3,7 @@
 
 //! Portal udp connection regression tests.
 
-use crate::protocol::test_support::encode_udp_data;
+use crate::protocol::test_support::{addressed_datagram, encode_udp_data};
 
 use super::*;
 
@@ -25,14 +25,15 @@ async fn persistent_udp_control_fin_reclaims_without_close_datagram() {
             .await
             .is_err()
     );
-    let frame = encode_udp_data(id, b"packet").unwrap();
+    let body = addressed_datagram(&target, b"packet");
+    let frame = encode_udp_data(id, &body).unwrap();
     q.send_datagram(bytes::Bytes::from(frame)).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(1), q.read_datagram())
         .await
         .unwrap()
         .unwrap();
     assert!(
-        matches!(crate::protocol::decode_udp_frame_owned(response).unwrap(),crate::protocol::OwnedUdpFrame::Data {payload,..} if payload==b"packet"[..])
+        matches!(crate::protocol::decode_udp_frame_owned(response).unwrap(),crate::protocol::OwnedUdpFrame::Data {payload,..} if payload==body)
     );
     send.finish().unwrap();
     tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(0))
@@ -179,24 +180,29 @@ async fn a_full_udp_flow_queue_does_not_block_another_flow_and_counters_reclaim(
     let h = Harness::new("direct", false).await;
     let (target, echo) = udp_echo().await;
     let client = h.client("udp", false);
-    let mut slow = crate::vector::udp_flow::open_udp(client.clone(), &target)
+    let mut slow = crate::vector::udp_flow::open_udp(client.clone())
         .await
         .unwrap();
-    let mut fast = crate::vector::udp_flow::open_udp(client.clone(), &target)
+    let mut fast = crate::vector::udp_flow::open_udp(client.clone())
         .await
         .unwrap();
     for i in 0..256 {
-        assert!(slow.send(&vec![i as u8; 256]).await.unwrap());
+        assert!(
+            slow.send(&addressed_datagram(&target, &[i as u8; 256]))
+                .await
+                .unwrap()
+        );
         tokio::time::sleep(Duration::from_micros(100)).await;
     }
-    assert!(fast.send(b"independent").await.unwrap());
+    let body = addressed_datagram(&target, b"independent");
+    assert!(fast.send(&body).await.unwrap());
     let mut buffer = Vec::new();
     let packet = tokio::time::timeout(Duration::from_secs(1), fast.recv_into(&mut buffer))
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(packet.payload(&buffer), b"independent");
+    assert_eq!(packet.payload(&buffer), body);
     assert_eq!(
         client
             .stats
@@ -253,7 +259,8 @@ async fn datagrams_queued_before_auth_cannot_become_first_udp_flow_payload() {
             .await
             .is_err()
     );
-    q.send_datagram(encode_udp_data(1, b"ready").unwrap().into())
+    let body = addressed_datagram(&Target::Ip(target.local_addr().unwrap()), b"ready");
+    q.send_datagram(encode_udp_data(1, &body).unwrap().into())
         .unwrap();
     let (size, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut buffer))
         .await
@@ -263,5 +270,44 @@ async fn datagrams_queued_before_auth_cannot_become_first_udp_flow_payload() {
     send.finish().unwrap();
     q.close(0u32.into(), b"test");
     endpoint.wait_idle().await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn malformed_udp_datagrams_and_control_close_preserve_concurrent_tcp() {
+    let h = Harness::new("direct", false).await;
+    let client = h.client("udp", false);
+    let (tcp_target, tcp_echo) = tcp_echo().await;
+    let (udp_target, udp_echo) = udp_echo().await;
+    let mut tcp = client.open_tcp(&tcp_target).await.unwrap();
+    let mut udp = crate::vector::udp_flow::open_udp(client.clone())
+        .await
+        .unwrap();
+    let body = addressed_datagram(&udp_target, b"valid after invalid");
+    let mut buffer = Vec::new();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(udp.send(&[1, 0]).await.unwrap());
+        tcp.write_all(b"before").await.unwrap();
+        let mut first = [0; 6];
+        tcp.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"before");
+        assert!(udp.send(&body).await.unwrap());
+        let received = udp.recv_into(&mut buffer).await.unwrap().unwrap();
+        assert_eq!(received.payload(&buffer), body);
+        udp.close().await;
+        tcp.write_all(b"after").await.unwrap();
+        tcp.shutdown().await.unwrap();
+        buffer.clear();
+        tcp.read_to_end(&mut buffer).await.unwrap();
+        assert_eq!(buffer, b"after");
+    })
+    .await
+    .unwrap();
+    client
+        .close(tokio::time::Instant::now() + Duration::from_secs(1))
+        .await;
+    tcp_echo.abort();
+    udp_echo.abort();
     h.close().await;
 }

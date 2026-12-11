@@ -1,13 +1,13 @@
 //! NW3（Nowhere Protocol v3）Portal 适配。
 //!
-//! 协议线格式、TLS/QUIC 承载与转发逻辑直接复用 Nowhere 3.3.0（GPL-3.0-only）；
+//! 协议线格式、TLS/QUIC 承载与转发逻辑直接复用 Nowhere 3.6.1（GPL-3.0-only）；
 //! 本模块只负责把本内核的 [`Inbound::Nw3`] 配置翻译成 Portal URL 并构造驱动。
 
 use std::{io, net::SocketAddr, path::Path};
 
 use url::Url;
 
-use crate::config::{Inbound, Nw3EgressService, Nw3Out};
+use crate::config::{Inbound, Nw3EgressService, Nw3MorphCipher, Nw3MorphGrade, Nw3Out};
 
 /// 构造 Portal URL：`portal://KEY@ENDPOINT?tls=..&morph=..&out=..`。
 ///
@@ -20,6 +20,8 @@ pub(crate) fn portal_url(
     listen: SocketAddr,
     key: &str,
     morph: bool,
+    grade: Option<Nw3MorphGrade>,
+    cipher: Option<Nw3MorphCipher>,
     out: &Nw3Out,
     dial: Option<&str>,
     dial4: Option<&str>,
@@ -41,6 +43,12 @@ pub(crate) fn portal_url(
         _ => push_query(&mut query, "tls", "1"),
     }
     push_query(&mut query, "morph", if morph { "1" } else { "0" });
+    if let Some(grade) = grade {
+        push_query(&mut query, "grade", grade.as_str());
+    }
+    if let Some(cipher) = cipher {
+        push_query(&mut query, "cipher", cipher.as_str());
+    }
     push_query(&mut query, "out", out.as_str());
     for (name, value) in [("dial", dial), ("dial4", dial4), ("dial6", dial6)] {
         if let Some(value) = value {
@@ -142,6 +150,8 @@ pub(crate) fn prepare_with_out(
         inbound.listen,
         &nw3.key,
         nw3.morph,
+        nw3.grade,
+        nw3.cipher,
         effective_out,
         nw3.dial.as_deref(),
         nw3.dial4.as_deref(),
@@ -162,6 +172,12 @@ pub(crate) fn prepare_with_out(
 pub(crate) fn egress_url(egress: &Nw3EgressService) -> io::Result<Url> {
     let mut query = String::new();
     push_query(&mut query, "morph", if egress.morph { "1" } else { "0" });
+    if let Some(grade) = egress.grade {
+        push_query(&mut query, "grade", grade.as_str());
+    }
+    if let Some(cipher) = egress.cipher {
+        push_query(&mut query, "cipher", cipher.as_str());
+    }
     for (name, value) in [
         ("sni", egress.sni.as_deref()),
         ("pin", egress.pin.as_deref()),
@@ -248,6 +264,8 @@ mod tests {
             sni: Some("example.com".into()),
             pin: None,
             morph: false,
+            grade: Some(Nw3MorphGrade::Full),
+            cipher: Some(Nw3MorphCipher::ChaCha),
             dial: Some("auto".into()),
             dial4: None,
             dial6: None,
@@ -261,6 +279,8 @@ mod tests {
         assert_eq!(url.path(), "/tcp:443");
         let query = query(&url);
         assert_eq!(query.get("morph").map(String::as_str), Some("0"));
+        assert_eq!(query.get("grade").map(String::as_str), Some("full"));
+        assert_eq!(query.get("cipher").map(String::as_str), Some("chacha"));
         assert_eq!(query.get("sni").map(String::as_str), Some("example.com"));
         assert_eq!(query.get("dial").map(String::as_str), Some("auto"));
         assert_eq!(query.get("rate").map(String::as_str), Some("10"));
@@ -274,6 +294,8 @@ mod tests {
             "127.0.0.1:2000".parse().unwrap(),
             KEY,
             morph,
+            None,
+            None,
             &Nw3Out::Direct,
             None,
             None,
@@ -307,6 +329,8 @@ mod tests {
             "127.0.0.1:2000".parse().unwrap(),
             KEY,
             true,
+            Some(Nw3MorphGrade::Core),
+            Some(Nw3MorphCipher::Aes),
             &Nw3Out::Egress,
             None,
             None,
@@ -317,7 +341,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(query(&url).get("out").map(String::as_str), Some("egress"));
+        let params = query(&url);
+        assert_eq!(params.get("out").map(String::as_str), Some("egress"));
+        assert_eq!(params.get("grade").map(String::as_str), Some("core"));
+        assert_eq!(params.get("cipher").map(String::as_str), Some("aes"));
     }
 
     #[test]
@@ -327,6 +354,8 @@ mod tests {
             "127.0.0.1:2000".parse().unwrap(),
             KEY,
             true,
+            None,
+            None,
             &out,
             None,
             Some("192.0.2.1"),

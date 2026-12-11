@@ -90,6 +90,12 @@ pub struct Nw3EgressService {
     /// Morph 线格式伪装；默认开启，必须与 Portal 一致。
     #[serde(default = "default_true")]
     pub morph: bool,
+    /// Morph 掩码级别（`core` 或 `full`）；省略时使用 Nowhere 3.6 默认值（`core`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::Nw3MorphGrade>,
+    /// Morph 流密码（`aes` 或 `chacha`）；省略时使用 Nowhere 3.6 默认值（`aes`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<crate::Nw3MorphCipher>,
     /// 出站源地址绑定：`auto` 或具体 IP。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dial: Option<String>,
@@ -116,6 +122,8 @@ impl fmt::Debug for Nw3EgressService {
             .field("sni", &self.sni)
             .field("pin", &self.pin)
             .field("morph", &self.morph)
+            .field("grade", &self.grade)
+            .field("cipher", &self.cipher)
             .field("dial", &self.dial)
             .field("dial4", &self.dial4)
             .field("dial6", &self.dial6)

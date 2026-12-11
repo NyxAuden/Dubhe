@@ -3,6 +3,8 @@
 
 //! Portal egress connection regression tests.
 
+use crate::protocol::test_support::addressed_datagram;
+
 use super::*;
 
 #[tokio::test]
@@ -39,7 +41,7 @@ async fn multiple_quic_registrations_and_role_direction_cleanup() {
 async fn egress_source_binding_applies_only_to_targets_and_does_not_fallback() {
     let h = Harness::new("egress", false).await;
     let mut url = h.url("egress", "udp", false);
-    url.query_pairs_mut().append_pair("dial4", "192.0.2.254");
+    url.query_pairs_mut().append_pair("dial", "192.0.2.254");
     let egress = crate::Egress::new(url, Logger).unwrap();
     let task = tokio::spawn(egress.run());
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -50,7 +52,6 @@ async fn egress_source_binding_applies_only_to_targets_and_does_not_fallback() {
     .await
     .unwrap();
     let (tcp, tcp_task) = tcp_echo().await;
-    let (udp, udp_task) = udp_echo().await;
     for net in ["tcp", "udp"] {
         let client = h.client(net, false);
         assert_eq!(
@@ -58,7 +59,7 @@ async fn egress_source_binding_applies_only_to_targets_and_does_not_fallback() {
             Some(SetupResult::DialFailed)
         );
         assert_eq!(
-            crate::vector::udp_flow::open_udp(client.clone(), &udp)
+            crate::vector::udp_flow::open_udp(client.clone())
                 .await
                 .err()
                 .unwrap()
@@ -74,7 +75,6 @@ async fn egress_source_binding_applies_only_to_targets_and_does_not_fallback() {
     let _ = task.await;
     h.close().await;
     tcp_task.abort();
-    udp_task.abort();
 }
 
 async fn tls_register(
@@ -101,6 +101,59 @@ async fn tls_register(
         .unwrap();
     stream.flush().await.unwrap();
     stream
+}
+
+#[tokio::test]
+async fn portal_passes_udp_domain_and_payload_unchanged_to_egress() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let h = Harness::new("egress", false).await;
+        let mut stream = tls_register(&h).await;
+        assert_eq!(stream.read_u8().await.unwrap(), 0);
+        let request = addressed_datagram(&Target::domain("Upstream.test", 3478).unwrap(), b"udp");
+        let reply = addressed_datagram(&Target::Ip("192.0.2.1:3478".parse().unwrap()), b"reply");
+        let peer = tokio::spawn({
+            let request = request.clone();
+            let reply = reply.clone();
+            async move {
+                assert_eq!(
+                    crate::protocol::read_flow_start(&mut stream).await.unwrap(),
+                    Some(crate::protocol::FlowKind::Udp),
+                );
+                crate::protocol::write_flow_result(
+                    &mut stream,
+                    crate::protocol::FlowResult::from(SetupResult::Ready),
+                )
+                .await
+                .unwrap();
+                stream.flush().await.unwrap();
+                let size = stream.read_u16().await.unwrap() as usize;
+                let mut received = vec![0; size];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, request);
+                crate::protocol::write_udp_packet(&mut stream, &reply)
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        });
+        let client = h.client("tcp", false);
+        let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+            .await
+            .unwrap();
+        assert!(tunnel.send(&request).await.unwrap());
+        let mut buffer = Vec::new();
+        let packet = tunnel.recv_into(&mut buffer).await.unwrap().unwrap();
+        assert_eq!(packet.payload(&buffer), reply);
+        tunnel.close().await;
+        peer.await.unwrap();
+        client
+            .close(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

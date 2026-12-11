@@ -4,11 +4,11 @@
 
 ## 来源与许可
 
-NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.3.0 的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
+NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES-128-CTR）、UDP Socket Extension 与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.6.1 的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
 
 复用时对 `vendor/nowhere` 做了最小本地适配（含 VectorClient TCP/UDP 公共 API），见该目录 `KERNEL-ADAPTER.md`；既有生命周期适配包括：
 
-- `Cargo.toml`：`quinn` 固定为 `0.11.11`、`quinn-proto` 固定为 `0.11.16`，与本仓库既有版本一致。
+- `Cargo.toml`：`quinn` 固定为 `0.11.11`、`quinn-proto` 固定为 `0.11.19`，TLS 后端统一使用 `aws_lc_rs`（不引入 `ring`）且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）。
 - `src/portal/runtime/mod.rs`：新增 `Portal::run_with_stop(CancellationToken)`，允许由本内核的停止令牌驱动，不安装进程信号处理。原有 `run()` 行为不变。
 - `src/egress/runtime.rs`：新增 `Egress::run_with_stop(CancellationToken)`，与 Portal 相同的嵌入方式；原有 `run()` 行为不变。
 
@@ -33,6 +33,8 @@ NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装与转发逻辑**直接�
 | `listen` | 是 | 同一端口同时承载 TCP（TLS 1.3）与 QUIC；端口不得为 0 |
 | `key` | 是 | 共享密钥，必须恰好 32 个**小写**十六进制字符 |
 | `morph` | 否 | 默认 `true`；Morph 线格式伪装，必须与客户端一致 |
+| `grade` | 否 | `core` 或 `full`；省略时沿用 Nowhere 3.6 默认值（`core`），必须与客户端一致 |
+| `cipher` | 否 | `aes` 或 `chacha`；省略时沿用 Nowhere 3.6 默认值（`aes`），必须与客户端一致 |
 | `out` | 否 | 默认 `direct`：Portal 自行连接目标；`egress`：交给注册到本 Portal 的 Egress；`USER:PASS@HOST:PORT` 或 `HOST:PORT`：SOCKS5 上游 |
 | `dial` / `dial4` / `dial6` | 否 | 直连出站的源地址绑定（`auto` 或具体 IP），三者互斥；`out=egress` 时禁止 |
 | `rate` / `etar` | 否 | 源→目标 / 目标→源限速（Mbps），0 或省略为不限速 |
@@ -67,6 +69,8 @@ Egress 是 Nowhere 的另一类独立服务：**没有本地监听**，主动连
 | `sni` | 否 | TLS 校验名；`none` 关闭 SNI |
 | `pin` | 否 | 证书 SHA-256 指纹；`none` 交回系统 CA |
 | `morph` | 否 | 默认 `true`，必须与 Portal 一致 |
+| `grade` | 否 | `core` 或 `full`；省略时沿用 Nowhere 3.6 默认值（`core`），必须与 Portal 一致 |
+| `cipher` | 否 | `aes` 或 `chacha`；省略时沿用 Nowhere 3.6 默认值（`aes`），必须与 Portal 一致 |
 | `dial` / `dial4` / `dial6` | 否 | 源地址绑定，三者互斥 |
 | `rate` / `etar` | 否 | 源→目标 / 目标→源限速（Mbps），0 或省略为不限速 |
 
@@ -203,7 +207,7 @@ release 尚未验证。
 
 | 依赖 | 版本 | 许可 | 说明 |
 |---|---|---|---|
-| `nowhere` | 3.3.0（`vendor/nowhere`） | GPL-3.0-only | 协议与 Portal 实现 |
+| `nowhere` | 3.6.1（`vendor/nowhere`） | GPL-3.0-only | 协议与 Portal 实现 |
 | `url` | `2` | MIT OR Apache-2.0 | 直接依赖，构造 Portal URL；与 nowhere 使用同一版本族 |
 
 `vendor/nowhere` 自身依赖 `rcgen 0.14.10`、`rustls-native-certs 0.8.5`、`sha2 0.11.1`、`chacha20 0.10.2` 等，与根 package 的 `rcgen 0.13.2`、`sha2 0.10` 并存（Cargo 允许多版本）。`Cargo.lock` 现已包含 `nowhere`、h3 系列与 `quinn-proto` 条目，`cargo check --all-targets` 已通过。

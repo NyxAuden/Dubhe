@@ -377,6 +377,41 @@ fn parse_dns_address(
 ///
 /// `Direct` 由 Portal 自行解析并连接目标；`Egress` 把目标连接交给通过共享密钥
 /// 注册到同一 Portal 的 Egress 服务；`Socks` 是 `[USER:PASS@]HOST:PORT` 形式的
+/// NW3 Morph 掩码级别（Nowhere 3.5+；3.6 起默认 `core`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Nw3MorphGrade {
+    Core,
+    Full,
+}
+
+impl Nw3MorphGrade {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// NW3 Morph 掩码流密码（Nowhere 3.4+；3.6 起默认 `aes`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Nw3MorphCipher {
+    Aes,
+    #[serde(rename = "chacha")]
+    ChaCha,
+}
+
+impl Nw3MorphCipher {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes => "aes",
+            Self::ChaCha => "chacha",
+        }
+    }
+}
+
 /// SOCKS5 上游。三者都不经过本内核的 route/outbounds。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Nw3Out {

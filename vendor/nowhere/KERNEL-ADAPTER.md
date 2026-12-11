@@ -1,15 +1,21 @@
 # 内核嵌入加性 API 记录
 
-基线：Nowhere 3.3.0，GPL-3.0-only；协议编解码、TLS/QUIC、Morph、认证和 Flow
-状态机继续复用本目录上游实现，不通过启动独立内核实现。
+基线：Nowhere 3.6.1，GPL-3.0-only；协议编解码、TLS/QUIC、Morph（含 Core Morph 与
+AES-128-CTR）、UDP Socket Extension、认证和 Flow 状态机继续复用本目录上游实现，
+不通过启动独立内核实现。
 
-既有适配包含固定 quinn 版本、Portal/Egress 的停止令牌及 VectorClient TCP API。
-2026-11-11 本批新增：
-
-- `VectorClient::connect_udp(host, port)`：只构造上游 Target 并调用原 `udp_flow::open_udp`。
-- `VectorDatagram::send/recv/close`：薄封装原 UdpTunnel 操作；区分空数据报和 Flow EOF。
-- lib.rs 公开 `VectorDatagram` 类型。
+既有适配包含：
+- `Cargo.toml`：`quinn` 固定 `0.11.11`、`quinn-proto` 固定 `0.11.19`；TLS 加密后端使用
+  `aws_lc_rs`（不引入 `ring`）；移除 `chrono` 依赖（`src/common/logger.rs` 使用零依赖
+  UTC 时间戳）。
+- `src/portal/runtime/mod.rs`、`src/egress/runtime.rs`：新增 `run_with_stop(CancellationToken)`。
+- `src/vector/mod.rs` & `src/lib.rs`：公开 `VectorClient`、`VectorStream`、`VectorDatagram`。
+  - `VectorClient::connect_udp(host, port)`：按上游 3.6 UDP Socket Extension 调用
+    `udp_flow::open_udp` 并在每条数据报前后编码/解码目标地址头。
+  - `VectorDatagram::send/recv/close`：薄封装上游 `UdpTunnelSender`/`UdpTunnelReceiver`；
+    区分空数据报和 Flow EOF。
 
 未改变任何线上报文字节、密钥派生、载波选择、重放/认证或队列算法。
-根项目 `tests/nw3.rs` 用真实 Portal 覆盖显式 TLS/QUIC 载波、双目标、空包和错误密钥。
+根项目 `tests/protocols_suite/nw3.rs` 用真实 Portal 覆盖显式 TLS/QUIC 载波、Morph
+默认（`core`+`aes`）与 `full`+`chacha`、双目标、空包和错误密钥。
 不把本记录解释为官方 Anywhere/Nowhere 客户端兼容已验收。
