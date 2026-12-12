@@ -418,6 +418,7 @@ impl InboundSecurity {
 
 pub mod config;
 pub mod controlled;
+pub mod ech;
 pub mod ktls;
 pub mod reality;
 pub mod reality_client;
@@ -436,20 +437,31 @@ pub struct ServerTls {
     config: Arc<RwLock<Arc<ServerConfig>>>,
     alpn: Arc<[Vec<u8>]>,
     ktls: KtlsOptions,
+    ech: Option<Arc<rustls::server::ech::ServerEchConfig>>,
 }
 
 impl ServerTls {
     pub fn new(loaded: Arc<ServerConfig>, alpn: Vec<Vec<u8>>) -> Self {
-        Self::new_with_ktls(loaded, alpn, KtlsOptions::default())
+        Self::new_with_options(loaded, alpn, KtlsOptions::default(), None)
     }
 
     pub fn new_with_ktls(loaded: Arc<ServerConfig>, alpn: Vec<Vec<u8>>, ktls: KtlsOptions) -> Self {
+        Self::new_with_options(loaded, alpn, ktls, None)
+    }
+
+    pub fn new_with_options(
+        loaded: Arc<ServerConfig>,
+        alpn: Vec<Vec<u8>>,
+        ktls: KtlsOptions,
+        ech: Option<Arc<rustls::server::ech::ServerEchConfig>>,
+    ) -> Self {
         let alpn: Arc<[Vec<u8>]> = alpn.into();
-        let config = apply_server_options(loaded, &alpn, ktls);
+        let config = apply_server_options(loaded, &alpn, ktls, ech.clone());
         Self {
             config: Arc::new(RwLock::new(config)),
             alpn,
             ktls,
+            ech,
         }
     }
 
@@ -487,9 +499,9 @@ impl ServerTls {
         ktls::accept_tcp_with_fallback(stream, self.current(), self.ktls).await
     }
 
-    /// 仅替换证书与私钥，保留本入口固定的 ALPN 与 kTLS 策略。
+    /// 仅替换证书与私钥，保留本入口固定的 ALPN、kTLS 与 ECH 策略。
     pub fn replace(&self, loaded: Arc<ServerConfig>) {
-        let next = apply_server_options(loaded, &self.alpn, self.ktls);
+        let next = apply_server_options(loaded, &self.alpn, self.ktls, self.ech.clone());
         *self
             .config
             .write()
@@ -501,10 +513,13 @@ fn apply_server_options(
     loaded: Arc<ServerConfig>,
     alpn: &[Vec<u8>],
     ktls: KtlsOptions,
+    ech: Option<Arc<rustls::server::ech::ServerEchConfig>>,
 ) -> Arc<ServerConfig> {
     let needs_ktls_cfg = ktls.enabled();
+    let needs_ech = ech.is_some();
     if loaded.alpn_protocols.as_slice() == alpn
         && (!needs_ktls_cfg || (loaded.enable_secret_extraction && loaded.send_tls13_tickets == 0))
+        && !needs_ech
     {
         return loaded;
     }
@@ -514,6 +529,9 @@ fn apply_server_options(
         next.enable_secret_extraction = true;
         // 禁用服务端握手后自动发送 NewSessionTicket，避免握手后控制记录打断 kTLS 边界。
         next.send_tls13_tickets = 0;
+    }
+    if let Some(ech_cfg) = ech {
+        next.ech = Some(ech_cfg);
     }
     Arc::new(next)
 }

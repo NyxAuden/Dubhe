@@ -135,8 +135,13 @@ impl Server {
                     inbound.tag
                 );
             }
-            if let Some((certificate, private_key)) = inbound.tls_paths() {
-                tls::load(certificate, private_key)?;
+            if let Some(tls_cfg) = inbound.tls_server() {
+                tls::load(&tls_cfg.certificate, &tls_cfg.private_key)?;
+                if let Some(ech) = &tls_cfg.ech {
+                    tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
+                        anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag)
+                    })?;
+                }
             }
             if let Some(reality) = inbound.reality() {
                 tls::reality::check(reality)?;

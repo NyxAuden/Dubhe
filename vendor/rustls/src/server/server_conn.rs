@@ -300,6 +300,9 @@ pub struct ServerConfig {
     #[cfg(feature = "reality")]
     pub reality: Option<Arc<super::reality::Config>>,
 
+    /// Optional RFC 9849 Server-side Encrypted Client Hello (ECH) configuration.
+    pub ech: Option<Arc<super::ech::ServerEchConfig>>,
+
     /// Source of randomness and other crypto.
     pub(super) provider: Arc<CryptoProvider>,
 

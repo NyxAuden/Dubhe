@@ -586,6 +586,7 @@ mod tests {
             private_key: "key.pem".into(),
             kernel_tx: false,
             kernel_rx: false,
+            ech: None,
         }));
         assert_sanitized(&config.validate().unwrap_err());
         config.inbounds[0].security = None;

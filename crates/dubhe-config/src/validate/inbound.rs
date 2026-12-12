@@ -558,6 +558,20 @@ impl Config {
                     !tls.private_key.as_os_str().is_empty(),
                     "inbounds[{index}].security.private_key 不得为空"
                 );
+                if let Some(ech) = &tls.ech {
+                    ensure!(
+                        !ech.config.trim().is_empty(),
+                        "inbounds[{index}].security.ech.config 不得为空"
+                    );
+                    ensure!(
+                        !ech.private_key.trim().is_empty(),
+                        "inbounds[{index}].security.ech.private_key 不得为空"
+                    );
+                    ensure!(
+                        !matches!(inbound.spec, InboundSpec::Nw3(_)),
+                        "inbounds[{index}].security.ech: NW3 入站使用独立 Nowhere TLS 栈，暂不支持服务端 ECH"
+                    );
+                }
                 ensure!(
                     tls.kernel_tx == tls.kernel_rx,
                     "inbounds[{index}].security: rustls kTLS 需同时开启 kernel_tx 与 kernel_rx"

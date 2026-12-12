@@ -62,11 +62,19 @@ pub(super) async fn try_bind_udp_inbound(
     #[cfg(feature = "hysteria2")]
     if let InboundSpec::Hysteria2(hy2) = &inbound.spec {
         let tag = &inbound.tag;
-        let (certificate, private_key) = inbound
-            .tls_paths()
+        let tls_cfg = inbound
+            .tls_server()
             .ok_or_else(|| anyhow::anyhow!("入口 {} Hysteria2 缺少 TLS 证书", tag))?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+        if let Some(ech) = &tls_cfg.ech {
+            Arc::make_mut(&mut loaded).ech = Some(
+                tls::ech::load_server_ech(&ech.config, &ech.private_key)
+                    .map_err(|error| anyhow::anyhow!("入口 {} ECH 配置无效: {error}", tag))?,
+            );
+        }
         state
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
@@ -188,9 +196,11 @@ pub(super) async fn try_bind_udp_inbound(
     #[cfg(feature = "tuic")]
     if let InboundSpec::Tuic(tuic) = &inbound.spec {
         let tag = &inbound.tag;
-        let (certificate, private_key) = inbound
-            .tls_paths()
+        let tls_cfg = inbound
+            .tls_server()
             .ok_or_else(|| anyhow::anyhow!("入口 {} TUIC 缺少 TLS 证书", tag))?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let credentials = tuic
             .users
             .iter()
@@ -232,7 +242,13 @@ pub(super) async fn try_bind_udp_inbound(
             .iter()
             .map(|value| value.as_bytes().to_vec())
             .collect();
-        let (loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+        let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+        if let Some(ech) = &tls_cfg.ech {
+            Arc::make_mut(&mut loaded).ech = Some(
+                tls::ech::load_server_ech(&ech.config, &ech.private_key)
+                    .map_err(|error| anyhow::anyhow!("入口 {} ECH 配置无效: {error}", tag))?,
+            );
+        }
         state
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
@@ -273,11 +289,20 @@ pub(super) async fn try_bind_udp_inbound(
     if let Some(InboundTransport::Xhttp(xhttp)) = &inbound.transport
         && xhttp.h3
     {
-        let (certificate, private_key) = inbound
-            .tls_paths()
+        let tls_cfg = inbound
+            .tls_server()
             .ok_or_else(|| anyhow::anyhow!("入口 {} XHTTP/3 缺少 TLS 证书", inbound.tag()))?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+        if let Some(ech) = &tls_cfg.ech {
+            Arc::make_mut(&mut loaded).ech = Some(
+                tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
+                    anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag())
+                })?,
+            );
+        }
         state
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
@@ -329,11 +354,20 @@ pub(super) async fn try_bind_udp_inbound(
     // V2Ray QUIC 只占用 UDP；TLS 1.3 与 h3 ALPN 由 QUIC 端点强制。
     #[cfg(feature = "transport-quic")]
     if matches!(inbound.transport, Some(InboundTransport::Quic(_))) {
-        let (certificate, private_key) = inbound
-            .tls_paths()
+        let tls_cfg = inbound
+            .tls_server()
             .ok_or_else(|| anyhow::anyhow!("入口 {} V2Ray QUIC 缺少 TLS 证书", inbound.tag()))?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
+        if let Some(ech) = &tls_cfg.ech {
+            Arc::make_mut(&mut loaded).ech = Some(
+                tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
+                    anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag())
+                })?,
+            );
+        }
         state
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
@@ -357,9 +391,18 @@ pub(super) async fn try_bind_udp_inbound(
     #[cfg(feature = "transport-kcp")]
     if let Some(InboundTransport::Kcp(kcp)) = &inbound.transport {
         let prepared = transport::kcp::prepare(kcp)?;
-        let tls = match inbound.tls_paths() {
-            Some((certificate, private_key)) => {
-                let (loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+        let tls = match inbound.tls_server() {
+            Some(tls_cfg) => {
+                let (certificate, private_key) =
+                    (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
+                let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
+                if let Some(ech) = &tls_cfg.ech {
+                    Arc::make_mut(&mut loaded).ech = Some(
+                        tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(
+                            |error| anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag()),
+                        )?,
+                    );
+                }
                 state
                     .cert_slots
                     .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));

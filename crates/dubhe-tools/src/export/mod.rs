@@ -47,6 +47,7 @@ pub enum Security {
     None,
     Tls {
         server_name: Option<String>,
+        ech_config: Option<String>,
     },
     Reality {
         public_key: String,
@@ -416,10 +417,22 @@ fn export_xhttp_transport(xhttp: &dubhe_config::Xhttp) -> Transport {
     }
 }
 
+fn tls_ech_config(tls: Option<&dubhe_config::TlsServer>) -> Result<Option<String>> {
+    let Some(ech) = tls.and_then(|t| t.ech.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(Some(dubhe_tls::ech::normalize_ech_config_base64(
+        &ech.config,
+    )?))
+}
+
 fn export_security(security: Option<&dubhe_config::InboundSecurity>) -> Result<Security> {
     Ok(match security {
         Some(dubhe_config::InboundSecurity::Reality(reality)) => reality_security(reality)?,
-        Some(dubhe_config::InboundSecurity::Tls(_)) => Security::Tls { server_name: None },
+        Some(dubhe_config::InboundSecurity::Tls(tls)) => Security::Tls {
+            server_name: None,
+            ech_config: tls_ech_config(Some(tls))?,
+        },
         None => Security::None,
     })
 }
@@ -549,7 +562,10 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             };
             base(
                 Protocol::Hysteria2,
-                Security::Tls { server_name: None },
+                Security::Tls {
+                    server_name: None,
+                    ech_config: tls_ech_config(inbound.tls_server())?,
+                },
                 Transport::Tcp,
                 Credential::Hysteria2 {
                     password: user.password.clone(),
@@ -575,7 +591,10 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             };
             base(
                 Protocol::Tuic,
-                Security::Tls { server_name: None },
+                Security::Tls {
+                    server_name: None,
+                    ech_config: tls_ech_config(inbound.tls_server())?,
+                },
                 Transport::Tcp,
                 Credential::Tuic {
                     uuid: user.uuid.clone(),
@@ -592,7 +611,10 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             };
             base(
                 Protocol::AnyTls,
-                Security::Tls { server_name: None },
+                Security::Tls {
+                    server_name: None,
+                    ech_config: tls_ech_config(inbound.tls_server())?,
+                },
                 Transport::Tcp,
                 Credential::Password {
                     password: user.password.clone(),
@@ -621,7 +643,10 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
             let _ = (naive.h3, naive.h1_padding);
             base(
                 Protocol::Naive,
-                Security::Tls { server_name: None },
+                Security::Tls {
+                    server_name: None,
+                    ech_config: tls_ech_config(inbound.tls_server())?,
+                },
                 Transport::Tcp,
                 Credential::Naive {
                     username: user.name.clone(),
@@ -633,7 +658,10 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
         dubhe_config::InboundSpec::Nw3(nw3) => base(
             Protocol::Nw3,
             if inbound.has_tls() {
-                Security::Tls { server_name: None }
+                Security::Tls {
+                    server_name: None,
+                    ech_config: None,
+                }
             } else {
                 // Nowhere 的 tls=1 是 Portal 自签名；客户端不做 CA 校验。
                 Security::Reality {

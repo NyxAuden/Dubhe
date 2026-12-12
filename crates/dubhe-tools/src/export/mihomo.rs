@@ -230,10 +230,22 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
 
     match &node.security {
         Security::None => {}
-        Security::Tls { server_name } => {
+        Security::Tls {
+            server_name,
+            ech_config,
+        } => {
             out.insert("tls".into(), json!(true));
             if let Some(name) = server_name {
                 out.insert("servername".into(), json!(name));
+            }
+            if let Some(ech) = ech_config {
+                out.insert(
+                    "ech-opts".into(),
+                    json!({
+                        "enable": true,
+                        "config": ech
+                    }),
+                );
             }
             // TUIC 服务端配了 alpn 时客户端必须匹配（Mihomo 放在顶层）。
             if let Credential::Tuic { alpn, .. } = &node.credential

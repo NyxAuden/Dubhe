@@ -795,6 +795,51 @@ mod tls_detection_tests {
         assert!(!is_private_host("example.com"));
         assert!(!is_private_host("8.8.8.8"));
     }
+
+    #[test]
+    fn tls_ech_exports_to_all_four_clients() {
+        let kp = dubhe_tls::ech::generate_keypair("cloudflare-ech.com", Some(5), Some(64)).unwrap();
+        let node = single(json!({
+            "type": "vless",
+            "tag": "vless-ech",
+            "listen": "0.0.0.0:443",
+            "users": [{"name": "a", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "security": {
+                "type": "tls",
+                "certificate": "/tmp/c.pem",
+                "private_key": "/tmp/k.pem",
+                "ech": {
+                    "config": kp.config_base64,
+                    "private_key": kp.private_key_base64
+                }
+            }
+        }));
+
+        let mut report = ExportReport::default();
+        let mihomo = export(Target::Mihomo, std::slice::from_ref(&node), &mut report).unwrap();
+        assert_eq!(mihomo["proxies"][0]["ech-opts"]["enable"], true);
+        assert_eq!(mihomo["proxies"][0]["ech-opts"]["config"], kp.config_base64);
+
+        let sb = export(Target::SingBox, std::slice::from_ref(&node), &mut report).unwrap();
+        assert_eq!(sb["outbounds"][0]["tls"]["ech"]["enabled"], true);
+        assert_eq!(
+            sb["outbounds"][0]["tls"]["ech"]["config"][0],
+            "-----BEGIN ECH CONFIGS-----"
+        );
+        assert_eq!(
+            sb["outbounds"][0]["tls"]["ech"]["config"][1],
+            kp.config_base64
+        );
+
+        let xr = export(Target::Xray, std::slice::from_ref(&node), &mut report).unwrap();
+        assert_eq!(
+            xr["outbounds"][0]["streamSettings"]["tlsSettings"]["echConfigList"],
+            kp.config_base64
+        );
+
+        let aw = export(Target::Anywhere, std::slice::from_ref(&node), &mut report).unwrap();
+        assert_eq!(aw["proxies"][0]["security"]["ech"], kp.config_base64);
+    }
 }
 
 #[cfg(test)]

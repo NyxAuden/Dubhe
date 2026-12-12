@@ -315,6 +315,7 @@ pub(super) struct ExpectClientHello {
     pub(super) using_ems: bool,
     pub(super) previous_hello: Option<PreviousClientHello>,
     pub(super) send_tickets: usize,
+    pub(super) ech_state: Option<super::ech::ServerEchState>,
 }
 
 impl ExpectClientHello {
@@ -338,6 +339,7 @@ impl ExpectClientHello {
             using_ems: false,
             previous_hello: None,
             send_tickets: 0,
+            ech_state: None,
         }
     }
 
@@ -394,6 +396,18 @@ impl ExpectClientHello {
         };
 
         cx.common.negotiated_version = Some(version);
+
+        // RFC 9849 §7.1: ECH inner handshakes MUST negotiate TLS 1.3.
+        if matches!(
+            self.ech_state,
+            Some(super::ech::ServerEchState::Accepted { .. })
+        ) && version != ProtocolVersion::TLSv1_3
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                PeerIncompatible::Tls13RequiredForQuic,
+            ));
+        }
 
         // We communicate to the upper layer what kind of key they should choose
         // via the sigschemes value.  Clients tend to treat this extension
@@ -546,6 +560,7 @@ impl ExpectClientHello {
                 previous_hello: self.previous_hello,
                 send_tickets: self.send_tickets,
                 extra_exts: self.extra_exts,
+                ech_state: self.ech_state,
             }
             .handle_client_hello(cx, certkey, m, client_hello, skxg, sig_schemes),
             #[cfg(feature = "tls12")]
@@ -707,16 +722,28 @@ pub(super) struct PreviousClientHello {
 
 impl State<ServerConnectionData> for ExpectClientHello {
     fn handle<'m>(
-        self: Box<Self>,
+        mut self: Box<Self>,
         cx: &mut ServerContext<'_>,
         m: Message<'m>,
     ) -> NextStateOrError<'m>
     where
         Self: 'm,
     {
+        let inner_msg = if let Some(ech_config) = self.config.ech.clone() {
+            super::ech::process_client_hello_ech(
+                &ech_config,
+                &mut self.ech_state,
+                self.previous_hello.is_some(),
+                &m,
+                cx,
+            )?
+        } else {
+            None
+        };
+        let effective_msg = inner_msg.as_ref().unwrap_or(&m);
         let (client_hello, sig_schemes) =
-            process_client_hello(&m, self.previous_hello.is_some(), cx)?;
-        self.with_certified_key(sig_schemes, client_hello, &m, cx)
+            process_client_hello(effective_msg, self.previous_hello.is_some(), cx)?;
+        self.with_certified_key(sig_schemes, client_hello, effective_msg, cx)
     }
 
     fn into_owned(self: Box<Self>) -> NextState<'static> {

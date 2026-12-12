@@ -629,6 +629,8 @@ pub use client::ClientConnection;
 pub mod server {
     pub(crate) mod builder;
     mod common;
+    /// RFC 9849 Server-side Encrypted Client Hello (ECH) support.
+    pub mod ech;
     pub(crate) mod handy;
     mod hs;
     mod server_conn;

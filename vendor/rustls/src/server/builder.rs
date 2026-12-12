@@ -106,6 +106,7 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
         ServerConfig {
             #[cfg(feature = "reality")]
             reality: None,
+            ech: None,
             provider: self.provider,
             verifier: self.state.verifier,
             cert_resolver,

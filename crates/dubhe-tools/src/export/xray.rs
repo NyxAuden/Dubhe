@@ -148,11 +148,17 @@ pub(super) fn xray_outbound(node: &Node) -> std::result::Result<Value, String> {
             }
             stream.insert("security".into(), json!("none"));
         }
-        Security::Tls { server_name } => {
+        Security::Tls {
+            server_name,
+            ech_config,
+        } => {
             stream.insert("security".into(), json!("tls"));
             let mut tls = Map::new();
             if let Some(name) = server_name {
                 tls.insert("serverName".into(), json!(name));
+            }
+            if let Some(ech) = ech_config {
+                tls.insert("echConfigList".into(), json!(ech));
             }
             if xhttp_h3 {
                 tls.insert("alpn".into(), json!(["h3"]));

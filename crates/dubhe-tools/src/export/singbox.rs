@@ -201,10 +201,23 @@ pub(super) fn sing_box_outbound(node: &Node) -> std::result::Result<Value, Strin
 
     match &node.security {
         Security::None => {}
-        Security::Tls { server_name } => {
+        Security::Tls {
+            server_name,
+            ech_config,
+        } => {
             let mut tls = json!({"enabled": true});
             if let Some(name) = server_name {
                 tls["server_name"] = json!(name);
+            }
+            if let Some(ech) = ech_config {
+                tls["ech"] = json!({
+                    "enabled": true,
+                    "config": [
+                        "-----BEGIN ECH CONFIGS-----",
+                        ech,
+                        "-----END ECH CONFIGS-----"
+                    ]
+                });
             }
             // TUIC 服务端配了 alpn 时客户端必须匹配。
             if let Credential::Tuic { alpn, .. } = &node.credential

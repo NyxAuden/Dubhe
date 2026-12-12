@@ -180,10 +180,18 @@ pub(super) fn anywhere_proxy(node: &Node, index: usize) -> std::result::Result<V
                 out.insert("security".into(), json!("none"));
             }
         }
-        Security::Tls { server_name } => {
+        Security::Tls {
+            server_name,
+            ech_config,
+        } => {
             let mut tls = json!({"type": "tls"});
             if let Some(name) = server_name {
                 tls["sni"] = json!(name);
+            }
+            if let Some(ech) = ech_config
+                && node.protocol != Protocol::Hysteria2
+            {
+                tls["ech"] = json!(ech);
             }
             out.insert("security".into(), tls);
         }

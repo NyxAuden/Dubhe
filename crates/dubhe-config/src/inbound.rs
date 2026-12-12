@@ -10,6 +10,26 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// 入站 TLS ECH（RFC 9849）服务端密钥配置。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsEchServer {
+    /// Base64（标准/URL 安全）或 PEM `ECH CONFIGS` 编码的 `ECHConfigList`。
+    pub config: String,
+    /// Base64（标准/URL 安全）或十六进制编码的 HPKE KEM 私钥（X25519 为 32 字节）。
+    pub private_key: String,
+}
+
+impl fmt::Debug for TlsEchServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsEchServer")
+            .field("config_len", &self.config.len())
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// 入站 TLS 证书配置。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +42,9 @@ pub struct TlsServer {
     /// Linux kTLS 内核接收卸载（需与 `kernel_tx` 一同开启；内核未启用 `tls` 模块或非 Linux 自动回落用户态）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub kernel_rx: bool,
+    /// 可选 RFC 9849 服务端 ECH（Encrypted Client Hello）配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech: Option<TlsEchServer>,
 }
 
 impl fmt::Debug for TlsServer {
@@ -31,6 +54,7 @@ impl fmt::Debug for TlsServer {
             .field("tls_paths", &"[REDACTED]")
             .field("kernel_tx", &self.kernel_tx)
             .field("kernel_rx", &self.kernel_rx)
+            .field("ech", &self.ech.is_some())
             .finish()
     }
 }

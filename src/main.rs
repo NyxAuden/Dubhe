@@ -56,6 +56,18 @@ enum Command {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// 生成一套 RFC 9849 TLS ECH 密钥对（Base64/PEM ECHConfigList + HPKE 私钥）。
+    EchKeygen {
+        /// ECH 外层公开域名（public_name，如 cloudflare-ech.com 或自有公网域名）。
+        #[arg(long, default_value = "cloudflare-ech.com")]
+        public_name: String,
+        /// 可选 ECH config_id（1-255；省略时随机生成）。
+        #[arg(long)]
+        config_id: Option<u8>,
+        /// ECH maximum_name_length（默认 64）。
+        #[arg(long, default_value_t = 64)]
+        max_name_len: u8,
+    },
     Version,
 }
 
@@ -104,6 +116,25 @@ async fn main() -> std::process::ExitCode {
 async fn execute(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Version => println!("dubhe {}", env!("CARGO_PKG_VERSION")),
+        Command::EchKeygen {
+            public_name,
+            config_id,
+            max_name_len,
+        } => {
+            let kp =
+                dubhe::tls::ech::generate_keypair(&public_name, config_id, Some(max_name_len))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "config_id": kp.config_id,
+                    "public_name": kp.public_name,
+                    "maximum_name_length": kp.maximum_name_length,
+                    "config": kp.config_base64,
+                    "config_pem": kp.config_pem,
+                    "private_key": kp.private_key_base64,
+                }))?
+            );
+        }
         Command::Check { config } => {
             let config = read_config(config)?;
             Server::check(&config)?;

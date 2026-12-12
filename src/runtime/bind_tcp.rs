@@ -31,8 +31,14 @@ pub(super) async fn bind_tcp_inbound(
             kernel_tx: tls_cfg.kernel_tx,
             kernel_rx: tls_cfg.kernel_rx,
         };
+        let ech = tls_cfg
+            .ech
+            .as_ref()
+            .map(|ech| tls::ech::load_server_ech(&ech.config, &ech.private_key))
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag()))?;
         let server_tls =
-            tls::ServerTls::new_with_ktls(tls::load(certificate, private_key)?, alpn, ktls);
+            tls::ServerTls::new_with_options(tls::load(certificate, private_key)?, alpn, ktls, ech);
         state.cert_reloads.push((
             certificate.to_path_buf(),
             private_key.to_path_buf(),
@@ -76,10 +82,19 @@ pub(super) async fn bind_tcp_inbound(
     if let InboundSpec::Naive(naive) = &inbound.spec
         && naive.h3
     {
-        let (certificate, private_key) = inbound
-            .tls_paths()
+        let tls_cfg = inbound
+            .tls_server()
             .ok_or_else(|| anyhow::anyhow!("入口 {} Naive H3 缺少 TLS 证书", inbound.tag))?;
-        let (loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
+        let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
+        if let Some(ech) = &tls_cfg.ech {
+            Arc::make_mut(&mut loaded_h3).ech = Some(
+                tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
+                    anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag)
+                })?,
+            );
+        }
         state
             .cert_slots
             .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
