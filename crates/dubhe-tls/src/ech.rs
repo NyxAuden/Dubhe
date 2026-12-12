@@ -129,17 +129,31 @@ pub fn parse_ech_private_key(raw: &str) -> Result<HpkePrivateKey> {
 
 /// 解析并构造经过密钥匹配自检的服务端 [`ServerEchConfig`]。
 pub fn load_server_ech(config: &str, private_key: &str) -> Result<Arc<ServerEchConfig>> {
-    let config_bytes = parse_ech_config_list(config)?;
-    let priv_key = parse_ech_private_key(private_key)?;
-    let ech_key = ServerEchKey::new(
-        EchConfigListBytes::from(config_bytes),
-        priv_key,
-        aws_hpke::ALL_SUPPORTED_SUITES,
-    )
-    .map_err(|error| anyhow!("服务端 ECH 配置无效: {error}"))?;
-    let cfg = ServerEchConfig::new(vec![ech_key])
-        .map_err(|error| anyhow!("服务端 ECH 配置无效: {error}"))?;
-    Ok(Arc::new(cfg))
+    load_server_ech_with_previous(config, private_key, &[])
+}
+
+/// 解析当前活跃密钥与历史过渡密钥列表（仅对外广播活跃 `config` 作为 `retry_configs`）。
+pub fn load_server_ech_with_previous(
+    config: &str,
+    private_key: &str,
+    previous_keys: &[(&str, &str)],
+) -> Result<Arc<ServerEchConfig>> {
+    let parse_one = |cfg_raw: &str, key_raw: &str| -> Result<ServerEchKey> {
+        let config_bytes = parse_ech_config_list(cfg_raw)?;
+        let priv_key = parse_ech_private_key(key_raw)?;
+        ServerEchKey::new(
+            EchConfigListBytes::from(config_bytes),
+            priv_key,
+            aws_hpke::ALL_SUPPORTED_SUITES,
+        )
+        .map_err(|error| anyhow!("服务端 ECH 配置无效: {error}"))
+    };
+    let active = parse_one(config, private_key)?;
+    let mut prev = Vec::with_capacity(previous_keys.len());
+    for &(cfg_raw, key_raw) in previous_keys {
+        prev.push(parse_one(cfg_raw, key_raw)?);
+    }
+    Ok(Arc::new(ServerEchConfig::with_previous_keys(active, prev)))
 }
 
 fn decode_flexible_base64(input: &str) -> Option<Vec<u8>> {
@@ -442,5 +456,73 @@ mod tests {
         client_tls.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"ok");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ech_graceful_rotation_accepts_previous_and_active_keys() {
+        let old_kp = generate_keypair("outer.example.com", Some(21), Some(64)).unwrap();
+        let new_kp = generate_keypair("outer.example.com", Some(22), Some(64)).unwrap();
+        let server_ech = load_server_ech_with_previous(
+            &new_kp.config_base64,
+            &new_kp.private_key_base64,
+            &[(&old_kp.config_base64, &old_kp.private_key_base64)],
+        )
+        .unwrap();
+        assert_eq!(
+            server_ech.retry_configs_bytes().as_ref(),
+            parse_ech_config_list(&new_kp.config_base64)
+                .unwrap()
+                .as_slice()
+        );
+
+        let (certs, key, roots) = self_signed_server_and_roots(&["rotate.example.com"]);
+        let mut server_cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        server_cfg.ech = Some(server_ech);
+        let server_cfg = Arc::new(server_cfg);
+
+        for cfg_b64 in [&old_kp.config_base64, &new_kp.config_base64] {
+            let client_ech = EchConfig::new(
+                EchConfigListBytes::from(parse_ech_config_list(cfg_b64).unwrap()),
+                aws_hpke::ALL_SUPPORTED_SUITES,
+            )
+            .unwrap();
+            let client_cfg = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_ech(EchMode::Enable(client_ech))
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let acceptor = TlsAcceptor::from(server_cfg.clone());
+            let connector = TlsConnector::from(Arc::new(client_cfg));
+            let s = tokio::spawn(async move {
+                let mut tls = acceptor.accept(server_io).await.unwrap();
+                assert_eq!(tls.get_ref().1.server_name(), Some("rotate.example.com"));
+                let mut b = [0u8; 2];
+                tls.read_exact(&mut b).await.unwrap();
+                tls.write_all(&b).await.unwrap();
+            });
+            let mut c = connector
+                .connect(
+                    ServerName::try_from("rotate.example.com").unwrap(),
+                    client_io,
+                )
+                .await
+                .unwrap();
+            assert_eq!(c.get_ref().1.ech_status(), EchStatus::Accepted);
+            c.write_all(b"hi").await.unwrap();
+            let mut out = [0u8; 2];
+            c.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"hi");
+            s.await.unwrap();
+        }
     }
 }

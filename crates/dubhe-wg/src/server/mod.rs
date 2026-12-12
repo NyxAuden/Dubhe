@@ -353,7 +353,15 @@ impl WireguardServer {
                 _ = self.notify.notified() => {}
                 result = self.socket.recv_from(&mut buffer) => {
                     match result {
-                        Ok((length, sender)) => self.handle_datagram(&buffer[..length], sender),
+                        Ok((length, sender)) => {
+                            if let Some(awg) = &self.config.amnezia {
+                                if let Some(decoded) = awg.deobfuscate_incoming(&buffer[..length]) {
+                                    self.handle_datagram(&decoded, sender);
+                                }
+                            } else {
+                                self.handle_datagram(&buffer[..length], sender);
+                            }
+                        }
                         Err(error)
                             if matches!(
                                 error.kind(),
@@ -447,7 +455,14 @@ impl WireguardServer {
             let Some(item) = next else {
                 return Ok(());
             };
-            match self.socket.send_to(&item.datagram, item.endpoint).await {
+            let wire_owned;
+            let wire: &[u8] = if let Some(awg) = &self.config.amnezia {
+                wire_owned = awg.obfuscate_outgoing(&item.datagram);
+                &wire_owned
+            } else {
+                &item.datagram
+            };
+            match self.socket.send_to(wire, item.endpoint).await {
                 Ok(_) => {
                     self.stats.sent.fetch_add(1, Ordering::Relaxed);
                 }

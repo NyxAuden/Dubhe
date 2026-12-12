@@ -229,6 +229,32 @@ impl Config {
                         wg.max_handshake_inits_per_sec,
                         wg.peer_idle_timeout_secs,
                     )?;
+                    if let Some(awg) = &wg.amnezia {
+                        ensure!(awg.jc <= 128, "inbounds[{index}].amnezia.jc 不能超过 128");
+                        ensure!(
+                            awg.jmax <= 1280 && awg.jmin <= awg.jmax,
+                            "inbounds[{index}].amnezia.jmin/jmax 必须满足 jmin <= jmax <= 1280"
+                        );
+                        ensure!(awg.s1 <= 1132, "inbounds[{index}].amnezia.s1 不能超过 1132");
+                        ensure!(awg.s2 <= 1188, "inbounds[{index}].amnezia.s2 不能超过 1188");
+                        ensure!(
+                            148usize + usize::from(awg.s1) != 92usize + usize::from(awg.s2),
+                            "inbounds[{index}].amnezia 148 + s1 不得等于 92 + s2"
+                        );
+                        let hs = [awg.h1, awg.h2, awg.h3, awg.h4];
+                        ensure!(
+                            !hs.contains(&0),
+                            "inbounds[{index}].amnezia h1..h4 不得为 0"
+                        );
+                        for i in 0..hs.len() {
+                            for j in (i + 1)..hs.len() {
+                                ensure!(
+                                    hs[i] != hs[j],
+                                    "inbounds[{index}].amnezia h1..h4 必须两两互不相同"
+                                );
+                            }
+                        }
+                    }
                 }
                 InboundSpec::Snell(snell) => {
                     reject_transport_and_security(inbound, index)?;
@@ -567,6 +593,16 @@ impl Config {
                         !ech.private_key.trim().is_empty(),
                         "inbounds[{index}].security.ech.private_key 不得为空"
                     );
+                    ensure!(
+                        ech.previous_keys.len() <= 8,
+                        "inbounds[{index}].security.ech.previous_keys 最多保留 8 组历史密钥"
+                    );
+                    for (k_idx, prev) in ech.previous_keys.iter().enumerate() {
+                        ensure!(
+                            !prev.config.trim().is_empty() && !prev.private_key.trim().is_empty(),
+                            "inbounds[{index}].security.ech.previous_keys[{k_idx}] 缺少 config 或 private_key"
+                        );
+                    }
                     ensure!(
                         !matches!(inbound.spec, InboundSpec::Nw3(_)),
                         "inbounds[{index}].security.ech: NW3 入站使用独立 Nowhere TLS 栈，暂不支持服务端 ECH"

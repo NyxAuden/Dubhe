@@ -11,6 +11,7 @@ const _: () = assert!(
 /// 供集成测试构造用户态协议栈对端使用。
 pub use smoltcp;
 
+pub mod amnezia;
 pub mod client;
 pub(crate) mod device;
 pub mod noise;

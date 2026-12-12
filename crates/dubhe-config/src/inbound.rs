@@ -10,14 +10,35 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// 历史 ECH 密钥对（轮换平滑过渡期内继续接受旧公钥握手，但不进入 `retry_configs`）。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsEchKeyPair {
+    pub config: String,
+    pub private_key: String,
+}
+
+impl fmt::Debug for TlsEchKeyPair {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsEchKeyPair")
+            .field("config_len", &self.config.len())
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// 入站 TLS ECH（RFC 9849）服务端密钥配置。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsEchServer {
-    /// Base64（标准/URL 安全）或 PEM `ECH CONFIGS` 编码的 `ECHConfigList`。
+    /// Base64（标准/URL 安全）或 PEM `ECH CONFIGS` 编码的当前活跃 `ECHConfigList`。
     pub config: String,
-    /// Base64（标准/URL 安全）或十六进制编码的 HPKE KEM 私钥（X25519 为 32 字节）。
+    /// Base64（标准/URL 安全）或十六进制编码的当前活跃 HPKE KEM 私钥（X25519 为 32 字节）。
     pub private_key: String,
+    /// 可选旧密钥对列表（轮换过渡期内仍可解密，但仅对外广播当前活跃 `config`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_keys: Vec<TlsEchKeyPair>,
 }
 
 impl fmt::Debug for TlsEchServer {
@@ -26,6 +47,7 @@ impl fmt::Debug for TlsEchServer {
             .debug_struct("TlsEchServer")
             .field("config_len", &self.config.len())
             .field("private_key", &"[REDACTED]")
+            .field("previous_keys", &self.previous_keys.len())
             .finish()
     }
 }
@@ -187,6 +209,26 @@ pub struct DokodemoDoorInbound {
     pub sniffing: Option<Sniffing>,
 }
 
+/// AmneziaWG (AWG v1.0) 线格式混淆参数。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AmneziaWgOptions {
+    #[serde(default)]
+    pub jc: u16,
+    #[serde(default)]
+    pub jmin: u16,
+    #[serde(default)]
+    pub jmax: u16,
+    #[serde(default)]
+    pub s1: u16,
+    #[serde(default)]
+    pub s2: u16,
+    pub h1: u32,
+    pub h2: u32,
+    pub h3: u32,
+    pub h4: u32,
+}
+
 /// WireGuard 服务端：UDP-only，用户在隧道内发起 TCP/UDP，由本机终止后经 route/direct 转发。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +253,9 @@ pub struct WireguardInbound {
     pub max_handshake_inits_per_sec: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_idle_timeout_secs: Option<u64>,
+    /// 可选 AmneziaWG 线格式混淆配置（Jc/Jmin/Jmax/S1/S2/H1..H4）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amnezia: Option<AmneziaWgOptions>,
 }
 
 impl fmt::Debug for WireguardInbound {

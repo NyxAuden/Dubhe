@@ -138,7 +138,13 @@ impl Server {
             if let Some(tls_cfg) = inbound.tls_server() {
                 tls::load(&tls_cfg.certificate, &tls_cfg.private_key)?;
                 if let Some(ech) = &tls_cfg.ech {
-                    tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
+                    let prev: Vec<(&str, &str)> = ech
+                        .previous_keys
+                        .iter()
+                        .map(|k| (k.config.as_str(), k.private_key.as_str()))
+                        .collect();
+                    tls::ech::load_server_ech_with_previous(&ech.config, &ech.private_key, &prev)
+                        .map_err(|error| {
                         anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag)
                     })?;
                 }

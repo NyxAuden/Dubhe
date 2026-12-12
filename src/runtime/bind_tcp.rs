@@ -5,6 +5,23 @@ use super::bind::ShadowTlsPending;
 use super::bind::{BindState, RealityPending};
 use super::*;
 
+pub(super) fn load_tls_ech(
+    tls_cfg: &crate::config::TlsServer,
+    tag: &str,
+) -> Result<Option<Arc<rustls::server::ech::ServerEchConfig>>> {
+    let Some(ech) = &tls_cfg.ech else {
+        return Ok(None);
+    };
+    let prev: Vec<(&str, &str)> = ech
+        .previous_keys
+        .iter()
+        .map(|k| (k.config.as_str(), k.private_key.as_str()))
+        .collect();
+    let cfg = tls::ech::load_server_ech_with_previous(&ech.config, &ech.private_key, &prev)
+        .map_err(|error| anyhow::anyhow!("入口 {tag} ECH 配置无效: {error}"))?;
+    Ok(Some(cfg))
+}
+
 pub(super) async fn bind_tcp_inbound(
     state: &mut BindState<'_>,
     #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] index: usize,
@@ -31,12 +48,7 @@ pub(super) async fn bind_tcp_inbound(
             kernel_tx: tls_cfg.kernel_tx,
             kernel_rx: tls_cfg.kernel_rx,
         };
-        let ech = tls_cfg
-            .ech
-            .as_ref()
-            .map(|ech| tls::ech::load_server_ech(&ech.config, &ech.private_key))
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag()))?;
+        let ech = load_tls_ech(tls_cfg, inbound.tag())?;
         let server_tls =
             tls::ServerTls::new_with_options(tls::load(certificate, private_key)?, alpn, ktls, ech);
         state.cert_reloads.push((
@@ -88,12 +100,8 @@ pub(super) async fn bind_tcp_inbound(
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = &tls_cfg.ech {
-            Arc::make_mut(&mut loaded_h3).ech = Some(
-                tls::ech::load_server_ech(&ech.config, &ech.private_key).map_err(|error| {
-                    anyhow::anyhow!("入口 {} ECH 配置无效: {error}", inbound.tag)
-                })?,
-            );
+        if let Some(ech) = load_tls_ech(tls_cfg, &inbound.tag)? {
+            Arc::make_mut(&mut loaded_h3).ech = Some(ech);
         }
         state
             .cert_slots

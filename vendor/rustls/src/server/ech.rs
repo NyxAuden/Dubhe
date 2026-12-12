@@ -150,6 +150,20 @@ impl ServerEchConfig {
         })
     }
 
+    /// Create a [`ServerEchConfig`] with one primary active key (advertised in
+    /// `retry_configs`) plus zero or more previous keys still accepted during
+    /// graceful key rotation.
+    pub fn with_previous_keys(active: ServerEchKey, previous: Vec<ServerEchKey>) -> Self {
+        let retry_configs = vec![active.config.clone()];
+        let mut keys = Vec::with_capacity(1 + previous.len());
+        keys.push(active);
+        keys.extend(previous);
+        Self {
+            keys,
+            retry_configs,
+        }
+    }
+
     /// Serialized `ECHConfigList` advertised as `retry_configs` on ECH rejection.
     pub fn retry_configs_bytes(&self) -> EchConfigListBytes<'static> {
         EchConfigListBytes::from(self.retry_configs.get_encoding())

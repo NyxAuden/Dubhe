@@ -112,6 +112,8 @@ pub struct WireguardServerConfig {
     pub max_handshake_inits_per_sec: u32,
     /// peer 在该时间内没有任何已认证报文时清空其会话与 NAT 关联。
     pub peer_idle_timeout: Duration,
+    /// 可选 AmneziaWG (AWG v1.0) 线格式混淆参数。
+    pub amnezia: Option<crate::amnezia::AmneziaWgConfig>,
 }
 
 impl std::fmt::Debug for WireguardServerConfig {
@@ -148,6 +150,7 @@ impl WireguardServerConfig {
             max_queued_datagrams: 1024,
             max_handshake_inits_per_sec: 50,
             peer_idle_timeout: Duration::from_secs(300),
+            amnezia: None,
         }
     }
 
@@ -188,6 +191,9 @@ impl WireguardServerConfig {
         }
         if self.peers.len() > self.max_peers {
             return Err(invalid_input("peer 数量超过 max_peers"));
+        }
+        if let Some(awg) = &self.amnezia {
+            awg.validate()?;
         }
         if self.max_tcp_connections == 0
             || self.max_udp_associations == 0
