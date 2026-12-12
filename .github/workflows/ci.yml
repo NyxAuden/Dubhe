@@ -47,13 +47,28 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        # 保留完整测试输出：失败时下载 artifact 能看到具体用例与错误，
-        # 不必只凭「Test 步骤失败」去猜。
+        # 保留完整测试输出：失败时同时通过 ::error:: 标注暴露具体失败用例，并上传 artifact。
         # pipefail：否则管道退出码取 tee 的，测试失败会被吞掉。
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked --all-targets --no-fail-fast 2>&1 | tee test-output.log
+      - name: Annotate test failures
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("test-output.log").read_text(errors="replace")
+          blocks = re.findall(r"(---- [^\n]+ stdout ----.*?)(?=\n---- |\nfailures:|\Z)", text, re.S)
+          for b in blocks[:10]:
+              one_line = " | ".join(line.strip() for line in b.strip().splitlines()[:8] if line.strip())
+              print(f"::error::{one_line}")
+          if not blocks:
+              for line in text.splitlines():
+                  if "FAILED" in line or "error[" in line:
+                      print(f"::error::{line.strip()}")
+          PY
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
