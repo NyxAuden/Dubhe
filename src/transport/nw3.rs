@@ -60,7 +60,14 @@ pub(crate) fn portal_url(
             push_query(&mut query, name, &value.to_string());
         }
     }
-    Url::parse(&format!("portal://{key}@{listen}?{query}"))
+    // Nowhere 对 IPv6 监听地址一律设置 IPV6_V6ONLY=1；
+    // 本内核其他入站将 `[::]:PORT` 视为双栈通配监听，因此这里映射为
+    // Nowhere 的双栈通配语法 `*:PORT`（同时绑定 0.0.0.0 与 [::]，纯 IPv4 宿主自动降级）。
+    let authority = match listen {
+        SocketAddr::V6(addr) if addr.ip().is_unspecified() => format!("*:{}", addr.port()),
+        other => other.to_string(),
+    };
+    Url::parse(&format!("portal://{key}@{authority}?{query}"))
         .map_err(|error| io::Error::other(format!("NW3 Portal URL 无效: {error}")))
 }
 
@@ -306,6 +313,30 @@ mod tests {
             key,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ipv6_unspecified_maps_to_nowhere_dual_stack_wildcard() {
+        let url = portal_url(
+            "[::]:8446".parse().unwrap(),
+            KEY,
+            true,
+            Some(Nw3MorphGrade::Full),
+            Some(Nw3MorphCipher::ChaCha),
+            &Nw3Out::Direct,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(url.host_str(), Some("*"));
+        assert_eq!(url.port(), Some(8446));
+        let portal = nowhere::Portal::new(url, nowhere::Logger);
+        assert!(portal.is_ok(), "Nowhere Portal 应接受 *:PORT 双栈通配地址");
     }
 
     #[test]
