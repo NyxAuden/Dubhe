@@ -7,6 +7,7 @@ pub struct HotReloadHandle {
     pub(super) shared: Arc<crate::forward::SharedContext>,
     pub(super) probe_stop: Arc<std::sync::Mutex<CancellationToken>>,
     pub(super) probe_root: CancellationToken,
+    pub(super) ech_slots: Arc<Vec<(String, Arc<rustls::server::ech::ServerEchConfig>)>>,
     pub(super) fingerprint: Option<serde_json::Value>,
     pub(super) blocks_hot_reload: bool,
 }
@@ -39,7 +40,28 @@ impl HotReloadHandle {
         {
             return Ok(false);
         }
+        // 先校验并预解析全部 ECH 新密钥（全有或全无，不破坏现有运行态）。
+        let mut next_ech_updates = Vec::with_capacity(self.ech_slots.len());
+        for (tag, slot) in self.ech_slots.iter() {
+            let Some(inbound) = config.inbounds.iter().find(|i| i.tag == *tag) else {
+                return Ok(false);
+            };
+            let Some(tls_cfg) = inbound.tls_server() else {
+                return Ok(false);
+            };
+            let Some(new_ech) = super::bind_tcp::load_tls_ech(tls_cfg, tag)? else {
+                return Ok(false);
+            };
+            next_ech_updates.push((slot, new_ech));
+        }
+
         let (next, next_auth) = Context::reloaded_with_auth(config, &previous)?;
+        for (slot, new_ech) in &next_ech_updates {
+            slot.replace_with(new_ech);
+        }
+        if !next_ech_updates.is_empty() {
+            tracing::info!(event = "hot_reload_ech", inbounds = next_ech_updates.len());
+        }
         let next = Arc::new(next);
         let prev_auth = previous.auth.replace(next_auth.clone());
         self.shared.replace(next.clone());

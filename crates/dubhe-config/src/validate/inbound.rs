@@ -237,20 +237,40 @@ impl Config {
                         );
                         ensure!(awg.s1 <= 1132, "inbounds[{index}].amnezia.s1 不能超过 1132");
                         ensure!(awg.s2 <= 1188, "inbounds[{index}].amnezia.s2 不能超过 1188");
+                        ensure!(awg.s3 <= 1216, "inbounds[{index}].amnezia.s3 不能超过 1216");
+                        ensure!(awg.s4 <= 64, "inbounds[{index}].amnezia.s4 不能超过 64");
+                        let l1 = 148usize + usize::from(awg.s1);
+                        let l2 = 92usize + usize::from(awg.s2);
+                        let l3 = 64usize + usize::from(awg.s3);
                         ensure!(
-                            148usize + usize::from(awg.s1) != 92usize + usize::from(awg.s2),
-                            "inbounds[{index}].amnezia 148 + s1 不得等于 92 + s2"
+                            l1 != l2 && l1 != l3 && l2 != l3,
+                            "inbounds[{index}].amnezia 148+s1、92+s2、64+s3 必须两两互不相等"
                         );
-                        let hs = [awg.h1, awg.h2, awg.h3, awg.h4];
-                        ensure!(
-                            !hs.contains(&0),
-                            "inbounds[{index}].amnezia h1..h4 不得为 0"
-                        );
+                        let hs = [
+                            awg.h1.parse_range()?,
+                            awg.h2.parse_range()?,
+                            awg.h3.parse_range()?,
+                            awg.h4.parse_range()?,
+                        ];
                         for i in 0..hs.len() {
                             for j in (i + 1)..hs.len() {
                                 ensure!(
-                                    hs[i] != hs[j],
-                                    "inbounds[{index}].amnezia h1..h4 必须两两互不相同"
+                                    hs[i].1 < hs[j].0 || hs[j].1 < hs[i].0,
+                                    "inbounds[{index}].amnezia h1..h4 魔数区间必须两两互不相交"
+                                );
+                            }
+                        }
+                        for (name, val) in [
+                            ("i1", &awg.i1),
+                            ("i2", &awg.i2),
+                            ("i3", &awg.i3),
+                            ("i4", &awg.i4),
+                            ("i5", &awg.i5),
+                        ] {
+                            if let Some(s) = val {
+                                ensure!(
+                                    s.len() <= 4096,
+                                    "inbounds[{index}].amnezia.{name} 长度不得超过 4096"
                                 );
                             }
                         }

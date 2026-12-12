@@ -484,10 +484,35 @@ mod tests {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
+        let server_ech_slot = server_ech.clone();
         server_cfg.ech = Some(server_ech);
         let server_cfg = Arc::new(server_cfg);
 
-        for cfg_b64 in [&old_kp.config_base64, &new_kp.config_base64] {
+        // Hot-swap to a third generation key in place (keeping `new_kp` as previous)
+        // and confirm `server_cfg` immediately serves both without rebuilding listeners.
+        let third_kp = generate_keypair("outer.example.com", Some(23), Some(64)).unwrap();
+        let next_ech = load_server_ech_with_previous(
+            &third_kp.config_base64,
+            &third_kp.private_key_base64,
+            &[(&new_kp.config_base64, &new_kp.private_key_base64)],
+        )
+        .unwrap();
+
+        for (step, cfg_b64) in [
+            (0, &old_kp.config_base64),
+            (0, &new_kp.config_base64),
+            (1, &new_kp.config_base64),
+            (1, &third_kp.config_base64),
+        ] {
+            if step == 1 {
+                server_ech_slot.replace_with(&next_ech);
+                assert_eq!(
+                    server_ech_slot.retry_configs_bytes().as_ref(),
+                    parse_ech_config_list(&third_kp.config_base64)
+                        .unwrap()
+                        .as_slice()
+                );
+            }
             let client_ech = EchConfig::new(
                 EchConfigListBytes::from(parse_ech_config_list(cfg_b64).unwrap()),
                 aws_hpke::ALL_SUPPORTED_SUITES,

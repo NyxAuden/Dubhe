@@ -28,7 +28,7 @@ pub(super) async fn try_bind_udp_inbound(
                 wg.max_queued_datagrams,
                 wg.max_handshake_inits_per_sec,
                 wg.peer_idle_timeout_secs,
-                wg.amnezia,
+                wg.amnezia.as_ref(),
             )?;
             let socket = bind_udp_socket(listen, state.reuse_port).map_err(|error| {
                 anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
@@ -70,7 +70,7 @@ pub(super) async fn try_bind_udp_inbound(
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
-        if let Some(ech) = super::bind_tcp::load_tls_ech(tls_cfg, tag)? {
+        if let Some(ech) = super::bind_tcp::load_and_register_ech(state, tls_cfg, tag)? {
             Arc::make_mut(&mut loaded).ech = Some(ech);
         }
         state
@@ -241,7 +241,7 @@ pub(super) async fn try_bind_udp_inbound(
             .map(|value| value.as_bytes().to_vec())
             .collect();
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = super::bind_tcp::load_tls_ech(tls_cfg, tag)? {
+        if let Some(ech) = super::bind_tcp::load_and_register_ech(state, tls_cfg, tag)? {
             Arc::make_mut(&mut loaded).ech = Some(ech);
         }
         state
@@ -291,7 +291,7 @@ pub(super) async fn try_bind_udp_inbound(
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
-        if let Some(ech) = super::bind_tcp::load_tls_ech(tls_cfg, inbound.tag())? {
+        if let Some(ech) = super::bind_tcp::load_and_register_ech(state, tls_cfg, inbound.tag())? {
             Arc::make_mut(&mut loaded).ech = Some(ech);
         }
         state
@@ -352,7 +352,7 @@ pub(super) async fn try_bind_udp_inbound(
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
         Arc::make_mut(&mut loaded).alpn_protocols = vec![b"h3".to_vec()];
-        if let Some(ech) = super::bind_tcp::load_tls_ech(tls_cfg, inbound.tag())? {
+        if let Some(ech) = super::bind_tcp::load_and_register_ech(state, tls_cfg, inbound.tag())? {
             Arc::make_mut(&mut loaded).ech = Some(ech);
         }
         state
@@ -383,7 +383,9 @@ pub(super) async fn try_bind_udp_inbound(
                 let (certificate, private_key) =
                     (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
                 let (mut loaded, slot) = tls::load_reloadable(certificate, private_key)?;
-                if let Some(ech) = super::bind_tcp::load_tls_ech(tls_cfg, inbound.tag())? {
+                if let Some(ech) =
+                    super::bind_tcp::load_and_register_ech(state, tls_cfg, inbound.tag())?
+                {
                     Arc::make_mut(&mut loaded).ech = Some(ech);
                 }
                 state

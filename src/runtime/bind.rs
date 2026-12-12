@@ -66,6 +66,7 @@ pub(super) struct BindState<'a> {
     pub(super) detours: HashMap<String, Arc<dyn crate::plugin::StreamHandler>>,
     pub(super) cert_reloads: Vec<(std::path::PathBuf, std::path::PathBuf, tls::ServerTls)>,
     pub(super) cert_slots: Vec<(std::path::PathBuf, std::path::PathBuf, tls::CertSlot)>,
+    pub(super) ech_slots: Vec<(String, Arc<rustls::server::ech::ServerEchConfig>)>,
     pub(super) addresses: HashMap<String, SocketAddr>,
     #[cfg(feature = "nw3")]
     pub(super) relay_auth: HashMap<String, (String, String)>,
@@ -201,6 +202,7 @@ impl Server {
             detours: HashMap::new(),
             cert_reloads: Vec::new(),
             cert_slots: Vec::new(),
+            ech_slots: Vec::new(),
             addresses: HashMap::new(),
             #[cfg(feature = "nw3")]
             relay_auth,
@@ -234,6 +236,7 @@ impl Server {
             addresses,
             cert_reloads,
             cert_slots,
+            ech_slots,
             ..
         } = state;
         let blocks_hot_reload = instances
@@ -251,6 +254,7 @@ impl Server {
             probe_root,
             addresses,
             cert_reloads: tls::ReloadHandle::with_slots(cert_reloads, cert_slots),
+            ech_slots: Arc::new(ech_slots),
             reload_fingerprint: reload_fingerprint(&config),
             blocks_hot_reload,
             apply: None,

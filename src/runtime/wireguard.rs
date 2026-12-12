@@ -104,7 +104,7 @@ pub(super) fn wireguard_server_config(
     max_queued_datagrams: Option<usize>,
     max_handshake_inits_per_sec: Option<u32>,
     peer_idle_timeout_secs: Option<u64>,
-    amnezia: Option<crate::config::AmneziaWgOptions>,
+    amnezia: Option<&crate::config::AmneziaWgOptions>,
 ) -> Result<crate::transport::wireguard_server::WireguardServerConfig> {
     use crate::transport::wireguard_server::{WireguardPeerConfig, WireguardServerConfig};
 
@@ -149,16 +149,27 @@ pub(super) fn wireguard_server_config(
     config.max_queued_datagrams = max_queued_datagrams.unwrap_or(1024);
     config.max_handshake_inits_per_sec = max_handshake_inits_per_sec.unwrap_or(50);
     config.peer_idle_timeout = Duration::from_secs(peer_idle_timeout_secs.unwrap_or(300));
-    config.amnezia = amnezia.map(|a| dubhe_wg::amnezia::AmneziaWgConfig {
-        jc: a.jc,
-        jmin: a.jmin,
-        jmax: a.jmax,
-        s1: a.s1,
-        s2: a.s2,
-        h1: a.h1,
-        h2: a.h2,
-        h3: a.h3,
-        h4: a.h4,
-    });
+    config.amnezia = match amnezia {
+        Some(a) => {
+            let (h1_min, h1_max) = a.h1.parse_range()?;
+            let (h2_min, h2_max) = a.h2.parse_range()?;
+            let (h3_min, h3_max) = a.h3.parse_range()?;
+            let (h4_min, h4_max) = a.h4.parse_range()?;
+            Some(dubhe_wg::amnezia::AmneziaWgConfig {
+                jc: a.jc,
+                jmin: a.jmin,
+                jmax: a.jmax,
+                s1: a.s1,
+                s2: a.s2,
+                s3: a.s3,
+                s4: a.s4,
+                h1: dubhe_wg::amnezia::AmneziaHeaderRange::range(h1_min, h1_max),
+                h2: dubhe_wg::amnezia::AmneziaHeaderRange::range(h2_min, h2_max),
+                h3: dubhe_wg::amnezia::AmneziaHeaderRange::range(h3_min, h3_max),
+                h4: dubhe_wg::amnezia::AmneziaHeaderRange::range(h4_min, h4_max),
+            })
+        }
+        None => None,
+    };
     Ok(config)
 }

@@ -22,6 +22,18 @@ pub(super) fn load_tls_ech(
     Ok(Some(cfg))
 }
 
+pub(super) fn load_and_register_ech(
+    state: &mut BindState<'_>,
+    tls_cfg: &crate::config::TlsServer,
+    tag: &str,
+) -> Result<Option<Arc<rustls::server::ech::ServerEchConfig>>> {
+    let Some(ech) = load_tls_ech(tls_cfg, tag)? else {
+        return Ok(None);
+    };
+    state.ech_slots.push((tag.to_owned(), ech.clone()));
+    Ok(Some(ech))
+}
+
 pub(super) async fn bind_tcp_inbound(
     state: &mut BindState<'_>,
     #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] index: usize,
@@ -48,7 +60,7 @@ pub(super) async fn bind_tcp_inbound(
             kernel_tx: tls_cfg.kernel_tx,
             kernel_rx: tls_cfg.kernel_rx,
         };
-        let ech = load_tls_ech(tls_cfg, inbound.tag())?;
+        let ech = load_and_register_ech(state, tls_cfg, inbound.tag())?;
         let server_tls =
             tls::ServerTls::new_with_options(tls::load(certificate, private_key)?, alpn, ktls, ech);
         state.cert_reloads.push((
@@ -100,7 +112,7 @@ pub(super) async fn bind_tcp_inbound(
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = load_tls_ech(tls_cfg, &inbound.tag)? {
+        if let Some(ech) = load_and_register_ech(state, tls_cfg, &inbound.tag)? {
             Arc::make_mut(&mut loaded_h3).ech = Some(ech);
         }
         state

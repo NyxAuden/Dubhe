@@ -1,6 +1,7 @@
 //! RFC 9849 Server-side Encrypted Client Hello (ECH) support.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -128,14 +129,56 @@ impl ServerEchKey {
     }
 }
 
-/// Server-side ECH configuration supporting one or more active ECH keys.
 #[derive(Debug)]
-pub struct ServerEchConfig {
+struct ServerEchKeySet {
     keys: Vec<ServerEchKey>,
     retry_configs: Vec<EchConfigPayload>,
 }
 
+/// Server-side ECH configuration supporting one or more active ECH keys and
+/// zero-downtime in-memory key rotation.
+pub struct ServerEchConfig {
+    #[cfg(feature = "std")]
+    inner: std::sync::RwLock<Arc<ServerEchKeySet>>,
+    #[cfg(not(feature = "std"))]
+    inner: Arc<ServerEchKeySet>,
+}
+
+impl fmt::Debug for ServerEchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = self.snapshot();
+        f.debug_struct("ServerEchConfig")
+            .field("keys", &set.keys)
+            .field("retry_configs", &set.retry_configs.len())
+            .finish()
+    }
+}
+
 impl ServerEchConfig {
+    fn from_set(set: ServerEchKeySet) -> Self {
+        let arc = Arc::new(set);
+        Self {
+            #[cfg(feature = "std")]
+            inner: std::sync::RwLock::new(arc),
+            #[cfg(not(feature = "std"))]
+            inner: arc,
+        }
+    }
+
+    fn snapshot(&self) -> Arc<ServerEchKeySet> {
+        #[cfg(feature = "std")]
+        {
+            self.inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.inner.clone()
+        }
+    }
+
     /// Create a [`ServerEchConfig`] from one or more [`ServerEchKey`] entries.
     pub fn new(keys: Vec<ServerEchKey>) -> Result<Self, Error> {
         if keys.is_empty() {
@@ -144,10 +187,10 @@ impl ServerEchConfig {
             );
         }
         let retry_configs = keys.iter().map(|k| k.config.clone()).collect();
-        Ok(Self {
+        Ok(Self::from_set(ServerEchKeySet {
             keys,
             retry_configs,
-        })
+        }))
     }
 
     /// Create a [`ServerEchConfig`] with one primary active key (advertised in
@@ -158,15 +201,23 @@ impl ServerEchConfig {
         let mut keys = Vec::with_capacity(1 + previous.len());
         keys.push(active);
         keys.extend(previous);
-        Self {
+        Self::from_set(ServerEchKeySet {
             keys,
             retry_configs,
-        }
+        })
+    }
+
+    /// Atomically replace the active/previous ECH key set in place without rebuilding listeners.
+    #[cfg(feature = "std")]
+    pub fn replace_with(&self, next: &Self) {
+        let next_set = next.snapshot();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next_set;
     }
 
     /// Serialized `ECHConfigList` advertised as `retry_configs` on ECH rejection.
     pub fn retry_configs_bytes(&self) -> EchConfigListBytes<'static> {
-        EchConfigListBytes::from(self.retry_configs.get_encoding())
+        let set = self.snapshot();
+        EchConfigListBytes::from(set.retry_configs.get_encoding())
     }
 }
 
@@ -337,22 +388,23 @@ pub(super) fn process_client_hello_ech(
         };
     }
 
-    // Initial ClientHello (CH1): try matching keys first, then any remaining keys.
+    // Initial ClientHello (CH1): snapshot current ECH keys once without holding any lock during HPKE.
+    let key_set = ech_config.snapshot();
     if outer_ech.enc.is_empty() {
         debug!("ECH rejected: empty enc in initial ClientHello");
         *ech_state = Some(ServerEchState::Rejected {
-            retry_configs: ech_config.retry_configs.clone(),
+            retry_configs: key_set.retry_configs.clone(),
         });
         return Ok(None);
     }
 
     let enc = EncapsulatedSecret(outer_ech.enc.to_vec());
-    let key_candidates = ech_config
+    let key_candidates = key_set
         .keys
         .iter()
         .filter(|k| k.config_id == outer_ech.config_id)
         .chain(
-            ech_config
+            key_set
                 .keys
                 .iter()
                 .filter(|k| k.config_id != outer_ech.config_id),
@@ -394,7 +446,7 @@ pub(super) fn process_client_hello_ech(
         outer_ech.config_id
     );
     *ech_state = Some(ServerEchState::Rejected {
-        retry_configs: ech_config.retry_configs.clone(),
+        retry_configs: key_set.retry_configs.clone(),
     });
     Ok(None)
 }

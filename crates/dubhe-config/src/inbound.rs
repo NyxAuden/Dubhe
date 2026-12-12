@@ -209,8 +209,51 @@ pub struct DokodemoDoorInbound {
     pub sniffing: Option<Sniffing>,
 }
 
-/// AmneziaWG (AWG v1.0) 线格式混淆参数。
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// AmneziaWG 报文魔数配置：兼容 v1.0 固定值（`u32`）与 v2.0 区间（`"min-max"`）。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AmneziaHeaderSpec {
+    Single(u32),
+    Range(String),
+}
+
+impl AmneziaHeaderSpec {
+    pub fn parse_range(&self) -> anyhow::Result<(u32, u32)> {
+        match self {
+            Self::Single(v) => {
+                anyhow::ensure!(*v > 0, "AmneziaWG 魔数不得为 0");
+                Ok((*v, *v))
+            }
+            Self::Range(raw) => {
+                let s = raw.trim();
+                if let Some((a, b)) = s.split_once('-') {
+                    let min: u32 = a
+                        .trim()
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("AmneziaWG 魔数区间下界无效"))?;
+                    let max: u32 = b
+                        .trim()
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("AmneziaWG 魔数区间上界无效"))?;
+                    anyhow::ensure!(
+                        min > 0 && min <= max,
+                        "AmneziaWG 魔数区间必须满足 1 <= min <= max"
+                    );
+                    Ok((min, max))
+                } else {
+                    let v: u32 = s
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("AmneziaWG 魔数格式无效"))?;
+                    anyhow::ensure!(v > 0, "AmneziaWG 魔数不得为 0");
+                    Ok((v, v))
+                }
+            }
+        }
+    }
+}
+
+/// AmneziaWG (AWG v1.0 / v1.5 / v2.0) 线格式混淆参数。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AmneziaWgOptions {
     #[serde(default)]
@@ -223,10 +266,24 @@ pub struct AmneziaWgOptions {
     pub s1: u16,
     #[serde(default)]
     pub s2: u16,
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
+    #[serde(default)]
+    pub s3: u16,
+    #[serde(default)]
+    pub s4: u16,
+    pub h1: AmneziaHeaderSpec,
+    pub h2: AmneziaHeaderSpec,
+    pub h3: AmneziaHeaderSpec,
+    pub h4: AmneziaHeaderSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i5: Option<String>,
 }
 
 /// WireGuard 服务端：UDP-only，用户在隧道内发起 TCP/UDP，由本机终止后经 route/direct 转发。

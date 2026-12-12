@@ -125,7 +125,7 @@ libc = "0.2"
 aes = "0.9"
 hickory-resolver = { workspace = true }
 prost = { workspace = true }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
 yasna = "=0.6.0"

@@ -169,6 +169,7 @@ pub struct Server {
     probe_root: CancellationToken,
     addresses: HashMap<String, SocketAddr>,
     cert_reloads: tls::ReloadHandle,
+    ech_slots: Arc<Vec<(String, Arc<rustls::server::ech::ServerEchConfig>)>>,
     reload_fingerprint: Option<serde_json::Value>,
     blocks_hot_reload: bool,
     /// 配置应用状态；只由 CLI 重载协调器写入。库调用者默认 `None`，
@@ -187,6 +188,14 @@ fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
     let mut normalized: Vec<serde_json::Value> = Vec::with_capacity(config.inbounds.len());
     for inbound in &config.inbounds {
         let mut clone = inbound.clone();
+        // 已开启 ECH 的入站允许零断连内存热轮换密钥；启用/停用 ECH 仍触发重建。
+        if let Some(crate::config::InboundSecurity::Tls(tls)) = &mut clone.security
+            && let Some(ech) = &mut tls.ech
+        {
+            ech.config = "__ech_hot_slot__".to_owned();
+            ech.private_key.clear();
+            ech.previous_keys.clear();
+        }
         let mode_flag: Option<bool> = match &mut clone.spec {
             InboundSpec::Socks5(s) => {
                 let has_users = !s.users.is_empty();
@@ -273,6 +282,7 @@ impl Server {
             shared: self.shared.clone(),
             probe_stop: self.probe_stop.clone(),
             probe_root: self.probe_root.clone(),
+            ech_slots: self.ech_slots.clone(),
             fingerprint: self.reload_fingerprint.clone(),
             blocks_hot_reload: self.blocks_hot_reload,
         }
