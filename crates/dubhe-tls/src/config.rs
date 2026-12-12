@@ -45,6 +45,9 @@ pub struct Reality {
     pub fallback_idle_timeout_ms: u64,
     #[serde(default = "default_duration")]
     pub fallback_max_duration_ms: u64,
+    /// 严格限制未认证回落的 SNI 必须在 `server_names` 白名单内（防任意 SNI 盲转偷流量与回源暴露）。
+    #[serde(default)]
+    pub strict_fallback_sni: bool,
 }
 
 const fn default_window() -> u64 {

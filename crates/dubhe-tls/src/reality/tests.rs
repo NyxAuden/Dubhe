@@ -209,3 +209,137 @@ async fn commit_short_write_then_error_never_recovers_target_or_retries_fallback
     assert_eq!(writes.load(Ordering::SeqCst), 2);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
+
+struct CountingDialer {
+    dials: Arc<AtomicUsize>,
+    dest: SocketAddr,
+}
+
+impl target::RealityDialer for CountingDialer {
+    fn dial_timeout(&self) -> Duration {
+        Duration::from_secs(2)
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _target: &'a dubhe_core::session::Target,
+    ) -> dubhe_core::stream::BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+        let dest = self.dest;
+        Box::pin(async move { Ok(vec![dest]) })
+    }
+
+    fn dial_addresses<'a>(
+        &'a self,
+        addresses: &'a [SocketAddr],
+    ) -> dubhe_core::stream::BoxFuture<'a, io::Result<TcpStream>> {
+        let dials = self.dials.clone();
+        let addr = addresses[0];
+        Box::pin(async move {
+            dials.fetch_add(1, Ordering::SeqCst);
+            TcpStream::connect(addr).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn strict_fallback_sni_blocks_foreign_sni_before_dialing_target() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let dummy_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = dummy_target.local_addr().unwrap();
+    let _accept_dummy =
+        tokio::spawn(async move { while let Ok((_s, _)) = dummy_target.accept().await {} });
+
+    let config: Reality = serde_json::from_value(serde_json::json!({
+        "target": { "host": "127.0.0.1", "port": target_addr.port() },
+        "private_key": URL_SAFE_NO_PAD.encode([0x59; 32]),
+        "server_names": ["allowed.example"],
+        "short_ids": [""],
+        "strict_fallback_sni": true
+    }))
+    .unwrap();
+    let imported = config.prepare().unwrap();
+    let prepared = Prepared::new(
+        config,
+        imported,
+        Arc::new(replay::ReplayPool::new(1).unwrap()),
+        Duration::from_secs(60),
+        Arc::from([]),
+        Vec::new(),
+    )
+    .unwrap();
+
+    let make_hello = |sni: &str| {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            sni.to_owned().try_into().unwrap(),
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        wire
+    };
+
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dialer = CountingDialer {
+        dials: dials.clone(),
+        dest: target_addr,
+    };
+
+    // 1. 恶意/任意非白名单 SNI（如 CF 隧道偷流量或 #5807 回源探测）必须在拨号 target 前即被拒绝
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+    let foreign_wire = make_hello("attacker-cf.example");
+    let writer = tokio::spawn(async move {
+        let mut c = TcpStream::connect(srv_addr).await.unwrap();
+        c.write_all(&foreign_wire).await.unwrap();
+        c
+    });
+    let (server_side, _) = srv.accept().await.unwrap();
+    let res = prepared
+        .accept(
+            server_side,
+            &dialer,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+    let _c = writer.await.unwrap();
+    assert!(
+        matches!(res, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "非白名单 SNI 必须返回 PermissionDenied"
+    );
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        0,
+        "拒绝非白名单 SNI 时绝不能向 target 发起拨号"
+    );
+
+    // 2. 白名单内的合法伪装 SNI 仍应正常透明回落
+    let allowed_wire = make_hello("allowed.example");
+    let writer = tokio::spawn(async move {
+        let mut c = TcpStream::connect(srv_addr).await.unwrap();
+        c.write_all(&allowed_wire).await.unwrap();
+        c
+    });
+    let (server_side, _) = srv.accept().await.unwrap();
+    let res = prepared
+        .accept(
+            server_side,
+            &dialer,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .expect("白名单 SNI 应正常回落");
+    let _c = writer.await.unwrap();
+    assert!(matches!(res, Accepted::Fallback { .. }));
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}

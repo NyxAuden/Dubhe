@@ -86,6 +86,20 @@ impl Prepared {
             .map_err(|_| timed_out())??;
         let authentication =
             auth::authenticate(&self.config, &self.imported, &hello, self.replay.now()?)?;
+        if authentication.is_none()
+            && self.config.strict_fallback_sni
+            && !hello.sni.as_ref().is_some_and(|name| {
+                self.config
+                    .server_names
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(name))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "REALITY 严格回落模式拒绝非白名单 SNI",
+            ));
+        }
         if let Some(authentication) = &authentication {
             self.replay.insert(
                 authentication.server_public,
