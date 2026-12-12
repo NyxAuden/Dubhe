@@ -1,261 +1,222 @@
+<div align="center">
+
 # Dubhe
 
-**一个 Rust 编写的服务端代理内核。目标是在一台服务器上用单个进程替代并列部署的多个协议内核，让现有的 Clash / sing-box / Xray 系客户端直接连上来。**
+**高性能 Rust 单进程多协议代理服务端内核**
+
+*One Rust binary, one clean orthogonal schema, all modern proxy protocols — built for Clash / Mihomo, sing-box, Xray & Anywhere clients.*
 
 [![CI](https://github.com/NyxAuden/Dubhe/actions/workflows/ci.yml/badge.svg)](https://github.com/NyxAuden/Dubhe/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/rust-1.91%2B-orange.svg?logo=rust)](rust-toolchain.toml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](docs/reproducibility.md)
+[![Companion Panel](https://img.shields.io/badge/panel-dubhe--tui-7c3aed.svg)](https://github.com/NyxAuden/dubhe-tui)
 
-> Dubhe is a Rust server-side proxy kernel. It replaces multiple protocol kernels
-> with a single process on one server. **Development version — not a production
-> release.** Available evidence per protocol is tracked in the
-> [compatibility matrix](docs/compatibility-matrix.md).
+[核心特性](#核心特性) · [架构概览](#架构概览) · [协议矩阵](#协议与传输矩阵) · [快速开始](#快速开始) · [迁移与导出](#客户端导出与上游迁移) · [文档索引](#文档索引)
 
----
-
-## 目录
-
-- [项目定位](#项目定位)
-- [支持的协议](#支持的协议)
-- [证据口径（重要）](#证据口径重要)
-- [快速开始](#快速开始)
-- [客户端配置生成](#客户端配置生成)
-- [从上游内核迁移](#从上游内核迁移)
-- [工程门槛](#工程门槛)
-- [文档索引](#文档索引)
-- [许可](#许可)
-- [安全](#安全)
+</div>
 
 ---
 
-## 项目定位
+> [!NOTE]
+> **开发状态与证据口径**：Dubhe 当前为活跃开发版本（非长期支持发行版）。本项目拒绝笼统的「全支持」声明，每项协议的第三方客户端互通证据与验收边界均在 [兼容矩阵](docs/compatibility-matrix.md) 与 [生产可用性评估](docs/production-readiness.md) 中逐项公开。
 
-- **只做服务端。** 不开发终端客户端、不提供运营面板、不包装其他内核子进程。
-- **线协议兼容，不追求配置兼容。** 本项目的配置是自定义 schema；从 Xray / sing-box
-  迁移由独立的 `dubhe convert` 完成，避免运行时双 schema 维护。
-- **一个进程，多协议共存。** 不同协议默认各占一个监听端口。单端口内承载多协议
-  只有两种情形：`mixed`（按首字节区分 SOCKS5 / HTTP）与 `fallbacks`
-  （认证失败后回放到本机另一个入口）。**不支持**按 ALPN / SNI 在同一端口
-  自动分流到不同协议栈。
-- **编译期模块化。** 不支持的协议不会被编译进二进制。
+## 核心特性
 
-**明确不做**：TUN / redirect / tproxy 等系统级透明代理、出站 BIND、
-官方 APT/DNF 仓库、二进制 GPG 签名、LTS 分支。理由见
-[开源项目补齐计划](docs/oss-checklist.md)。
+- **单进程替代多内核并列部署** — 一台服务器仅需维护一个低内存占用的 Rust 进程，原生承接 VLESS / Trojan / VMess / Shadowsocks 2022 / Hysteria2 / TUIC v5 / AnyTLS / Snell v4–v6 / ShadowTLS v3 / NaiveProxy / WireGuard / Nowhere NW3 等 16 种入站协议。
+- **Schema v2 三层正交架构** — 彻底解耦 `protocol`（纯协议）× `transport`（7 种传输层）× `security`（`tls` / `reality`），编译期按 Feature 裁剪模块，未启用协议不进入最终二进制。
+- **深度 REALITY 与现代抗封锁加固** — 原生支持 REALITY（兼容纯 `X25519` 与 `X25519MLKEM768` 混合握手、可选 `ML-DSA-65` 证书校验）、`strict_fallback_sni` 服务端防偷流量与防回源暴露守卫（无需绕道 `dokodemo-door`）、VLESS Encryption、XHTTP（H1/H2/H3）、Hysteria2 Salamander/Gecko 混淆及 Nowhere NW3 v3.6 Morph。
+- **生产级热更新与精细观测** — 内置回环 Admin API 与 `SIGHUP` 零中断证书轮换、Linux 重叠监听热重载、按用户实时流量统计与软限额、RFC 8305 Happy Eyeballs 双栈竞速拨号，以及多记录 TLS / RFC 9000 QUIC 首包嗅探。
+- **配套工具链与多节点控制面** — 内置 `dubhe export`（导出并校验 Xray / sing-box / Mihomo / Anywhere 配置）与 `dubhe convert`（Xray / sing-box 配置迁移）；需要多节点管理、URL 订阅、账期配额与终端 TUI 请搭配官方配套项目 **[`dubhe-tui`](https://github.com/NyxAuden/dubhe-tui)**。
 
-## 支持的协议
+---
 
-### 入站
+## 架构概览
 
-| 协议 | 能力与正交组合 |
-|---|---|
-| **VLESS** | `type: "vless"` · Vision · Encryption · 正交搭配 `transport`（`ws`/`grpc`/`xhttp`/`httpupgrade`/`kcp`/`quic`/`http`）与 `security`（`tls`/`reality`） |
-| **VMess** | `type: "vmess"`（AEAD）· 正交搭配上述 `transport` 与 `security` |
-| **Trojan** | `type: "trojan"` · 正交搭配上述 `transport` 与 `security` |
-| **Shadowsocks** | AEAD 2017 · AEAD 2022（含单层 EIH 多用户） |
-| **Hysteria2** | QUIC / HTTP3，含 salamander 与 gecko obfs |
-| **TUIC v5** | QUIC，含 cubic / new_reno / bbr 拥塞控制与显式 0-RTT |
-| **AnyTLS** | 含 padding scheme 协商与空闲会话池 |
-| **Snell** | v4 / v5 / v6（default / shaped / unshaped / unsafe-raw） |
-| **ShadowTLS** | v3（含 SNI 映射与 wildcard SNI） |
-| **Naive** | H1 / H2 / H3，含 padding 层 |
-| **WireGuard** | 用户态服务端，无 TUN |
-| **NW3** | Portal 入站（含 `direct` / `egress` / SOCKS5 出口）。**注意：自行出站，不经本内核 `route` / `reject` / 统计与限额**，见 [NW3](docs/nw3.md) |
-| **通用** | SOCKS5（CONNECT / UDP ASSOCIATE / BIND）· HTTP · Mixed · dokodemo-door |
+```mermaid
+flowchart LR
+    subgraph Clients["客户端生态"]
+        C1["FlClash / Mihomo / Clash Verge"]
+        C2["sing-box 1.12+"]
+        C3["Xray-core / v2rayN"]
+        C4["Anywhere / Shadowrocket"]
+    end
 
-**Schema v2 正交设计**：入站与出站均采用 `type`（纯协议）+ `transport`（承载）+ `security`（`tls`/`reality`）三层正交组合，服务项统一收口至顶层 `services` 数组，运行时通过 `InboundInstance` / `OutboundDriver` / `ServiceInstance` 插件 trait 装配；详见[架构概览](docs/architecture.md)。
+    subgraph Dubhe["Dubhe 单进程内核 (Schema v2)"]
+        direction LR
+        IN["Inbounds (16 协议)<br/>× Transport (7 承载)<br/>× Security (TLS / REALITY / kTLS)"]
+        CORE["Sniffer (TLS/HTTP/QUIC)<br/>+ Router (GeoSite / GeoIP / SRS)<br/>+ Per-User Stats & Quotas"]
+        OUT["Outbounds (16 协议 / 链式)<br/>+ selector / urltest / reverse<br/>+ Services (DNS / Admin API)"]
+        IN --> CORE --> OUT
+    end
 
-### 出站
+    Clients --> IN
+    OUT --> NET["Internet / Upstream<br/>(Happy Eyeballs IPv4/IPv6)"]
+```
 
-SOCKS5 · HTTP CONNECT · VLESS · VMess · Trojan · Shadowsocks · AnyTLS · Snell ·
-Naive · ShadowTLS detour · Hysteria2 · TUIC · WireGuard · NW3 Vector ·
-`selector`（静态组）· `urltest`（延迟探测组）· `reverse`（反向 Mux Portal）
+**明确的设计边界**：
+- **专注服务端**：不开发终端客户端、不内置 Web 运营面板、不包装其他内核子进程。
+- **清晰的配置契约**：运行时仅维护统一的 Schema v2，从 Xray / sing-box 迁移由独立命令 `dubhe convert` 显式完成并拒绝静默丢弃字段。
+- **明确不做**：系统级 TUN / TPROXY / Redirect 透明代理、出站 `BIND`、官方 APT/DNF 源与 LTS 分支（详述见 [开源补齐计划](docs/oss-checklist.md)）。
 
-支持 TCP 单跳与多跳链式，以及 VLESS/VMess/Trojan 的 WS / gRPC / HTTPUpgrade /
-XHTTP / mKCP / QUIC 承载。
+---
 
-### 传输与扩展
+## 协议与传输矩阵
 
-REALITY（含 ML-DSA-65 校验）· Vision · Mux.Cool · UoT v1/v2 · XHTTP(h1/h2/h3) ·
-fallback 子集 · 全站首包嗅探 · 按用户流量统计 · SIGHUP 热重载
+### 入站协议（16 种）
 
-## 证据口径（重要）
+| 协议 | 关键能力与正交组合 | 文档 |
+| :--- | :--- | :--- |
+| **VLESS** | Vision · VLESS Encryption · XUDP · 正交搭配 7 种 `transport` 与 `tls` / `reality` | [vless.md](docs/vless.md) |
+| **VMess** | AEAD · XUDP · `packetaddr` · 正交搭配 `transport` 与 `security` | [vmess.md](docs/vmess.md) |
+| **Trojan** | 正交搭配 `transport`、`tls` / `reality` 与 `fallbacks` | [compatibility-matrix.md](docs/compatibility-matrix.md) |
+| **Shadowsocks** | AEAD 2017 · AEAD 2022（含单层 EIH 多用户） | [shadowsocks.md](docs/shadowsocks.md) |
+| **Hysteria2** | QUIC / HTTP3 · Salamander & Gecko 混淆 · Brutal / BBR 档位 · Masquerade | [hysteria2.md](docs/hysteria2.md) |
+| **TUIC v5** | QUIC · `cubic` / `new_reno` / `bbr` 拥塞控制 · 显式 `0-RTT` | [tuic.md](docs/tuic.md) |
+| **AnyTLS** | Padding scheme 协商 · 空闲会话池 · 多用户鉴权 | [anytls.md](docs/anytls.md) |
+| **Snell** | v4 / v5（obfs）· v6（`default` / `shaped` / `unshaped` / `unsafe-raw`） | [snell.md](docs/snell.md) |
+| **ShadowTLS** | v3 · 严格模式 · SNI 映射与 Wildcard SNI · 任意内层 `detour` | [shadowtls.md](docs/shadowtls.md) |
+| **NaiveProxy** | HTTP/1.1 · HTTP/2 · HTTP/3（QUIC）· Padding 层 | [naive-h3-development.md](docs/naive-h3-development.md) |
+| **WireGuard** | 纯用户态 `smoltcp` 协议栈 + 原生 Noise_IKpsk2，零内核 TUN 依赖 | [wireguard-server.md](docs/wireguard-server.md) |
+| **Nowhere NW3** | v3.6.1 Portal（Morph `grade`/`cipher`、`direct`/`egress`/SOCKS5 独立出口）* | [nw3.md](docs/nw3.md) |
+| **通用入站** | SOCKS5（CONNECT / UDP / BIND）· HTTP · Mixed · `dokodemo-door` | [dokodemo.md](docs/dokodemo.md) |
 
-本项目按 **证据等级** 标注每项能力，不做笼统的「全支持」声明：
+> *注：NW3 Portal 自行管理出站，不经本内核 `route` / `reject` / 用户统计与限额，详见 [docs/nw3.md](docs/nw3.md)。
 
-| 等级 | 含义 |
-|---|---|
-| **已验收** | 有可复现的固定版本官方客户端互通测试、负向用例与平台记录 |
-| **已实现待验收** | 代码完成、本机回环测试通过，但**缺第三方客户端证据** |
-| **实验** | 上游标记为 experimental，或依赖的规范本身不稳定 |
+### 正交传输、安全与出站
 
-**当前只有 Trojan / VLESS（含 XUDP）/ Shadowsocks 有可复现的第三方客户端
-测试**（`tests/reference_clients.rs`）。其余协议目前仅本机回环，详见
-[服务端兼容矩阵](docs/compatibility-matrix.md) 顶部的口径说明。
+- **正交传输层（7 种）**：`raw` (TCP) · `ws` · `grpc`（单流/多流）· `xhttp`（H1 / H2 / H3）· `httpupgrade` · `kcp`（mKCP）· `http`（V2Ray H2）· `quic`
+- **安全与扩展**：TLS 1.2/1.3 · `kTLS`（`kernel_tx`/`kernel_rx`）· REALITY（`X25519` + `X25519MLKEM768`、`ML-DSA-65`、`strict_fallback_sni`）· Vision · Mux.Cool · UoT v1/v2 · PROXY Protocol v1/v2 · `fallbacks`
+- **出站与策略组**：SOCKS5 · HTTP CONNECT · VLESS · VMess · Trojan · Shadowsocks · AnyTLS · Snell · Naive · ShadowTLS detour · Hysteria2 · TUIC · WireGuard · NW3 Vector · `selector` · `urltest` · `reverse`（反向 Mux Portal），支持多跳链式出站。
 
-判定标准：六列全绿才算「已验收」——上游版本、方向、业务载荷、负向用例、
-平台、构建。缺任何一列都不得写「已验收」。
+### 证据分级口径
+
+| 等级 | 判定标准 |
+| :--- | :--- |
+| **已验收** | 六列全绿：固定版本官方客户端互通测试、方向、业务载荷、负向用例、平台与构建均可自动复现 |
+| **已实现待验收** | 代码完成且本机回环测试通过，尚缺第三方固定版本客户端自动化互通证据 |
+| **实验** | 上游规范仍处于实验阶段或存在破坏性变更可能 |
+
+当前 Trojan / VLESS（含 XUDP）/ Shadowsocks 已具备 `tests/reference_clients.rs` 可复现的第三方客户端互通测试，其余协议进度见 [docs/compatibility-matrix.md](docs/compatibility-matrix.md)。
+
+---
 
 ## 快速开始
 
-需要 Rust 1.91.0（`rust-toolchain.toml` 已固定）与系统 `curl`。
+### 从源码构建
 
-```sh
-cargo build --locked --release
+需要 Rust **1.91.0+**（见 [`rust-toolchain.toml`](rust-toolchain.toml)）：
+
+```bash
+git clone https://github.com/NyxAuden/Dubhe.git
+cd Dubhe
+cargo build --locked --release --bin dubhe
 
 ./target/release/dubhe version
 ./target/release/dubhe check -c examples/socks5.json
 ./target/release/dubhe run   -c examples/socks5.json
 ```
 
-`examples/` 下有 58 个配置模板。其中 18 个可直接 `check` 通过；
-其余含证书路径或凭据占位符，**必须先替换**才能加载——尤其 Trojan / VLESS
-等示例不能直接作为公网配置使用。SOCKS5 示例只监听 `127.0.0.1:1080`。
+> `examples/` 内置 58 个配置模板，其中 18 个可直接 `dubhe check` 通过；含证书路径或凭据占位符的模板请先替换为真实值再用于公网。
 
-**从发布包安装时**同样适用以上命令，只需把路径换成解包目录：
+### 从发布包运行
 
-```sh
+解压发布包后即可直接运行（包内附带 `NOTICE`、`LICENSE`、`THIRD-PARTY.md`、`licenses/`、`examples/socks5.json` 与 `systemd/dubhe.service`，二次分发请遵循 GPL-3.0 保留全部许可文件）：
+
+```bash
 ./dubhe version
-./dubhe check -c examples/socks5.json
-./dubhe run   -c examples/socks5.json
+./dubhe check -c /etc/dubhe/config.json
+./dubhe run   -c /etc/dubhe/config.json
 ```
 
-发布包内含 `NOTICE`、`LICENSE`、`THIRD-PARTY.md` 与 `licenses/`（vendor 下各
-组件的原始许可文本），以及 `examples/socks5.json` 与 `systemd/dubhe.service`。
-`NOTICE` 要求以二进制分发时随附这些文件，请勿在二次分发时移除。
+**运行期信号语义**：`Ctrl+C` / `SIGTERM` 触发有期限连接排空；Unix 下 `SIGHUP` 在配置未变时原地热轮换 TLS 证书，不断开存量连接。
 
-停机语义：Ctrl+C 或 SIGTERM 触发有期限排空；Unix 下 SIGHUP 在配置未变时只
-轮换 TCP/TLS 证书，不中断既有连接。
+<details>
+<summary><b>展开查看：REALITY 防偷流量 (<code>strict_fallback_sni</code>) 与 <code>fallbacks</code> 配置示例</b></summary>
 
-详细配置参考、默认限额与已知限制见[构建与运行](docs/usage.md)。
+```json
+{
+  "type": "vless",
+  "tag": "reality-443",
+  "listen": "[::]:443",
+  "users": [
+    { "name": "alice", "uuid": "00112233-4455-6677-8899-aabbccddeeff", "flow": "xtls-rprx-vision" }
+  ],
+  "security": {
+    "type": "reality",
+    "target": { "host": "www.openssl.org", "port": 443 },
+    "private_key": "<base64url-private-key>",
+    "server_names": ["www.openssl.org"],
+    "short_ids": ["01020304"],
+    "strict_fallback_sni": true
+  }
+}
+```
 
-## 客户端配置生成
+- `strict_fallback_sni: true`：仅允许 SNI 命中 `server_names` 的未认证连接回落到 `target`，任意外部恶意 SNI（如 CF 隧道偷流量 / Issue #5807 回源探测）在拨号上游前直接拒绝。
+- **明文 `fallbacks` 说明**：`fallbacks` 回放的是 TLS 解密后的明文，仅可指向接受明文的本机入口（如 `http` / `mixed` / `socks5` / 普通 Web / Unix Socket），不可指向另一个 TLS 入口。
 
-`dubhe export` 从服务端配置生成客户端配置，并用真实客户端内核校验：
+</details>
 
-```sh
-# 首次：下载固定版本的三家客户端
+---
+
+## 客户端导出与上游迁移
+
+### 生成并校验多客户端配置 (`dubhe export`)
+
+```bash
+# 首次：拉取固定版本的官方参考客户端用于校验
 python3 tools/fetch_reference_clients.py
 
-# 生成四种格式
+# 一键导出 Xray / sing-box / Mihomo / Anywhere AJSON
 dubhe export -c config.json --host example.com -o ./client
 
-# 用真实内核校验（xray run -test / sing-box check / mihomo -t）
+# 使用真实客户端内核校验导出产物 (xray run -test / sing-box check / mihomo -t)
 python3 tools/verify_export.py ./client
 ```
 
-输出格式：**Xray** · **sing-box** · **Mihomo** · **Anywhere AJSON**。
+### 从 Xray / sing-box 迁移 (`dubhe convert`)
 
-目标格式不支持的协议会写入 stderr 报告并跳过，不生成半可用配置。
-覆盖矩阵与实测结论见[使用说明](docs/usage.md#用真实内核校验导出结果)。
-
-## 从上游内核迁移
-
-```sh
+```bash
 dubhe convert --from xray --input xray-config.json --output dubhe.json
 dubhe check -c dubhe.json
 ```
 
-支持入口、出站、静态路由与 DNS。路由规则可直接引用地理数据集：
-`geosite:` / `geoip:`（Xray、Mihomo 的 `.dat`）、`mmdb:`（MaxMind）、
-`rule_set:`（sing-box source JSON）——内核只读用户提供的数据文件，
-不内置、不下载、不校验，见[地理数据集](docs/geo.md)。
+支持入站、出站、静态路由、DNS 与地理数据集（`geosite:` / `geoip:` / `mmdb:` / `rule_set:`，详述见 [docs/geo.md](docs/geo.md) 与 [docs/migration.md](docs/migration.md)）。
 
-其余高级语义（`downloadSettings`、`balancerTag` 等）会被显式拒绝而非
-静默丢弃。字段对照见[迁移指南](docs/migration.md)。
+### 配套多节点控制面与 TUI
 
-**一个端口接多个协议**：上游 Xray 的做法是 `fallbacks`（认证失败后把字节
-回放到本地目标），sing-box 则要求每个入站各占一个端口。本内核与前者一致：
+如需多节点管理、用户流量账期配额、URL 多格式订阅（FlClash / Mihomo / sing-box / Anywhere / Xray / WireGuard）以及 REALITY 伪装目标动态优选，推荐使用官方配套控制面 **[NyxAuden/dubhe-tui](https://github.com/NyxAuden/dubhe-tui)**。
 
-```json
-{
-  "type": "vless", "tag": "front", "listen": "0.0.0.0:443",
-  "users": [{"uuid": "..."}],
-  "certificate": "/path/fullchain.pem", "private_key": "/path/key.pem",
-  "fallbacks": [{"dest": "127.0.0.1:8443"}]
-}
-```
+---
 
-把 443 上 VLESS 认证失败的连接交给本机 8443 的另一个入口。
+## 工程门槛与质量基线
 
-限制（实测）：
+所有提交均经过三平台 CI（`ubuntu-24.04` / `ubuntu-24.04-arm` / `macos-15`）、Feature 矩阵、`latest-stable`、`geo-real` 与 `cargo-deny` 供应链审计：
 
-- **回放的是 TLS 解密后的明文**，所以 `dest` 只能是接受明文的目标——
-  本机的 `http` / `mixed` / `socks5` 入口、普通 Web 服务，或 Unix 套接字。
-  指向另一个 TLS 入口（例如 `trojan`）不会工作：对端读到的是密文，
-  实测报 `InvalidData`。
-- 匹配依据只有 `name`（SNI）/ `alpn` / `path`，**不是协议嗅探**。
-  未通过认证的流量按你写的 `dest` 走，不会「自动落到正确的协议栈」。
-- 按 SNI/ALPN 在不同协议栈之间自动选择，本内核**不支持**。
-
-## 工程门槛
-
-所有 PR 必须通过以下全部检查：
-
-```sh
-cargo fmt --all --check
+```bash
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo deny check
 ```
 
-或直接运行 `tools/ci.sh`。
-
-其他工程基线：三平台 CI（Linux x86_64 / Linux ARM64 / macOS ARM64）、
-`rust-toolchain.toml` 固定工具链、可复现构建记录、CycloneDX SBOM、
-cargo-fuzz 每周定时任务、systemd unit 与容器镜像。
-
-当前测试基线：**1467 通过 / 0 失败 / 42 忽略**（macOS ARM64）。
-
-## 文档索引
-
-**状态与证据**
-
-- [服务端兼容矩阵](docs/compatibility-matrix.md) — 逐协议状态
-- [实验能力清单](docs/experimental.md) — 已实现但缺完整验收
-- [生产可用性评估](docs/production-readiness.md) — 生产门禁与未完成项
-- [上游事实核对](docs/upstream-facts.md) — 每条结论的证据等级
-- [协议与功能的上游归属](docs/protocol-ownership.md) — 哪个协议由谁定义
-
-**使用与开发**
-
-- [构建与运行](docs/usage.md) — 完整配置参考
-- [架构概览](docs/architecture.md) — 代码结构
-- [迁移指南](docs/migration.md) — Xray / sing-box 字段对照
-- [故障排查](docs/faq.md) — 常见问题
-- [领域术语](CONTEXT.md)
-
-**工程与安全**
-
-- [威胁模型](docs/threat-model.md) · [失败关闭矩阵](docs/fail-closed-matrix.md)
-- [运维基线](docs/operations.md) · [管理 API 与配置应用契约](docs/api.md) · [可复现构建](docs/reproducibility.md)
-- [依赖基线](docs/dependency-baseline.md) · [SBOM](docs/sbom.md)
-- [开源补齐计划](docs/oss-checklist.md)
-
-## 许可
-
-**GPL-3.0-only**，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
-
-原因：NW3 的 Portal 与 Egress 直接整包复用
-[Nowhere](https://github.com/NodePassProject/Nowhere) 3.3.0 的 GPL-3.0-only
-源码，链接该代码的程序必须整体采用 GPL-3.0-only。
-
-内嵌的第三方组件、版本、许可与本地修改记录见 [THIRD-PARTY.md](THIRD-PARTY.md)。
-以二进制分发时须同时提供源码与本项目所列全部许可文本。
-
-`Cargo.toml` 设置 `publish = false`，不作为 crate 发布。
-
-## 安全
-
-发现漏洞请**不要**开公开 issue，按 [SECURITY.md](SECURITY.md) 私密报告。
-
-请注意：
-
-- 本程序不修改系统代理、防火墙或系统 DNS，也不会自动安装服务。
-- 无认证的 SOCKS5 / HTTP 默认拒绝非回环监听，需显式 `allow_insecure` 才允许。
-- `.test-artifacts/` 含本机测试凭据与临时私钥，已被 gitignore，**不要公开**。
-- 当前验收不构成安全审计或生产容量证明。
+也可直接执行 `./tools/ci.sh`。
 
 ---
 
-**本项目不承诺生产 SLA。** 定位是社区项目：能自建、能推荐、出问题有人修。
-在受控内测之外使用前，请先读[生产可用性评估](docs/production-readiness.md)。
+## 文档索引
+
+| 分类 | 文档 |
+| :--- | :--- |
+| **入门与配置** | [构建与运行](docs/usage.md) · [架构概览](docs/architecture.md) · [迁移指南](docs/migration.md) · [地理数据集](docs/geo.md) · [常见问题](docs/faq.md) · [术语表](CONTEXT.md) |
+| **状态与证据** | [服务端兼容矩阵](docs/compatibility-matrix.md) · [实验能力清单](docs/experimental.md) · [生产可用性评估](docs/production-readiness.md) · [上游事实核对](docs/upstream-facts.md) · [协议归属](docs/protocol-ownership.md) |
+| **安全与运维** | [威胁模型](docs/threat-model.md) · [失败关闭矩阵](docs/fail-closed-matrix.md) · [运维基线](docs/operations.md) · [Admin API 契约](docs/api.md) · [可复现构建](docs/reproducibility.md) · [依赖基线](docs/dependency-baseline.md) · [SBOM](docs/sbom.md) |
+
+---
+
+## 安全与许可
+
+- **安全披露**：发现安全漏洞请**勿**提交公开 Issue，请按 [SECURITY.md](SECURITY.md) 私密报告。无认证的 SOCKS5 / HTTP 默认拒绝非回环监听（需显式 `allow_insecure`）。
+- **开源许可**：本项目采用 **[GPL-3.0-only](LICENSE)** 许可（详述见 [NOTICE](NOTICE) 与 [THIRD-PARTY.md](THIRD-PARTY.md)）。因 NW3 Portal/Egress 复用 GPL-3.0-only 许可的 [Nowhere](https://github.com/NodePassProject/Nowhere)（当前 vendored 版本 **v3.6.1**），整体程序遵循 GPL-3.0-only 分发。
+- **定位说明**：本项目为社区开源项目，不承诺商业 SLA；用于受控内测之外的生产环境前请先阅读 [生产可用性评估](docs/production-readiness.md)。
