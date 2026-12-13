@@ -61,8 +61,16 @@ pub(crate) async fn serve(
             _ = stop.cancelled() => break,
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let Ok(connection_permit) = connections.clone().try_acquire_owned() else { continue };
-                let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else { continue };
+                let Ok(connection_permit) = connections.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    ctx.stats.reject();
+                    continue;
+                };
+                let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    ctx.stats.reject();
+                    continue;
+                };
                 let config = config.clone();
                 let vmess = vmess.clone();
                 let ctx = shared.snapshot_or(&ctx);
@@ -74,9 +82,10 @@ pub(crate) async fn serve(
                 let tracker = ctx.children.clone();
                 tasks.spawn(tracker.track_future(async move {
                     let _connection_permit = connection_permit;
-                    let _handshake_permit = handshake_permit;
+                    let _gauge = ctx.stats.enter(crate::telemetry::Gauge::Connection);
                     let wait = Duration::from_millis(ctx.limits.handshake_timeout_ms);
                     let Ok(Ok(connection)) = timeout(wait, incoming).await else { return };
+                    drop(handshake_permit);
                     let _ = serve_connection(connection, config, vmess, ctx, shared, stop, force).await;
                 }));
             }

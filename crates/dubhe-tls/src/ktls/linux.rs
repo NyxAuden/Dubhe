@@ -74,6 +74,7 @@ pub(super) async fn accept_linux_ktls(
             kernel: extracted.kernel,
             tx_records_est: 0,
             confidentiality_limit,
+            key_updates: 0,
         })),
         prefix: extracted.prefix,
         prefix_offset: 0,
@@ -83,10 +84,17 @@ pub(super) async fn accept_linux_ktls(
     })))
 }
 
+const MAX_KEY_UPDATES_PER_CONN: u32 = 64;
+
+/// 按 `cmsghdr` 最小对齐要求对齐的控制消息缓冲区，避免 `CMSG_FIRSTHDR` 产生未对齐 UB。
+#[repr(C, align(8))]
+struct AlignedCmsgBuf([u8; 64]);
+
 struct KtlsShared {
     kernel: KernelConnection<ServerConnectionData>,
     tx_records_est: u64,
     confidentiality_limit: u64,
+    key_updates: u32,
 }
 
 impl KtlsShared {
@@ -99,7 +107,7 @@ impl KtlsShared {
         match record_type {
             TLS_RECORD_TYPE_ALERT => {
                 // TLS Alert 为 2 字节 [level, description]；description == 0 表示 close_notify。
-                if payload.len() >= 2 && payload[1] == TLS_ALERT_CLOSE_NOTIFY {
+                if payload.len() == 2 && payload[1] == TLS_ALERT_CLOSE_NOTIFY {
                     return Ok(true);
                 }
                 Err(io::Error::new(
@@ -109,12 +117,19 @@ impl KtlsShared {
             }
             TLS_RECORD_TYPE_HANDSHAKE => {
                 // TLS 1.3 KeyUpdate 握手消息格式：[type=24, len_hi=0, len_mid=0, len_lo=1, request_update]
-                if payload.len() >= 5
+                if payload.len() == 5
                     && payload[0] == TLS_HANDSHAKE_KEY_UPDATE
                     && payload[1] == 0
                     && payload[2] == 0
                     && payload[3] == 1
                 {
+                    if self.key_updates >= MAX_KEY_UPDATES_PER_CONN {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "kTLS 对端 TLS 1.3 KeyUpdate 次数超过上限",
+                        ));
+                    }
+                    self.key_updates += 1;
                     let request_update = payload[4];
                     if request_update > 1 {
                         return Err(io::Error::new(
@@ -312,13 +327,13 @@ fn recv_ktls_record(fd: std::os::fd::RawFd, dst: &mut [u8]) -> io::Result<(usize
         iov_base: dst.as_mut_ptr().cast(),
         iov_len: dst.len(),
     };
-    let mut cmsg_buf = [0u8; 64];
-    // SAFETY: 全零初始化符合 POSIX `msghdr` 要求。
+    let mut cmsg_buf = AlignedCmsgBuf([0u8; 64]);
+    // SAFETY: 全零初始化符合 POSIX `msghdr` 要求，`AlignedCmsgBuf` 满足 `cmsghdr` 对齐要求。
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-    msg.msg_controllen = linux_cmsg_len(cmsg_buf.len() as u32);
+    msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+    msg.msg_controllen = linux_cmsg_len(cmsg_buf.0.len() as u32);
 
     // SAFETY: `fd`、`iov`、`cmsg_buf` 指针及长度均有效。
     let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
@@ -331,11 +346,15 @@ fn recv_ktls_record(fd: std::os::fd::RawFd, dst: &mut [u8]) -> io::Result<(usize
     }
 
     let mut record_type = TLS_RECORD_TYPE_DATA;
-    // SAFETY: 使用标准 libc CMSG 宏遍历内核返回的辅助控制消息。
+    // SAFETY: 使用标准 libc CMSG 宏遍历内核返回的辅助控制消息，并在解引用前校验载荷长度。
     unsafe {
+        let min_len = linux_cmsg_len(libc::CMSG_LEN(1));
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == SOL_TLS && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE {
+            if (*cmsg).cmsg_level == SOL_TLS
+                && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                && (*cmsg).cmsg_len >= min_len
+            {
                 record_type = *libc::CMSG_DATA(cmsg);
                 break;
             }
@@ -354,17 +373,17 @@ fn send_ktls_control_record(
         iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
     };
-    let mut cmsg_buf = [0u8; 64];
-    // SAFETY: 全零初始化符合 POSIX `msghdr` 与 CMSG 宏前置条件。
+    let mut cmsg_buf = AlignedCmsgBuf([0u8; 64]);
+    // SAFETY: 全零初始化符合 POSIX `msghdr` 与 CMSG 宏前置条件，`AlignedCmsgBuf` 满足对齐要求。
     unsafe {
         let cmsg_space = libc::CMSG_SPACE(1);
-        if (cmsg_space as usize) > cmsg_buf.len() {
+        if (cmsg_space as usize) > cmsg_buf.0.len() {
             return Err(io::Error::other("kTLS 控制消息缓冲不足"));
         }
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
         msg.msg_controllen = linux_cmsg_len(cmsg_space);
 
         let cmsg = libc::CMSG_FIRSTHDR(&msg);

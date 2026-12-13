@@ -227,7 +227,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowTlsStream<S> {
             if this.payload.len() != length {
                 this.payload.resize(length, 0);
             }
-            this.payload_filled = 0;
             while this.payload_filled < length {
                 let mut read = ReadBuf::new(&mut this.payload[this.payload_filled..]);
                 ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
@@ -452,7 +451,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientVerified<S> {
             if this.payload.len() != length {
                 this.payload.resize(length, 0);
             }
-            this.payload_filled = 0;
             while this.payload_filled < length {
                 let mut read = ReadBuf::new(&mut this.payload[this.payload_filled..]);
                 ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;

@@ -92,17 +92,24 @@ pub(crate) fn authenticate(
         return Err(invalid());
     }
     let version: [u8; 3] = plaintext[..3].try_into().map_err(|_| invalid())?;
+    let sni_matched = hello
+        .sni
+        .as_ref()
+        .is_some_and(|name| config.server_names.contains(name));
+    // 对全部 short_id 做无短路常数时间比对，避免通过耗时泄露有效 short_id。
+    let mut short_id_matched = 0u8;
+    for id in &prepared.short_ids {
+        let mut diff = 0u8;
+        for (a, b) in id.iter().zip(&plaintext[8..16]) {
+            diff |= a ^ b;
+        }
+        short_id_matched |= u8::from(diff == 0);
+    }
     if plaintext[3] != 0
         || config.min_client_version.is_some_and(|min| version < min)
         || config.max_client_version.is_some_and(|max| version > max)
-        || !hello
-            .sni
-            .as_ref()
-            .is_some_and(|name| config.server_names.contains(name))
-        || !prepared
-            .short_ids
-            .iter()
-            .any(|id| id.as_slice() == &plaintext[8..16])
+        || !sni_matched
+        || short_id_matched == 0
     {
         return Ok(None);
     }

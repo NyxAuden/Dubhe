@@ -258,8 +258,6 @@ async fn execute(cli: Cli) -> Result<()> {
     }
     Ok(())
 }
-/// 配置内容比较；序列化失败按“已变化”处理，走完整重启。
-#[cfg(unix)]
 /// 导出/转换结果里有 UUID、密码与 REALITY 私钥，必须 0600。
 ///
 /// 先写同目录的临时文件（创建即 0600），再原子替换目标：
@@ -328,6 +326,7 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     }
 }
 
+/// 配置内容比较；序列化失败按“已变化”处理，走完整重启。
 fn same_config(left: &Config, right: &Config) -> bool {
     match (serde_json::to_value(left), serde_json::to_value(right)) {
         (Ok(left), Ok(right)) => left == right,

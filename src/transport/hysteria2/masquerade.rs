@@ -415,12 +415,14 @@ struct UpstreamResponse {
 }
 
 fn is_blocked_proxy_address(address: SocketAddr, api_listen: Option<SocketAddr>) -> bool {
+    let canonical = address.ip().to_canonical();
     if api_listen.is_some_and(|api| {
-        api.port() == address.port() && (api.ip() == address.ip() || api.ip().is_unspecified())
+        api.port() == address.port()
+            && (api.ip().to_canonical() == canonical || api.ip().is_unspecified())
     }) {
         return true;
     }
-    match address.ip().to_canonical() {
+    match canonical {
         IpAddr::V4(ip) => {
             ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast()
         }
@@ -668,12 +670,17 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
         let chunk_len =
             usize::from_str_radix(hex, 16).map_err(|_| invalid("chunked 分块长度无效"))?;
         if chunk_len == 0 {
-            // 读取并丢弃可选 trailer 直至空行。
+            // 读取并丢弃可选 trailer 直至空行（设置行数上限防恶意无限 trailer）。
+            let mut trailer_lines = 0usize;
             loop {
                 let mut trailer = String::new();
                 read_bounded_line(reader, &mut trailer, 4096).await?;
                 if trailer.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > 64 {
+                    return Err(invalid("chunked trailer 行数超限"));
                 }
             }
             break;

@@ -48,7 +48,13 @@ where
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive H1响应超时"))??;
             let app = PaddedStream::new(PrefixReader::new(accepted.early, stream), true);
-            return crate::udp::uot(app, ctx, tag.to_owned(), version, user.as_deref()).await;
+            return ctx
+                .run_for_user(
+                    tag,
+                    user.as_deref(),
+                    crate::udp::uot(app, ctx.clone(), tag.to_owned(), version, user.as_deref()),
+                )
+                .await;
         }
         ctx.run_for_user(tag, user.as_deref(), async {
             let upstream = match ctx.connect(tag, target).await {

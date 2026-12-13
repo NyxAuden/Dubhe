@@ -633,6 +633,10 @@ impl Config {
                     "inbounds[{index}].security: rustls kTLS 需同时开启 kernel_tx 与 kernel_rx"
                 );
                 if tls.kernel_tx && tls.kernel_rx {
+                    ensure!(
+                        !matches!(inbound.spec, InboundSpec::Nw3(_)),
+                        "inbounds[{index}].security: NW3 入站使用独立 Nowhere TLS 栈，不支持 kernel_tx/kernel_rx"
+                    );
                     let is_udp_or_quic = matches!(
                         inbound.spec,
                         InboundSpec::Hysteria2(_) | InboundSpec::Tuic(_)

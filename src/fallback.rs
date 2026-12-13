@@ -287,18 +287,17 @@ async fn write_or_closed<W: AsyncWrite + Unpin>(target: &mut W, bytes: &[u8]) ->
 }
 
 fn proxy_v1(peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
-    let family = match (peer, local) {
-        (SocketAddr::V4(_), SocketAddr::V4(_)) => "TCP4",
-        _ => "TCP6",
-    };
-    format!(
-        "PROXY {family} {} {} {} {}\r\n",
-        peer.ip(),
-        local.ip(),
-        peer.port(),
-        local.port()
-    )
-    .into_bytes()
+    let peer_ip = peer.ip().to_canonical();
+    let local_ip = local.ip().to_canonical();
+    match (peer_ip, local_ip) {
+        (std::net::IpAddr::V4(p), std::net::IpAddr::V4(l)) => {
+            format!("PROXY TCP4 {p} {l} {} {}\r\n", peer.port(), local.port()).into_bytes()
+        }
+        (std::net::IpAddr::V6(p), std::net::IpAddr::V6(l)) => {
+            format!("PROXY TCP6 {p} {l} {} {}\r\n", peer.port(), local.port()).into_bytes()
+        }
+        _ => b"PROXY UNKNOWN\r\n".to_vec(),
+    }
 }
 
 fn proxy_v2(peer: SocketAddr, local: SocketAddr) -> Vec<u8> {

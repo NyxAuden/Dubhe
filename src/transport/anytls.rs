@@ -677,21 +677,47 @@ where
                 if length == 0 {
                     continue;
                 }
-                skip(read, length).await?;
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "AnyTLS 对端发送告警",
                 ));
             }
             // 填充帧：内容为占位零字节，直接丢弃即可。
-            COMMAND_WASTE => skip(read, length).await?,
+            COMMAND_WASTE => {
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
+            }
             // 上游服务端收到客户端发来的填充方案更新也只做丢弃。
-            COMMAND_UPDATE_PADDING_SCHEME => skip(read, length).await?,
+            COMMAND_UPDATE_PADDING_SCHEME => {
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
+            }
             COMMAND_HEART_REQUEST => {
-                skip(read, length).await?;
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
                 let _ = frames.send(control(COMMAND_HEART_RESPONSE, id, &[])).await;
             }
-            _ => skip(read, length).await?,
+            _ => {
+                tokio::time::timeout(frame_timeout, skip(read, length))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
+                    })??;
+            }
         }
     }
 }

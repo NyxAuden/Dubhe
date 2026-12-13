@@ -10,7 +10,7 @@ pub use dubhe_dns as dns;
 pub use dubhe_tools::convert;
 #[cfg(feature = "tools")]
 pub use dubhe_tools::export;
-#[cfg(any(feature = "vless", feature = "trojan"))]
+#[cfg(any(feature = "vless", feature = "trojan", feature = "anytls"))]
 mod fallback;
 pub mod forward;
 #[cfg(feature = "geo")]

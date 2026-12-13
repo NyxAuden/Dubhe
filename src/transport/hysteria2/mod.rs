@@ -309,6 +309,11 @@ pub(crate) async fn serve(
             biased;
             _ = force.cancelled() => break,
             _ = stop.cancelled() => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if result.is_err() {
+                    tracing::debug!(event = "hysteria2_task_failed");
+                }
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break;

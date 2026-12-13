@@ -346,6 +346,12 @@ pub(crate) async fn serve(
             biased;
             _ = stop.cancelled() => break,
             _ = force.cancelled() => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if result.is_err() {
+                    failure = Some(io::Error::other("TUIC 连接任务异常"));
+                    break;
+                }
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
                 let Ok(slot) = slots.clone().try_acquire_owned() else {

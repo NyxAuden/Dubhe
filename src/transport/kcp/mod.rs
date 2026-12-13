@@ -96,15 +96,13 @@ pub(crate) async fn serve(
             biased;
             _ = stop.cancelled() => break,
             _ = force.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             received = socket.recv_from(&mut buffer) => {
                 let (length, source) = match received {
                     Ok(value) => value,
                     Err(error) => {
-                        // 不能带着还在跑的会话任务直接返回：先取消并等它们
-                        // 释放（它们持有连接计数与字节 gauge），再返回原错误。
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        return Err(error);
+                        tracing::debug!(event = "kcp_recv_error", reason = ?error.kind());
+                        continue;
                     }
                 };
                 let decoded = {

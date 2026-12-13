@@ -223,7 +223,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Verified<S> {
         if this.payload.len() != length {
             this.payload.resize(length, 0);
         }
-        this.payload_filled = 0;
         while this.payload_filled < length {
             let mut read = ReadBuf::new(&mut this.payload[this.payload_filled..]);
             std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
@@ -398,14 +397,14 @@ pub(crate) async fn accept<S: DetourStream>(
     .await
     .map_err(|_| handshake_timeout("ShadowTLS 服务端问候超时"))??;
     let Some(server_random) = extract_server_random(&server_hello) else {
-        // 与上游一致：无法提取 server_random 时退化为透明双向复制。
+        // 与上游一致：无法提取 server_random 时退化为透明双向复制（带空闲超时防连接泄漏）。
         drop(permit);
-        tokio::io::copy_bidirectional(&mut stream, &mut server).await?;
+        forward::copy_with_idle(stream, server, ctx.stats.idle_timeout()).await?;
         return Ok(AuthOutcome::Fallback);
     };
     if prepared.strict_mode && !server_hello_supports_tls13(&server_hello) {
         drop(permit);
-        tokio::io::copy_bidirectional(&mut stream, &mut server).await?;
+        forward::copy_with_idle(stream, server, ctx.stats.idle_timeout()).await?;
         return Ok(AuthOutcome::Fallback);
     }
     let kdf_key = kdf(&user_password, &server_random);
