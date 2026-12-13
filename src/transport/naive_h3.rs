@@ -90,7 +90,11 @@ pub(crate) async fn serve(
                     let _slot=slot;let _gauge=ctx.stats.enter(Gauge::Connection);
                     let wait=Duration::from_millis(ctx.limits.handshake_timeout_ms);
                     let Ok(Ok(connection))=timeout(wait,incoming).await else {return};
-                    if let Err(error)=serve_connection(connection,&config,ctx,shared,crate::admission::HandshakePermits::new(handshake, None),streams,stop,force).await {
+                    let peer = connection.remote_address();
+                    if let Err(error)=crate::forward::with_connection_peer(
+                        peer,
+                        serve_connection(connection,&config,ctx,shared,crate::admission::HandshakePermits::new(handshake, None),streams,stop,force),
+                    ).await {
                         tracing::debug!(?error,"Naive H3连接结束");
                     }
                 }));
@@ -134,23 +138,31 @@ async fn serve_connection(
     let _close = Close(connection.clone());
     let mut builder = h3::server::builder();
     builder.max_field_section_size(8192);
+    let handshake_wait = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let mut h3 = timeout(
-        Duration::from_millis(ctx.limits.handshake_timeout_ms),
+        handshake_wait,
         builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive H3初始化超时"))?
     .map_err(error)?;
-    drop(handshake);
+    // 将握手许可延续到首个 CONNECT 认证成功后再释放，防止未认证 QUIC 连接靠 PING 长期占用槽位。
+    let handshake_slot = Arc::new(std::sync::Mutex::new(Some(handshake)));
+    let authenticate_by = tokio::time::Instant::now() + handshake_wait;
     let mut tasks = JoinSet::new();
     let writers = TaskTracker::new();
     let local = Arc::new(Semaphore::new(ctx.limits.max_grpc_streams_per_connection));
     let mut failure = None;
     loop {
+        let awaiting_auth = handshake_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         tokio::select! {
             biased;
             _=stop.cancelled()=>break,
             _=force.cancelled()=>break,
+            _=tokio::time::sleep_until(authenticate_by), if awaiting_auth => break,
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{}
             request=h3.accept()=>{
                 let resolver=match request {Ok(Some(resolver))=>resolver,Ok(None)=>break,Err(err)=>{failure=Some(error(err));break}};
@@ -160,6 +172,7 @@ async fn serve_connection(
                     break;
                 };
                 let slots=slots.clone();
+                let handshake_slot = Arc::clone(&handshake_slot);
                 // 每个请求此前都 `users.to_vec()`，且发生在 `resolve_request()`
                 // 读取请求头**之前**：未认证请求即可按「账户数 × 并发请求数」
                 // 触发深复制。改为共享同一个 `Arc<Inbound>`。
@@ -179,7 +192,7 @@ async fn serve_connection(
                         return;
                     };
                     let wait=Duration::from_millis(ctx.limits.dial_timeout_ms);
-                    if let Err(error)=handle(request,stream,&config,ctx,writers,force,wait).await {
+                    if let Err(error)=handle(request,stream,&config,ctx,writers,force,wait,handshake_slot).await {
                         tracing::debug!(?error,"Naive H3流结束");
                     }
                 }));
@@ -237,6 +250,7 @@ async fn handle(
     writers: TaskTracker,
     force: CancellationToken,
     wait: Duration,
+    handshake_slot: Arc<std::sync::Mutex<Option<crate::admission::HandshakePermits>>>,
 ) -> io::Result<()> {
     let crate::config::InboundSpec::Naive(naive) = &config.spec else {
         return Err(io::Error::other("入口不是Naive"));
@@ -269,7 +283,13 @@ async fn handle(
         return reject(&mut stream, StatusCode::PROXY_AUTHENTICATION_REQUIRED, &ctx).await;
     }
     let user = match proxy_http::authenticate_header(authorization, users) {
-        Ok(user) => user,
+        Ok(user) => {
+            handshake_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            user
+        }
         Err(_) => {
             return reject(&mut stream, StatusCode::PROXY_AUTHENTICATION_REQUIRED, &ctx).await;
         }

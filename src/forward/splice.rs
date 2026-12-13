@@ -370,7 +370,7 @@ async fn splice_downlink(
             check_session_open(session)?;
             ktls_tcp.writable().await?;
             match ktls_tcp.try_io(Interest::WRITABLE, || {
-                splice_once(pipe_rd, ktls_fd, in_pipe)
+                ktls.write_tx_locked(|| splice_once(pipe_rd, ktls_fd, in_pipe))
             }) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -379,7 +379,6 @@ async fn splice_downlink(
                     ));
                 }
                 Ok(n) => {
-                    ktls.account_tx(n)?;
                     in_pipe -= n;
                     active.store(true, Ordering::Relaxed);
                     stats.add_bytes(false, n);

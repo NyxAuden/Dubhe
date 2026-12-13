@@ -158,9 +158,10 @@ async fn serve_http_h2_boxed(
     force: CancellationToken,
 ) -> io::Result<()> {
     use ::http::{Method, Response, StatusCode};
+    let max_streams = ctx.limits.max_grpc_streams_per_connection.clamp(1, 256);
     let mut builder = h2::server::Builder::new();
     builder
-        .max_concurrent_streams(64)
+        .max_concurrent_streams(max_streams as u32)
         .initial_window_size(2 * 1024 * 1024)
         .initial_connection_window_size(8 * 1024 * 1024);
     let mut connection = timeout(deadline, builder.handshake(io))
@@ -174,7 +175,9 @@ async fn serve_http_h2_boxed(
     // 无限期扣住。到点直接结束连接，等价于 H1 的握手期限。
     let authenticate_by = tokio::time::Instant::now() + deadline;
     let mut streams = tokio::task::JoinSet::new();
+    let stream_slots = Arc::new(tokio::sync::Semaphore::new(max_streams));
     let mut draining = false;
+    let mut drain_deadline = tokio::time::Instant::now();
     loop {
         if force.is_cancelled() || (draining && streams.is_empty()) {
             break;
@@ -184,11 +187,13 @@ async fn serve_http_h2_boxed(
             _ = force.cancelled() => break,
             _ = stop.cancelled(), if !draining => {
                 draining = true;
+                drain_deadline = tokio::time::Instant::now() + Duration::from_millis(ctx.limits.shutdown_timeout_ms);
                 connection.graceful_shutdown();
                 if streams.is_empty() {
                     break;
                 }
             }
+            _ = tokio::time::sleep_until(drain_deadline), if draining => break,
             // 只有仍持有许可（尚未认证成功）时才可能超时。
             _ = tokio::time::sleep_until(authenticate_by), if handshake.is_some() => break,
             accepted = connection.accept() => {
@@ -221,12 +226,14 @@ async fn serve_http_h2_boxed(
                         user
                     }
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                        // 与 H1 的 accept.rs 兜底保持一致：认证失败计入 rejected。
-                        // 此前 H2 只回 407 就 continue，同一入口 H1 能看见爆破、
-                        // H2 看不见；而 TLS 下 ALPN 优先 h2。
+                        // 与 H1 的 accept.rs 兜底保持一致：认证失败计入 rejected，并返回 Proxy-Authenticate。
                         ctx.stats.reject();
                         let _ = respond.send_response(
-                            Response::builder().status(StatusCode::PROXY_AUTHENTICATION_REQUIRED).body(()).unwrap(),
+                            Response::builder()
+                                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                                .header("proxy-authenticate", "Basic realm=\"proxy\"")
+                                .body(())
+                                .unwrap(),
                             true,
                         );
                         continue;
@@ -265,27 +272,48 @@ async fn serve_http_h2_boxed(
                     );
                     continue;
                 }
-                let send = match respond.send_response(
-                    Response::builder().status(StatusCode::OK).body(()).unwrap(),
-                    false,
-                ) {
-                    Ok(send) => send,
-                    Err(_) => break,
+                let Ok(stream_slot) = stream_slots.clone().try_acquire_owned() else {
+                    ctx.stats.reject();
+                    let _ = respond.send_response(
+                        Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(()).unwrap(),
+                        true,
+                    );
+                    continue;
                 };
-                let tunnel = crate::transport::h2_stream::Tunnel::new(
-                    crate::transport::h2_stream::H2Reader::new(request.into_body()),
-                    crate::transport::h2_stream::H2Writer::new(send),
-                );
                 let tag = tag.to_owned();
                 let ctx = ctx.clone();
-                let tunnel = ctx.stats.count_user(&tag, user.as_deref(), tunnel);
                 let tracker = ctx.children.clone();
                 streams.spawn(tracker.track_future(async move {
+                    let _stream_slot = stream_slot;
                     let _ = ctx
                         .run_for_user(&tag, user.as_deref(), async {
-                            if let Ok(upstream) = ctx.connect(&tag, &target).await {
-                                let _ = forward::relay(tunnel, upstream, ctx.stats.clone()).await;
-                            }
+                            // 先拨号上游再返回 200 OK，避免路由拒绝或不可达目标误返 200。
+                            let upstream = match ctx.connect(&tag, &target).await {
+                                Ok(upstream) => upstream,
+                                Err(_) => {
+                                    let _ = respond.send_response(
+                                        Response::builder()
+                                            .status(StatusCode::BAD_GATEWAY)
+                                            .body(())
+                                            .unwrap(),
+                                        true,
+                                    );
+                                    return Ok(());
+                                }
+                            };
+                            let send = match respond.send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                                false,
+                            ) {
+                                Ok(send) => send,
+                                Err(_) => return Ok(()),
+                            };
+                            let tunnel = crate::transport::h2_stream::Tunnel::new(
+                                crate::transport::h2_stream::H2Reader::new(request.into_body()),
+                                crate::transport::h2_stream::H2Writer::new(send),
+                            );
+                            let tunnel = ctx.stats.count_user(&tag, user.as_deref(), tunnel);
+                            let _ = forward::relay(tunnel, upstream, ctx.stats.clone()).await;
                             Ok(())
                         })
                         .await;

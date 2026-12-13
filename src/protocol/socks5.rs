@@ -94,10 +94,15 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut password = vec![0; password_len];
     io.read_exact(&mut password).await?;
+    let name_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &name);
+    let pass_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &password);
     let mut identity = None;
     for user in users {
-        let matches = name.as_slice().ct_eq(user.name.as_bytes())
-            & password.as_slice().ct_eq(user.password.as_bytes());
+        let u_name = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.name.as_bytes());
+        let u_pass =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.password.as_bytes());
+        let matches =
+            name_hash.as_ref().ct_eq(u_name.as_ref()) & pass_hash.as_ref().ct_eq(u_pass.as_ref());
         if bool::from(matches) {
             identity = Some(user.name.clone());
         }

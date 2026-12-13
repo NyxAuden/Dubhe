@@ -255,86 +255,114 @@ impl UdpInner {
             mapping.task.abort();
         }
 
-        if !mappings.contains_key(&target) {
-            if mappings.len() >= self.ctx.limits.max_udp_targets {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Mux UDP 目标上限",
-                ));
-            }
+        let need_create = !mappings.contains_key(&target);
+        if need_create && mappings.len() >= self.ctx.limits.max_udp_targets {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Mux UDP 目标上限",
+            ));
+        }
+
+        let socket = if need_create {
+            // 释放 mappings 锁后再执行 DNS 解析与 socket 建连，避免慢 DNS 阻塞同会话其他 UDP 目标。
+            drop(mappings);
             let address = self.ctx.direct_udp_address(&selected, &target).await?;
             let socket = Arc::new(UdpSocket::bind(wildcard(address.ip())).await?);
             socket.connect(address).await?;
 
-            let read_socket = socket.clone();
-            let weak = Arc::downgrade(self);
-            let last_used = Arc::new(StdMutex::new(Instant::now()));
-            let read_last_used = last_used.clone();
-            let ctx = self.ctx.clone();
-            let max_payload = ctx.limits.max_udp_payload;
-            let key = self.key;
-            let tracker = ctx.children.clone();
-            let task = {
-                let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
-                tasks.spawn(tracker.track_future(async move {
-                    let mut buffer = vec![0u8; 65_536];
-                    loop {
-                        let count = match read_socket.recv(&mut buffer).await {
-                            Ok(count) => count,
-                            Err(_) => break,
-                        };
-                        if count > max_payload {
-                            ctx.stats.drop_packet();
-                            continue;
-                        }
-                        // 只临时持有 association，避免读任务反过来延长关联生命周期。
-                        let sink = match weak.upgrade() {
-                            Some(inner) => inner.current_sink(),
-                            None => break,
-                        };
-                        let Some((sender, owner, budget)) = sink else {
-                            continue;
-                        };
-                        let permit =
-                            match budget.clone().acquire_many_owned(count.max(1) as u32).await {
+            let mut mappings = self.mappings.lock().await;
+            if let Some(existing) = mappings.get(&target) {
+                existing.socket.clone()
+            } else {
+                if mappings.len() >= self.ctx.limits.max_udp_targets {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Mux UDP 目标上限",
+                    ));
+                }
+                let read_socket = socket.clone();
+                let weak = Arc::downgrade(self);
+                let last_used = Arc::new(StdMutex::new(Instant::now()));
+                let read_last_used = last_used.clone();
+                let ctx = self.ctx.clone();
+                let max_payload = ctx.limits.max_udp_payload;
+                let key = self.key;
+                let tracker = ctx.children.clone();
+                let buf_cap = max_payload.clamp(2048, 65_536);
+                let task = {
+                    let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+                    tasks.spawn(tracker.track_future(async move {
+                        let mut buffer = vec![0u8; buf_cap];
+                        loop {
+                            let count = match read_socket.recv(&mut buffer).await {
+                                Ok(count) => count,
+                                Err(_) => break,
+                            };
+                            if count > max_payload {
+                                ctx.stats.drop_packet();
+                                continue;
+                            }
+                            // 只临时持有 association，避免读任务反过来延长关联生命周期。
+                            let sink = match weak.upgrade() {
+                                Some(inner) => inner.current_sink(),
+                                None => break,
+                            };
+                            let Some((sender, owner, budget)) = sink else {
+                                continue;
+                            };
+                            let permit = match budget
+                                .clone()
+                                .acquire_many_owned(count.max(1) as u32)
+                                .await
+                            {
                                 Ok(permit) => permit,
                                 Err(_) => break,
                             };
-                        let payload = buffer[..count].to_vec();
-                        *read_last_used
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
-                        if sender
-                            .send(Event::UdpReply {
-                                key,
-                                owner,
-                                target: Target::from(address),
-                                payload,
-                                _budget: permit,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
+                            let payload = buffer[..count].to_vec();
+                            *read_last_used
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+                            if sender
+                                .send(Event::UdpReply {
+                                    key,
+                                    owner,
+                                    target: Target::from(address),
+                                    payload,
+                                    _budget: permit,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                }))
-            };
-            mappings.insert(
-                target.clone(),
-                UdpMapping {
-                    peer: address,
-                    socket,
-                    task,
-                    last_used,
-                },
-            );
-        }
+                    }))
+                };
+                mappings.insert(
+                    target.clone(),
+                    UdpMapping {
+                        peer: address,
+                        socket: socket.clone(),
+                        task,
+                        last_used,
+                    },
+                );
+                socket
+            }
+        } else {
+            let existing = mappings
+                .get(&target)
+                .ok_or_else(|| io::Error::other("Mux UDP 映射缺失"))?;
+            let sock = existing.socket.clone();
+            *existing
+                .last_used
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = now;
+            drop(mappings);
+            sock
+        };
 
-        let mapping = mappings
-            .get_mut(&target)
-            .ok_or_else(|| io::Error::other("Mux UDP 映射缺失"))?;
-        let count = timeout(deadline, mapping.socket.send(payload))
+        let count = timeout(deadline, socket.send(payload))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mux UDP 发送超时"))??;
         if count != payload.len() {
@@ -343,10 +371,6 @@ impl UdpInner {
                 "Mux UDP 不完整发送",
             ));
         }
-        *mapping
-            .last_used
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
         self.ctx
             .stats
             .uplink

@@ -75,6 +75,7 @@ pub(super) async fn accept_linux_ktls(
             tx_records_est: 0,
             confidentiality_limit,
             key_updates: 0,
+            pending_tx_key_update: false,
         })),
         prefix: extracted.prefix,
         prefix_offset: 0,
@@ -95,9 +96,31 @@ struct KtlsShared {
     tx_records_est: u64,
     confidentiality_limit: u64,
     key_updates: u32,
+    pending_tx_key_update: bool,
 }
 
 impl KtlsShared {
+    /// 若此前收到 `KeyUpdate(request_update=1)` 且发送回复尚未完成，在任何 TX 应用写之前
+    /// 持锁发送 `KeyUpdate(0)` 并原子切换内核 `TLS_TX` 密钥，彻底避免并发写竞态与 `WouldBlock` 失同步。
+    fn flush_pending_tx_key_update(&mut self, fd: std::os::fd::RawFd) -> io::Result<()> {
+        if !self.pending_tx_key_update {
+            return Ok(());
+        }
+        let reply = [TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0];
+        send_ktls_control_record(fd, TLS_RECORD_TYPE_HANDSHAKE, &reply)?;
+        let version = self.kernel.protocol_version();
+        let (tx_seq, tx_secret) = self.kernel.update_tx_secret().map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("kTLS TX 密钥更新失败: {err}"),
+            )
+        })?;
+        let tx_info = KtlsCryptoInfo::from_rustls(version, tx_seq, tx_secret)?;
+        install_ktls_direction(fd, TLS_TX, &tx_info)?;
+        self.tx_records_est = 0;
+        self.pending_tx_key_update = false;
+        Ok(())
+    }
     fn handle_control_record(
         &mut self,
         fd: std::os::fd::RawFd,
@@ -148,19 +171,14 @@ impl KtlsShared {
                     install_ktls_direction(fd, TLS_RX, &rx_info)?;
 
                     if request_update == 1 {
-                        // 先用旧 TX 密钥发出 KeyUpdate(update_not_requested)，再切换内核 TX 密钥。
-                        let reply = [TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0];
-                        send_ktls_control_record(fd, TLS_RECORD_TYPE_HANDSHAKE, &reply)?;
-                        let (tx_seq, tx_secret) =
-                            self.kernel.update_tx_secret().map_err(|err| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("kTLS TX 密钥更新失败: {err}"),
-                                )
-                            })?;
-                        let tx_info = KtlsCryptoInfo::from_rustls(version, tx_seq, tx_secret)?;
-                        install_ktls_direction(fd, TLS_TX, &tx_info)?;
-                        self.tx_records_est = 0;
+                        // 标记待发送 TX KeyUpdate 并在锁内立即尝试刷出；若套接字写缓冲暂时满
+                        // (`WouldBlock`)，留待下一次 TX 写前继续完成，绝不丢弃回复导致 TX 失同步。
+                        self.pending_tx_key_update = true;
+                        match self.flush_pending_tx_key_update(fd) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                     return Ok(false);
                 }
@@ -285,7 +303,25 @@ impl KtlsStream {
         }
     }
 
+    /// 在 `KtlsShared` 互斥锁保护下先刷新待发 TX `KeyUpdate`，再执行单步非阻塞写操作并计账，
+    /// 保证 `splice(2)` 下行零拷贝写与 RX 触发的 TX 密钥切换严格串行。
+    pub fn write_tx_locked<F>(&self, write_op: F) -> io::Result<usize>
+    where
+        F: FnOnce() -> io::Result<usize>,
+    {
+        use std::os::fd::AsRawFd;
+        let fd = self.stream.as_raw_fd();
+        let mut guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        guard.flush_pending_tx_key_update(fd)?;
+        let n = write_op()?;
+        if n > 0 {
+            guard.check_and_account_tx(n)?;
+        }
+        Ok(n)
+    }
+
     /// 记录通过 `splice(pipe -> ktls_fd)` 发出的明文字节并校验 AEAD 保密上限。
+    #[allow(dead_code)]
     pub fn account_tx(&self, bytes: usize) -> io::Result<()> {
         self.shared
             .lock()
@@ -395,7 +431,7 @@ fn send_ktls_control_record(
         (*cmsg).cmsg_len = linux_cmsg_len(libc::CMSG_LEN(1));
         *libc::CMSG_DATA(cmsg) = record_type;
 
-        let n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
+        let n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT);
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -443,6 +479,38 @@ fn poll_ktls_read(
             Poll::Ready(Ok(())) => {}
         }
         let fd = stream.as_raw_fd();
+        // 若调用方目标缓冲小于 64 字节（如 read_u8()），先读入 64 字节栈缓冲，避免截断 2B Alert / 5B KeyUpdate。
+        if buf.remaining() < 64 {
+            let mut small = [0u8; 64];
+            match stream.try_io(Interest::READABLE, || recv_ktls_record(fd, &mut small)) {
+                Ok((0, _)) => {
+                    *peer_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Ok((n, TLS_RECORD_TYPE_DATA)) => {
+                    let take = n.min(buf.remaining());
+                    buf.put_slice(&small[..take]);
+                    if n > take {
+                        *prefix = small[take..n].to_vec();
+                        *prefix_offset = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Ok((n, record_type)) => {
+                    let is_eof = shared
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .handle_control_record(fd, record_type, &small[..n])?;
+                    if is_eof {
+                        *peer_closed = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
         let unfilled = buf.initialize_unfilled();
         match stream.try_io(Interest::READABLE, || recv_ktls_record(fd, unfilled)) {
             Ok((0, _)) => {
@@ -478,20 +546,24 @@ fn poll_ktls_write(
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    use tokio::io::Interest;
+    let fd = stream.as_raw_fd();
     loop {
         match stream.poll_write_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Ready(Ok(())) => {}
         }
-        match stream.try_write(buf) {
-            Ok(n) => {
-                shared
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .check_and_account_tx(n)?;
-                return Poll::Ready(Ok(n));
-            }
+        let write_res = stream.try_io(Interest::WRITABLE, || {
+            let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+            guard.flush_pending_tx_key_update(fd)?;
+            let n = stream.try_write(buf)?;
+            guard.check_and_account_tx(n)?;
+            Ok(n)
+        });
+        match write_res {
+            Ok(n) => return Poll::Ready(Ok(n)),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => return Poll::Ready(Err(err)),
         }
@@ -504,20 +576,24 @@ fn poll_ktls_write_vectored(
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
 ) -> Poll<io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    use tokio::io::Interest;
+    let fd = stream.as_raw_fd();
     loop {
         match stream.poll_write_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Ready(Ok(())) => {}
         }
-        match stream.try_write_vectored(bufs) {
-            Ok(n) => {
-                shared
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .check_and_account_tx(n)?;
-                return Poll::Ready(Ok(n));
-            }
+        let write_res = stream.try_io(Interest::WRITABLE, || {
+            let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+            guard.flush_pending_tx_key_update(fd)?;
+            let n = stream.try_write_vectored(bufs)?;
+            guard.check_and_account_tx(n)?;
+            Ok(n)
+        });
+        match write_res {
+            Ok(n) => return Poll::Ready(Ok(n)),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => return Poll::Ready(Err(err)),
         }

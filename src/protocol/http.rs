@@ -209,15 +209,18 @@ pub fn authenticate_header(value: Option<&str>, users: &[User]) -> io::Result<Op
             "缺少代理认证",
         ));
     };
-    let Some(encoded) = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))
-    else {
+    let Some((scheme, encoded)) = value.split_once(' ') else {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "不支持的代理认证方案",
         ));
     };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "不支持的代理认证方案",
+        ));
+    }
     let decoded = STANDARD
         .decode(encoded.trim())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "代理认证编码无效"))?;
@@ -228,9 +231,15 @@ pub fn authenticate_header(value: Option<&str>, users: &[User]) -> io::Result<Op
         ));
     };
     let (name, password) = (&decoded[..index], &decoded[index + 1..]);
+    let name_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, name);
+    let pass_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, password);
     let mut identity = None;
     for user in users {
-        let matches = name.ct_eq(user.name.as_bytes()) & password.ct_eq(user.password.as_bytes());
+        let u_name = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.name.as_bytes());
+        let u_pass =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.password.as_bytes());
+        let matches =
+            name_hash.as_ref().ct_eq(u_name.as_ref()) & pass_hash.as_ref().ct_eq(u_pass.as_ref());
         if bool::from(matches) {
             identity = Some(user.name.clone());
         }

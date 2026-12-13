@@ -377,7 +377,17 @@ pub(crate) async fn accept<S: DetourStream>(
         .unwrap_or(&prepared.users);
     let Some(user_index) = verify_client_hello(&client_hello, users) else {
         drop(permit);
+        let is_unauthed_wildcard = prepared.wildcard_sni == WildcardSni::All
+            && server_name
+                .as_deref()
+                .is_some_and(|n| !prepared.handshake_for_server_name.contains_key(n));
         let target = handshake_target(&prepared, server_name.as_deref(), false);
+        if is_unauthed_wildcard && is_non_public_wildcard_target(&target) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ShadowTLS 未认证 wildcard SNI 禁止回落至非公网目标",
+            ));
+        }
         fallback(stream, &prepared.tag, &ctx, &client_hello, &target).await?;
         return Ok(AuthOutcome::Fallback);
     };
@@ -536,6 +546,50 @@ async fn read_record<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>
     frame[..TLS_HEADER_SIZE].copy_from_slice(&header);
     stream.read_exact(&mut frame[TLS_HEADER_SIZE..]).await?;
     Ok(frame)
+}
+
+/// 拦截未认证 `wildcard_sni: "all"` 指向回环、私网、链路本地或未指定地址的回落目标，防止 TCP :443 SSRF。
+fn is_non_public_wildcard_target(target: &Target) -> bool {
+    let check_ip = |ip: std::net::IpAddr| match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    };
+    match &target.host {
+        crate::session::Host::Ip(ip) => check_ip(*ip),
+        crate::session::Host::Domain(domain) => {
+            let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return true;
+            }
+            if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+                return check_ip(ip);
+            }
+            false
+        }
+    }
 }
 
 /// 选择伪装握手目标。
@@ -941,5 +995,82 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn verified_stream_handles_fragmented_pending_record_reads() {
+        struct SlowByteReader {
+            data: Vec<u8>,
+            pos: usize,
+            yield_next: bool,
+        }
+        impl AsyncRead for SlowByteReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                if self.yield_next {
+                    self.yield_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.yield_next = true;
+                buf.put_slice(&[self.data[self.pos]]);
+                self.pos += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SlowByteReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let key = Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, b"pw");
+        let server_random = b"server-random-32-bytes-012345678";
+        let mut read_state = HmacContext::with_key(&key);
+        read_state.update(server_random);
+        read_state.update(b"C");
+        let mut write_state = HmacContext::with_key(&key);
+        write_state.update(server_random);
+        write_state.update(b"S");
+
+        let payload = b"fragmented-shadowtls-record-payload";
+        let mut signer = read_state.clone();
+        signer.update(payload);
+        let tag = signer.sign();
+        let mut wire = vec![TLS_RECORD_APPLICATION_DATA, 3, 3];
+        wire.extend_from_slice(&((HMAC_SIZE + payload.len()) as u16).to_be_bytes());
+        wire.extend_from_slice(&tag.as_ref()[..HMAC_SIZE]);
+        wire.extend_from_slice(payload);
+
+        let reader = SlowByteReader {
+            data: wire,
+            pos: 0,
+            yield_next: true,
+        };
+        let mut verified = Verified::new(reader, read_state, write_state, Vec::new());
+        let mut out = vec![0u8; payload.len()];
+        tokio::io::AsyncReadExt::read_exact(&mut verified, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, payload);
     }
 }

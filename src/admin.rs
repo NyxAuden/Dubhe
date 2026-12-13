@@ -1,7 +1,7 @@
-//! 管理/统计 API：回环监听、Bearer 认证的最小 HTTP/1.1 服务。
+//! 管理/统计 API：回环监听、Bearer 认证的最小 HTTP/1.1 控制服务。
 //!
-//! 只提供只读端点和固定 JSON；不支持请求体、HTTP/2 或长连接，每个请求
-//! 处理完成后关闭连接。token 不写入日志。
+//! 提供状态/统计/指标/连接只读查询，以及连接关闭（`DELETE`）与用户统计重置/限额下发（`POST`）；
+//! 不支持 HTTP/2 或长连接，每个请求处理完成后关闭连接，token 绝不写入日志。
 
 use std::{
     io,
@@ -280,41 +280,28 @@ async fn handle(
         .path
         .split_once('?')
         .map_or(request.path, |(path, _)| path);
-    let known = matches!(
-        route,
-        "/healthz"
-            | "/status"
-            | "/stats"
-            | "/stats/users"
-            | "/stats/users/reset"
-            | "/stats/users/limits"
-            | "/metrics"
-            | "/connections"
-    ) || route.starts_with("/connections/");
-    // 只读端点不接受 DELETE/POST；其余管理端点允许 GET/DELETE/POST。
-    if matches!(route, "/metrics" | "/status") && request.method != "GET" {
+    let allowed_methods: Option<&str> = match route {
+        "/healthz" | "/status" | "/stats" | "/stats/users" | "/metrics" => Some("GET"),
+        "/stats/users/reset" | "/stats/users/limits" => Some("POST"),
+        "/connections" => Some("GET, DELETE"),
+        r if r.starts_with("/connections/") => Some("DELETE"),
+        _ => None,
+    };
+    let Some(allow) = allowed_methods else {
+        return respond(&mut stream, deadline, 404, "Not Found", "", b"").await;
+    };
+    let method_ok = allow.split(',').map(str::trim).any(|m| m == request.method);
+    if !method_ok {
+        let allow_hdr = format!("Allow: {allow}\r\n");
         return respond(
             &mut stream,
             deadline,
             405,
             "Method Not Allowed",
-            "Allow: GET\r\n",
+            &allow_hdr,
             b"",
         )
         .await;
-    }
-    // POST 只有两个写端点；其余路径一律按方法不允许处理，避免
-    // `POST /stats` 之类落到 404（那会误导成「端点不存在」）。
-    let post_allowed = route == "/stats/users/reset" || route == "/stats/users/limits";
-    let method_ok =
-        matches!(request.method, "GET" | "DELETE") || (request.method == "POST" && post_allowed);
-    if !method_ok {
-        let (code, reason, headers) = if known {
-            (405, "Method Not Allowed", "Allow: GET, DELETE\r\n")
-        } else {
-            (404, "Not Found", "")
-        };
-        return respond(&mut stream, deadline, code, reason, headers, b"").await;
     }
     let (inbound, user) = if request.method == "POST"
         && matches!(route, "/stats/users/reset" | "/stats/users/limits")

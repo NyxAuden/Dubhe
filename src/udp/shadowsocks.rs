@@ -413,12 +413,23 @@ impl Dispatcher {
         if length > self.ctx.limits.max_udp_payload {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP载荷过长"));
         }
+        // AEAD 2017 重放检验前置到路由/DNS 之前，防止重放包触发路由解析消耗。
+        if let Some(ref salt) = legacy_salt {
+            prepared.replay.admit(
+                Domain {
+                    inbound: prepared.inbound,
+                    identity: 0,
+                },
+                salt,
+                Window::Aead2017,
+            )?;
+        }
         // 选路：`udp_selected` 允许代理出站，`allowed` 只允许直连。
         // 2022（modern）分支支持代理；2017（legacy）分支保持原样
         // （回程需要关联自己的加密上下文，`Packet` 又是 `udp` 模块私有）。
         let selected = self.ctx.udp_selected(&self.tag, &target).await?;
         let proxied = selected.udp_proxied()?;
-        if let Some(salt) = legacy_salt {
+        if legacy_salt.is_some() {
             // 2017 不支持代理：链式部署下这一支 fail-closed，绝不静默直连。
             if proxied {
                 return Err(io::Error::new(
@@ -426,14 +437,6 @@ impl Dispatcher {
                     "Shadowsocks 2017 模式的 UDP 不支持上游代理出站",
                 ));
             }
-            prepared.replay.admit(
-                Domain {
-                    inbound: prepared.inbound,
-                    identity: 0,
-                },
-                &salt,
-                Window::Aead2017,
-            )?;
             if !self.legacy.contains_key(&packet.source) {
                 if !accepting {
                     return Err(io::ErrorKind::Interrupted.into());

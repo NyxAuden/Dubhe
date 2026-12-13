@@ -619,10 +619,25 @@ where
                         io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
                     })??;
                 let payload = rx_slab.split().freeze();
-                if let Some(sender) = streams.get(&id).map(|handle| handle.data.clone())
-                    && sender.send(payload).await.is_err()
-                {
-                    streams.remove(&id);
+                if let Some(sender) = streams.get(&id).map(|handle| handle.data.clone()) {
+                    tokio::select! {
+                        biased;
+                        _ = force.cancelled() => {
+                            tasks.abort_all();
+                            while tasks.join_next().await.is_some() {}
+                            return Ok(());
+                        }
+                        _ = user_token.cancelled() => {
+                            tasks.abort_all();
+                            while tasks.join_next().await.is_some() {}
+                            return Ok(());
+                        }
+                        sent = sender.send(payload) => {
+                            if sent.is_err() {
+                                streams.remove(&id);
+                            }
+                        }
+                    }
                 }
             }
             COMMAND_FIN => {
