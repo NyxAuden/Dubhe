@@ -194,21 +194,21 @@ async fn default_handshake_limits_recover_after_deadline() {
     };
     let started = Instant::now();
     let mut held = Vec::new();
-    for ip in 1..=8 {
-        for _ in 0..8 {
+    for ip in 1..=4 {
+        for _ in 0..32 {
             held.push(connect(ip).await);
         }
         if ip == 1 {
-            wait_stats(&server.stats, |s| s.connections == 8).await;
+            wait_stats(&server.stats, |s| s.connections == 32).await;
             closed(&mut connect(1).await).await;
             wait_stats(&server.stats, |s| s.rejected == 1).await;
         }
     }
-    wait_stats(&server.stats, |s| s.connections == 64).await;
+    wait_stats(&server.stats, |s| s.connections == 128).await;
     for _ in 0..16 {
-        closed(&mut connect(9).await).await;
+        closed(&mut connect(5).await).await;
     }
-    wait_stats(&server.stats, |s| s.rejected == 17 && s.connections == 64).await;
+    wait_stats(&server.stats, |s| s.rejected == 17 && s.connections == 128).await;
     assert!(started.elapsed() < Duration::from_secs(3));
     timeout(Duration::from_secs(11), async {
         for client in &mut held {

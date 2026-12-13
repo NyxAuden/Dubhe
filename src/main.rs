@@ -68,6 +68,8 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         max_name_len: u8,
     },
+    /// 生成一对 REALITY ML-DSA-65 后量子签名种子与客户端校验公钥（base64url 无填充）。
+    Mldsa65Keygen,
     Version,
 }
 
@@ -132,6 +134,16 @@ async fn execute(cli: Cli) -> Result<()> {
                     "config": kp.config_base64,
                     "config_pem": kp.config_pem,
                     "private_key": kp.private_key_base64,
+                }))?
+            );
+        }
+        Command::Mldsa65Keygen => {
+            let (seed, verify) = dubhe::tls::reality_mldsa::generate_mldsa65_keypair()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mldsa65_seed": seed,
+                    "mldsa65_verify": verify,
                 }))?
             );
         }

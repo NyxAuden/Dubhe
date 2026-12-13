@@ -1269,10 +1269,10 @@ pub struct PortRange {
 
 /// 单个源 IP 的默认握手槽上限。
 ///
-/// 取 `max_handshakes`(64) 的 1/8：单个 IP 仍可并发握手 8 条（足够正常客户端
-/// 的并发），而占不满全局闸门，其他 IP 始终有槽可用。
+/// 取 `max_handshakes`(128) 的 1/4：单个 NAT/家宽出口 IP 可并发握手 32 条
+/// （满足现代浏览器多标签与多线程测速突发建连），而仍占不满全局闸门。
 fn default_per_ip_handshakes() -> usize {
-    8
+    32
 }
 
 fn default_xhttp_buffer_bytes() -> usize {
@@ -1328,8 +1328,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_connections: 1024,
-            max_handshakes: 64,
-            per_ip_handshakes: 8,
+            max_handshakes: 128,
+            per_ip_handshakes: 32,
             max_grpc_streams: 256,
             max_grpc_streams_per_connection: 16,
             max_xhttp_sessions: 256,

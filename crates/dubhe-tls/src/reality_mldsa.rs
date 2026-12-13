@@ -28,8 +28,23 @@
 
 use aws_lc_rs::{
     constant_time, hmac,
-    signature::{ML_DSA_65, ParsedPublicKey},
+    rand::{SecureRandom as _, SystemRandom},
+    signature::{KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, ParsedPublicKey, PqdsaKeyPair},
 };
+
+/// 生成一对 REALITY ML-DSA-65 后量子认证密钥，返回 `(seed_b64url_nopad, verify_pubkey_b64url_nopad)`。
+pub fn generate_mldsa65_keypair() -> anyhow::Result<(String, String)> {
+    use base64::Engine as _;
+    let mut seed = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| anyhow::anyhow!("生成 ML-DSA-65 随机种子失败"))?;
+    let kp = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+        .map_err(|_| anyhow::anyhow!("派生 ML-DSA-65 密钥对失败"))?;
+    let seed_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed);
+    let verify_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.public_key());
+    Ok((seed_b64, verify_b64))
+}
 
 /// Ed25519 公钥原始字节长度。
 const ED25519_PUBLIC_KEY_LEN: usize = 32;

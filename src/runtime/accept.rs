@@ -168,23 +168,36 @@ pub(super) async fn accept_loop(
                             handler.handle(stream, conn),
                         ) => {
                             if let Err(error) = result {
-                                if !route_classified || !forward::is_route_rejection(&error) {
-                                    ctx.stats.reject();
-                                }
-                                let mut last = crate::sync::locked(&last_error_log);
-                                let now = std::time::Instant::now();
-                                let should_log = match *last {
-                                    Some(time) => now.duration_since(time) >= Duration::from_secs(1),
-                                    None => true,
-                                };
-                                if should_log {
-                                    tracing::warn!(
+                                let client_abort = matches!(
+                                    error.kind(),
+                                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                                );
+                                if client_abort {
+                                    tracing::debug!(
                                         event = "connection_closed",
                                         inbound = %tag,
                                         peer = %peer_ip,
                                         reason = ?error.kind()
                                     );
-                                    *last = Some(now);
+                                } else {
+                                    if !route_classified || !forward::is_route_rejection(&error) {
+                                        ctx.stats.reject();
+                                    }
+                                    let mut last = crate::sync::locked(&last_error_log);
+                                    let now = std::time::Instant::now();
+                                    let should_log = match *last {
+                                        Some(time) => now.duration_since(time) >= Duration::from_secs(1),
+                                        None => true,
+                                    };
+                                    if should_log {
+                                        tracing::warn!(
+                                            event = "connection_closed",
+                                            inbound = %tag,
+                                            peer = %peer_ip,
+                                            reason = ?error.kind()
+                                        );
+                                        *last = Some(now);
+                                    }
                                 }
                             }
                         }

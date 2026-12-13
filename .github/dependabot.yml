@@ -10,6 +10,9 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: ["patch"]
+    ignore:
+      # rcgen 精确锁定于 workspace 以兼容 Rust 1.91 MSRV 与 REALITY 自定义扩展布局
+      - dependency-name: "rcgen"
 
   # fuzz 包有独立 lock 与 workspace。
   - package-ecosystem: cargo

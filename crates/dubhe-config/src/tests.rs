@@ -152,7 +152,7 @@ fn valid_dual_inbounds_defaults_and_serialization() {
     assert!(config.route.rules.is_empty());
     let expected_limits = json!({
         "max_connections": 1024,
-        "max_handshakes": 64,
+        "max_handshakes": 128,
         "max_grpc_streams": 256,
         "max_grpc_streams_per_connection": 16,
         "max_replay_entries": 65536,
@@ -165,7 +165,7 @@ fn valid_dual_inbounds_defaults_and_serialization() {
         "max_udp_payload": 65507,
         "max_xhttp_sessions": 256,
         "xhttp_buffer_bytes": 8388608,
-        "per_ip_handshakes": 8,
+        "per_ip_handshakes": 32,
         "handshake_timeout_ms": 10000,
         "dial_timeout_ms": 10000,
         "dial_attempt_timeout_ms": 2000,
