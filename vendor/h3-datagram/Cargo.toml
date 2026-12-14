@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "h3-datagram"
-version = "0.0.2"
+version = "0.0.3"
 build = false
 autolib = false
 autobins = false
@@ -45,12 +45,8 @@ path = "src/lib.rs"
 version = "1.4"
 
 [dependencies.h3]
-version = "0.0.8"
+version = "0.0.9"
 features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"]
-
-[dependencies.pin-project-lite]
-version = "0.2"
-default-features = false
 
 [dependencies.tracing]
 version = "0.1.40"

@@ -18,7 +18,7 @@ hmac = "0.13.0"
 humantime = "2.4.0"
 libc = "0.2.191"
 percent-encoding = "2.3.2"
-quinn = { version = "0.11.11", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-aws-lc-rs"] }
+quinn = { version = "0.11.12", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }

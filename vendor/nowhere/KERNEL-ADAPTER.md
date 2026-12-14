@@ -5,11 +5,11 @@ AES-128-CTR）、UDP Socket Extension、认证和 Flow 状态机继续复用本�
 不通过启动独立内核实现。
 
 既有适配包含：
-- `Cargo.toml`：`quinn` 固定 `0.11.11`、`quinn-proto` 固定 `0.11.19`；TLS 加密后端使用
+- `Cargo.toml`：`quinn` 固定 `0.11.12`、`quinn-proto` 固定 `0.11.19`；TLS 加密后端使用
   `aws_lc_rs`（不引入 `ring`）；移除 `chrono` 依赖（`src/common/logger.rs` 使用零依赖
   UTC 时间戳）。
 - `src/portal/runtime/mod.rs`、`src/egress/runtime.rs`：新增 `run_with_stop(CancellationToken)`。
-- `src/vector/mod.rs` & `src/lib.rs`：公开 `VectorClient`、`VectorStream`、`VectorDatagram`。
+- `src/vector/mod.rs` & `src/lib.rs`：公开 `VectorClient`、`VectorStream`（QUIC 模式下联动监听 `quinn::Connection::closed()` 以便出站 QUIC 关闭时即时释放 TCP 流）、`VectorDatagram`。
   - `VectorClient::connect_udp(host, port)`：按上游 3.6 UDP Socket Extension 调用
     `udp_flow::open_udp` 并在每条数据报前后编码/解码目标地址头。
   - `VectorDatagram::send/recv/close`：薄封装上游 `UdpTunnelSender`/`UdpTunnelReceiver`；

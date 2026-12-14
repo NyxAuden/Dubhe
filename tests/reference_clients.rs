@@ -730,9 +730,9 @@ fn reference_client(name: &str) -> Result<ReferenceClient> {
 
 fn verify_reference_binary(client: &ReferenceClient) -> Result<()> {
     let pinned = match client.name.as_str() {
-        "mihomo" => "v1.19.33",
-        "sing-box" => "v1.14.4",
-        "xray" => "v26.10.31",
+        "mihomo" => "v1.19.35",
+        "sing-box" => "v1.14.9",
+        "xray" => "v26.11.9",
         _ => bail!("未知参考客户端"),
     };
     ensure!(client.version == pinned, "参考客户端版本不符合固定版本");

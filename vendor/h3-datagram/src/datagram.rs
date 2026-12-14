@@ -20,6 +20,8 @@ where
     B: Buf,
 {
     /// Creates a new datagram frame
+    // TODO: remove for MSRV >= 1.87 https://github.com/rust-lang/rust/issues/128101
+    #[allow(unknown_lints, clippy::manual_is_multiple_of)]
     pub fn new(stream_id: StreamId, payload: B) -> Self {
         assert!(
             stream_id.into_inner() % 4 == 0,
@@ -83,6 +85,25 @@ where
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::Datagram;
+    use bytes::{Buf, Bytes};
+    use h3::quic::StreamId;
+
+    #[test]
+    fn encode_preserves_quarter_stream_id() {
+        let stream_id = StreamId::try_from(4).unwrap();
+        let payload = Bytes::from_static(b"payload");
+
+        let mut encoded = Datagram::new(stream_id, payload.clone()).encode();
+        let decoded = Datagram::decode(encoded.copy_to_bytes(encoded.remaining())).unwrap();
+
+        assert_eq!(decoded.stream_id(), stream_id);
+        assert_eq!(decoded.into_payload(), payload);
+    }
+}
+
 #[derive(Debug)]
 pub struct EncodedDatagram<B: Buf> {
     /// Encoded datagram stream ID as Varint
@@ -106,7 +127,7 @@ where
 
     fn chunk(&self) -> &[u8] {
         if self.len - self.pos > 0 {
-            return &self.stream_id[self.pos..self.len];
+            &self.stream_id[self.pos..self.len]
         } else {
             self.payload.chunk()
         }

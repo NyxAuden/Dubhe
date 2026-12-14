@@ -919,3 +919,70 @@ async fn nw3_portal_morph_explicit_full_chacha() {
 
     server.shutdown().await;
 }
+
+/// 嵌入式 `VectorStream` 在底层 QUIC 连接关闭时应立即唤醒并结束挂起的 TCP 读，不无限阻塞。
+#[tokio::test]
+async fn nw3_vector_stream_releases_on_outbound_quic_close() {
+    let cert = Certificate::new();
+    let port = free_port();
+    let server = Running::start(json!({
+        "version": 2,
+        "inbounds": [{
+            "type": "nw3",
+            "tag": "nw3-quic-close",
+            "listen": format!("127.0.0.1:{port}"),
+            "key": KEY,
+            "morph": false,
+            "out": "direct",
+            "security": {
+                "type": "tls",
+                "certificate": cert.dir.path().join("cert.pem"),
+                "private_key": cert.dir.path().join("key.pem")
+            }
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"default": "direct"},
+        "limits": {"shutdown_timeout_ms": 500, "handshake_timeout_ms": 3000}
+    }))
+    .await;
+
+    // 建立一个接收连接后保持静默的 TCP 靶机，迫使 VectorStream 读方向处于 Pending 状态
+    let quiet_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quiet_addr = quiet_listener.local_addr().unwrap();
+    let quiet_task = tokio::spawn(async move {
+        let (_accepted, _) = quiet_listener.accept().await.unwrap();
+        sleep(Duration::from_secs(30)).await;
+    });
+
+    let url = format!(
+        "vector://{KEY}@127.0.0.1/udp:{port}?morph=0&sni=localhost&pin={}",
+        pin(&cert)
+    );
+    let client = nowhere::VectorClient::new(url.parse().unwrap(), nowhere::Logger).unwrap();
+    let mut stream = timeout(READY, async {
+        loop {
+            match client.connect_tcp("127.0.0.1", quiet_addr.port()).await {
+                Ok(stream) => break stream,
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("NW3 QUIC VectorStream 未就绪");
+
+    // 关闭 Portal（触发底层 QUIC 连接关闭），验证挂起中的读迅速返回而不是卡死
+    let shutdown = tokio::spawn(async move {
+        sleep(Duration::from_millis(120)).await;
+        server.shutdown().await;
+    });
+    let mut buf = [0u8; 64];
+    let res = timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("底层 QUIC 关闭后 VectorStream 读未及时唤醒");
+    assert!(
+        matches!(res, Ok(0) | Err(_)),
+        "底层 QUIC 关闭后应返回 EOF 或连接错误: {res:?}"
+    );
+    shutdown.await.unwrap();
+    quiet_task.abort();
+}

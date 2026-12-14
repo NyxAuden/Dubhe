@@ -253,7 +253,7 @@ impl VectorClient {
             .open_tcp(&target)
             .await
             .map_err(|error| anyhow::anyhow!("Vector TCP 打开失败: {error}"))?;
-        Ok(VectorStream { tunnel })
+        Ok(VectorStream::new(tunnel))
     }
 
     /// 使用上游 3.6 UDP Socket Extension 打开固定目标数据报会话，不改变 TLS/QUIC 线格式。
@@ -321,9 +321,58 @@ impl Drop for VectorClient {
     }
 }
 
+type QuicClosedFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = quinn::ConnectionError> + Send>>;
+
 /// Vector 的 TCP 隧道，实现 Tokio 字节流接口。
+///
+/// 底层使用 QUIC 时，同步监听 `quinn::Connection::closed()`：保留正常流级半关闭，
+/// 并在底层出站 QUIC 连接关闭时立即唤醒挂起中的读写以释放 TCP 流资源（对齐 Nowhere 3.6.2）。
 pub struct VectorStream {
     tunnel: TcpTunnel,
+    closed: Option<QuicClosedFuture>,
+    closed_error: Option<String>,
+}
+
+impl VectorStream {
+    fn new(tunnel: TcpTunnel) -> Self {
+        let closed = tunnel
+            .connection
+            .clone()
+            .map(|conn| Box::pin(async move { conn.closed().await }) as QuicClosedFuture);
+        Self {
+            tunnel,
+            closed,
+            closed_error: None,
+        }
+    }
+
+    fn poll_quic_closed(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Error> {
+        if let Some(msg) = &self.closed_error {
+            return std::task::Poll::Ready(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                msg.clone(),
+            ));
+        }
+        let Some(fut) = self.closed.as_mut() else {
+            return std::task::Poll::Pending;
+        };
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(err) => {
+                self.closed = None;
+                let msg = format!("NW3 outbound QUIC connection closed: {err}");
+                self.closed_error = Some(msg.clone());
+                std::task::Poll::Ready(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    msg,
+                ))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 
 impl tokio::io::AsyncRead for VectorStream {
@@ -332,7 +381,13 @@ impl tokio::io::AsyncRead for VectorStream {
         cx: &mut std::task::Context<'_>,
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.tunnel).poll_read(cx, buffer)
+        match std::pin::Pin::new(&mut self.tunnel).poll_read(cx, buffer) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => match self.poll_quic_closed(cx) {
+                std::task::Poll::Ready(err) => std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
     }
 }
 
@@ -342,20 +397,38 @@ impl tokio::io::AsyncWrite for VectorStream {
         cx: &mut std::task::Context<'_>,
         buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.tunnel).poll_write(cx, buffer)
+        match std::pin::Pin::new(&mut self.tunnel).poll_write(cx, buffer) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => match self.poll_quic_closed(cx) {
+                std::task::Poll::Ready(err) => std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.tunnel).poll_flush(cx)
+        match std::pin::Pin::new(&mut self.tunnel).poll_flush(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => match self.poll_quic_closed(cx) {
+                std::task::Poll::Ready(err) => std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.tunnel).poll_shutdown(cx)
+        match std::pin::Pin::new(&mut self.tunnel).poll_shutdown(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => match self.poll_quic_closed(cx) {
+                std::task::Poll::Ready(err) => std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
     }
 }

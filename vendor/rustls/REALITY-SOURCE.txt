@@ -1,8 +1,8 @@
-rustls 0.23.46 REALITY 加性补丁来源与验证说明
+rustls 0.23.49 REALITY 加性补丁来源与验证说明
 
 来源与许可
-- 精确官方发布归档：https://static.crates.io/crates/rustls/rustls-0.23.46.crate
-- 原始归档 SHA256：48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf
+- 精确官方发布归档：https://static.crates.io/crates/rustls/rustls-0.23.49.crate
+- 原始归档 SHA256：4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f
 - UPSTREAM.json 保存全部 119 个原始文件的 SHA256；发布归档原样保留，包括 Cargo.toml.orig、Cargo.lock、.cargo_vcs_info.json 和三个 LICENSE。
 - 上游许可 Apache-2.0 OR ISC OR MIT。本地新增实现使用同一许可；未复制任何 MPL/GPL REALITY 源码。协议要求来自本项目已批准 design D6/D7，密码实现仍为原 rustls/AWS-LC。
 - Cargo.toml.orig 和 vendor Cargo.lock 是官方发布历史文件，不用于当前生产解析；根 Cargo.toml/Cargo.lock 由主会话独占管理。未在 vendor 新建另一份 lock。
@@ -41,7 +41,7 @@ rustls 0.23.46 REALITY 加性补丁来源与验证说明
 - tests/reality.rs使用自持内存peer、rcgen RemoteKeyPair和ring Ed25519；客户端正常验证CertificateVerify/Finished。额外ring HKDF/AEAD/HMAC独立解密真实AWS-LC records、重建rawCH+rawSH+真实消息transcript验证Finished，检查全零padding及空app零明文/下一业务record/KeyUpdate。没有借项目生产auth/parser/certificate作独立测试端。
 - 模拟3309字节扩展只证明MLDSA尺寸可容纳/不足和回调时机；不是实际MLDSA签名互通，真实签名由主线单独验证。
 - stdout、执行元数据及历史见 evidence/，实际passed以对应日志为准，未执行官方/三平台/精确MSRV。evidence/与tests/reality.rs只记录服务端钩子构建/测试；客户端钩子的本机互测记录在根项目 tests/reality_outbound.rs（X25519与X25519MLKEM768 target、三协议WS、VLESS原生UDP），不能把旧vendor日志当作客户端钩子已跑。
-- python3 -I /项目/vendor/rustls/verify-source.py --archive ~/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/rustls-0.23.46.crate --empty-dir /新空目录
+- python3 -I /项目/vendor/rustls/verify-source.py --archive ~/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/rustls-0.23.49.crate --empty-dir /新空目录
   先核归档/逐文件摘要及常规文件，再应用upstream.patch，核PATCHED.json全部结果。脚本从项目可信路径执行，不从提取目录加载代码；新目录仅作复现，不用于构建。
 - 本批 `Config::new_allow_hrr`/最小HRR放行只做静态检查与本机 verify-source 复现，未在本批运行官方客户端互测或全量 vendor 测试。upstream.patch 的 SHA256 及补丁后逐文件 SHA256 以当前 PATCHED.json 为准。
 

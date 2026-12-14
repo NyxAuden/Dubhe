@@ -8,7 +8,7 @@ NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES
 
 复用时对 `vendor/nowhere` 做了最小本地适配（含 VectorClient TCP/UDP 公共 API），见该目录 `KERNEL-ADAPTER.md`；既有生命周期适配包括：
 
-- `Cargo.toml`：`quinn` 固定为 `0.11.11`、`quinn-proto` 固定为 `0.11.19`，TLS 后端统一使用 `aws_lc_rs`（不引入 `ring`）且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）。
+- `Cargo.toml`：`quinn` 固定为 `0.11.12`、`quinn-proto` 固定为 `0.11.19`，TLS 后端统一使用 `aws_lc_rs`（不引入 `ring`）且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）。
 - `src/portal/runtime/mod.rs`：新增 `Portal::run_with_stop(CancellationToken)`，允许由本内核的停止令牌驱动，不安装进程信号处理。原有 `run()` 行为不变。
 - `src/egress/runtime.rs`：新增 `Egress::run_with_stop(CancellationToken)`，与 Portal 相同的嵌入方式；原有 `run()` 行为不变。
 

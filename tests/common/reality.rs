@@ -358,6 +358,19 @@ impl PreparedClient {
         Ok(outer)
     }
 }
+#[derive(Debug)]
+struct FirstKeyShare;
+static FIRST_KEY_SHARE: FirstKeyShare = FirstKeyShare;
+impl rustls::client::KeyShareSelector for FirstKeyShare {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        rustls::client::KeyShareSelection::new().with(0)
+    }
+}
+
 fn construct(
     material: Arc<Material>,
     sid: [u8; 32],
@@ -366,6 +379,7 @@ fn construct(
     name: ServerName<'static>,
     verifier: Arc<RealityVerifier>,
 ) -> Result<(ClientConnection, Vec<u8>)> {
+    let offer_ordinary = material.offer_ordinary;
     CONSTRUCTION.with(|slot| {
         let mut slot = slot.borrow_mut();
         assert!(slot.is_none(), "构造上下文不能嵌套");
@@ -385,6 +399,9 @@ fn construct(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    if !offer_ordinary {
+        config.kx_selector = &FIRST_KEY_SHARE;
+    }
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     let mut tls = ClientConnection::new(Arc::new(config), name)?;

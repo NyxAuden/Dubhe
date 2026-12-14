@@ -28,12 +28,12 @@ ARTIFACTS = ROOT / ".test-artifacts"
 API = "https://api.github.com"
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_EXTRACTED = 512 * 1024 * 1024
-# Mihomo was resolved from /releases/latest on 2026-11-04, then pinned here.
+# Mihomo / sing-box / Xray pinned to latest stable releases on 2026-12-14.
 # 资源文件名按平台展开：`{platform}` 由 detect_platform() 给出。
 CLIENTS = (
-    ("mihomo", "MetaCubeX/mihomo", "v1.19.33", "mihomo-{platform}-v1.19.33.gz", "mihomo", "-v"),
-    ("sing-box", "SagerNet/sing-box", "v1.14.4", "sing-box-1.14.4-{platform}.tar.gz", "sing-box", "version"),
-    ("xray", "XTLS/Xray-core", "v26.10.31", "Xray-{xray_platform}.zip", "xray", "version"),
+    ("mihomo", "MetaCubeX/mihomo", "v1.19.35", "mihomo-{platform}-v1.19.35.gz", "mihomo", "-v"),
+    ("sing-box", "SagerNet/sing-box", "v1.14.9", "sing-box-1.14.9-{platform}.tar.gz", "sing-box", "version"),
+    ("xray", "XTLS/Xray-core", "v26.11.9", "Xray-{xray_platform}.zip", "xray", "version"),
 )
 
 # 上游对同一平台的命名不一致：sing-box 用 linux-amd64，Xray 用 linux-64。
@@ -331,7 +331,7 @@ def main():
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "platform": platform_label, "run_directory": str(run_dir),
         "execution_scope": "version commands only; no proxy listener, service installation, or system proxy changes",
-        "mihomo_selection": "v1.19.33 was latest stable on 2026-11-04; pinned for this run",
+        "mihomo_selection": "v1.19.35 was latest stable on 2026-12-14; pinned for this run",
         "clients": [],
     }
     for spec in CLIENTS:

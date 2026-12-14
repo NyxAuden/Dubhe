@@ -26,7 +26,7 @@ seen = set()
 with tarfile.open(archive) as source:
     for member in source.getmembers():
         parts = pathlib.PurePosixPath(member.name).parts
-        if not (member.isfile() or member.isdir()) or not parts or parts[0] != "rustls-0.23.46" or ".." in parts:
+        if not (member.isfile() or member.isdir()) or not parts or parts[0] != "rustls-0.23.49" or ".." in parts:
             raise RuntimeError("归档存在非常规文件或越界路径")
         relative = pathlib.Path(*parts[1:])
         path = destination / relative

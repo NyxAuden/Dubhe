@@ -75,15 +75,13 @@ impl Client {
             .unwrap();
         let authority = target.to_string();
         let authorization = format!("Basic {}", STANDARD.encode(credentials));
-        let mut fields = vec![
-            (":method", "CONNECT"),
-            (":authority", authority.as_str()),
-            ("proxy-authorization", authorization.as_str()),
-        ];
+        let mut fields = vec![(":method", "CONNECT"), (":authority", authority.as_str())];
+        fields.extend(extra.iter().copied().filter(|(k, _)| k.starts_with(':')));
+        fields.push(("proxy-authorization", authorization.as_str()));
         if padding {
             fields.push(("padding", "test-padding"));
         }
-        fields.extend_from_slice(extra);
+        fields.extend(extra.iter().copied().filter(|(k, _)| !k.starts_with(':')));
         let (mut h3, mut requests) = h3::client::builder()
             .build::<_, _, Bytes>(Quic::new(connection.clone(), &fields))
             .await

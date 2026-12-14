@@ -1,12 +1,6 @@
 //! HTTP/3 client and server
 #![deny(missing_docs, clippy::self_named_module_files)]
-#![allow(
-    clippy::derive_partial_eq_without_eq,
-    unused_imports,
-    unused_variables,
-    dead_code,
-    mismatched_lifetime_syntaxes
-)]
+#![allow(clippy::derive_partial_eq_without_eq)]
 
 pub mod client;
 
@@ -38,6 +32,9 @@ pub mod frame;
 #[allow(missing_docs)]
 pub mod proto;
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
+#[allow(dead_code, missing_docs)]
+pub mod qpack;
+#[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
 #[allow(missing_docs)]
 pub mod stream;
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
@@ -51,12 +48,13 @@ mod frame;
 #[cfg(not(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"))]
 mod proto;
 #[cfg(not(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"))]
+#[allow(dead_code)]
+mod qpack;
+#[cfg(not(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"))]
 mod stream;
 #[cfg(not(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"))]
 mod webtransport;
 
-#[allow(dead_code)]
-mod qpack;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

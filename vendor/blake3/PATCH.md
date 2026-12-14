@@ -1,6 +1,6 @@
-# 本地补丁：blake3 1.8.7
+# 本地补丁：blake3 1.8.9
 
-基线：crates.io `blake3 1.8.7`（2026-08-20 发布，Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR CC0-1.0）。
+基线：crates.io `blake3 1.8.9`（Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR CC0-1.0）。
 仅保留构建所需内容（移除了 `.github/`、`benches/`、`tools/`、`media/`、`Cargo.lock`），源码与许可文件未改动。
 
 ## 修改内容

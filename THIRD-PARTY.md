@@ -4,13 +4,13 @@
 
 | 目录 | 组件 | 版本/基线 | 许可 | 本地修改 |
 |---|---|---|---|---|
-| `vendor/rustls` | rustls | 固定 `=0.23.46` | Apache-2.0 OR ISC OR MIT | 固定且含已记录的 REALITY/SID 最小补丁、默认关闭的客户端 HRR SID 放行，以及官方 Xray 互通所需的 Ed25519 CertificateVerify/目标 record 自然长度修正（见 `vendor/rustls/PATCHED.json` 与 `REALITY-SOURCE.txt`）；进一步修改需独立门禁 |
+| `vendor/rustls` | rustls | 固定 `=0.23.49` | Apache-2.0 OR ISC OR MIT | 固定且含已记录的 REALITY/SID 加性补丁（含 `KeyShares::reality_key_share` 适配 0.23.49 `PostQuantumAndClassical`）、RFC 9849 服务端 TLS ECH（多密钥平滑轮换/热切换）与 Linux kTLS 接点（见 `vendor/rustls/PATCHED.json` 与 `REALITY-SOURCE.txt`） |
 | `vendor/shadowsocks` | shadowsocks-rust 协议层 | 固定 `=1.25.0` | MIT | 见 `vendor/shadowsocks/PATCH.md`、`UPSTREAM.json` |
-| `vendor/h3` | h3 | 标签 `h3-v0.0.8`，提交 `22c1aa3f44d1463cd7644c8f654fffc9a6da305c` | MIT | 未修改；仅作为依赖编译 |
-| `vendor/h3-quinn` | h3-quinn | 标签 `h3-quinn-v0.0.10`，提交 `2dc3412bdf6083451920d5bfd7a9484d054c1859` | MIT | 未修改；仅作为依赖编译 |
-| `vendor/h3-datagram` | h3-datagram | 0.0.2（`vendor/h3-datagram`） | MIT | 含 Quarter Stream ID 一行修复，见 `vendor/h3-datagram/PATCH.md`；作为 h3-quinn datagram 依赖保留 |
-| `vendor/nowhere` | Nowhere | 3.6.2 | **GPL-3.0-only** | `Cargo.toml` 固定 `quinn = 0.11.11`、`quinn-proto = 0.11.19`、TLS 后端统一 `aws_lc_rs` 且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）；`src/portal/runtime/mod.rs` 新增 `Portal::run_with_stop` / `run_inner`；`src/egress/runtime.rs` 新增 `Egress::run_with_stop` / `run_inner`；`src/vector/mod.rs` 公开嵌入式 `VectorClient` / `VectorStream` / `VectorDatagram`（见 `vendor/nowhere/KERNEL-ADAPTER.md`） |
-| `vendor/blake3` | blake3 | 固定 `1.8.7` | Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR CC0-1.0 | `src/hazmat.rs` 新增任意字节 derive-key 上下文入口（见 `vendor/blake3/PATCH.md`） |
+| `vendor/h3` | h3 | `0.0.9` | MIT | 仅暴露 `RequestStream::quic_stream()` / `BufRecvStream::quic_stream()` 供 XHTTP H3 观察底层取消 |
+| `vendor/h3-quinn` | h3-quinn | `0.0.12` | MIT | 仅暴露 `BidiStream::stopped()` / `SendStream::stopped()`（见 `vendor/h3-quinn/PATCH.md`） |
+| `vendor/h3-datagram` | h3-datagram | `0.0.3` | MIT | 上游已正式吸收 Quarter Stream ID 修复，无本地修改（见 `vendor/h3-datagram/PATCH.md`） |
+| `vendor/nowhere` | Nowhere | 3.6.2 | **GPL-3.0-only** | `Cargo.toml` 固定 `quinn = 0.11.12`、`quinn-proto = 0.11.19`、TLS 后端统一 `aws_lc_rs` 且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）；`src/portal/runtime/mod.rs` 新增 `Portal::run_with_stop` / `run_inner`；`src/egress/runtime.rs` 新增 `Egress::run_with_stop` / `run_inner`；`src/vector/mod.rs` 公开嵌入式 `VectorClient` / `VectorStream`（含 QUIC 断链唤醒） / `VectorDatagram`（见 `vendor/nowhere/KERNEL-ADAPTER.md`） |
+| `vendor/blake3` | blake3 | 固定 `1.8.9` | Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR CC0-1.0 | `src/hazmat.rs` 新增任意字节 derive-key 上下文入口（见 `vendor/blake3/PATCH.md`） |
 
 来源与版本核对记录：
 

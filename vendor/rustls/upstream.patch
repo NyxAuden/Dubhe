@@ -1,6 +1,8 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 5c5ab1e..1f51be0 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -81,6 +81,8 @@
+@@ -81,6 +81,8 @@ fips = [
  ]
  logging = ["log"]
  prefer-post-quantum = ["aws_lc_rs"]
@@ -9,23 +11,17 @@
  read_buf = [
      "rustversion",
      "std",
-@@ -195,7 +197,7 @@
- version = "0.4.4"
- 
- [dev-dependencies.rcgen]
--version = "0.14"
-+version = "0.13"
- features = [
-     "pem",
-     "aws_lc_rs",
+diff --git a-clean-copy/REALITY-SOURCE.txt b/REALITY-SOURCE.txt
+new file mode 100644
+index 0000000..28229eb
 --- /dev/null
 +++ b/REALITY-SOURCE.txt
 @@ -0,0 +1,54 @@
-+rustls 0.23.46 REALITY 加性补丁来源与验证说明
++rustls 0.23.49 REALITY 加性补丁来源与验证说明
 +
 +来源与许可
-+- 精确官方发布归档：https://static.crates.io/crates/rustls/rustls-0.23.46.crate
-+- 原始归档 SHA256：48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf
++- 精确官方发布归档：https://static.crates.io/crates/rustls/rustls-0.23.49.crate
++- 原始归档 SHA256：4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f
 +- UPSTREAM.json 保存全部 119 个原始文件的 SHA256；发布归档原样保留，包括 Cargo.toml.orig、Cargo.lock、.cargo_vcs_info.json 和三个 LICENSE。
 +- 上游许可 Apache-2.0 OR ISC OR MIT。本地新增实现使用同一许可；未复制任何 MPL/GPL REALITY 源码。协议要求来自本项目已批准 design D6/D7，密码实现仍为原 rustls/AWS-LC。
 +- Cargo.toml.orig 和 vendor Cargo.lock 是官方发布历史文件，不用于当前生产解析；根 Cargo.toml/Cargo.lock 由主会话独占管理。未在 vendor 新建另一份 lock。
@@ -64,7 +60,7 @@
 +- tests/reality.rs使用自持内存peer、rcgen RemoteKeyPair和ring Ed25519；客户端正常验证CertificateVerify/Finished。额外ring HKDF/AEAD/HMAC独立解密真实AWS-LC records、重建rawCH+rawSH+真实消息transcript验证Finished，检查全零padding及空app零明文/下一业务record/KeyUpdate。没有借项目生产auth/parser/certificate作独立测试端。
 +- 模拟3309字节扩展只证明MLDSA尺寸可容纳/不足和回调时机；不是实际MLDSA签名互通，真实签名由主线单独验证。
 +- stdout、执行元数据及历史见 evidence/，实际passed以对应日志为准，未执行官方/三平台/精确MSRV。evidence/与tests/reality.rs只记录服务端钩子构建/测试；客户端钩子的本机互测记录在根项目 tests/reality_outbound.rs（X25519与X25519MLKEM768 target、三协议WS、VLESS原生UDP），不能把旧vendor日志当作客户端钩子已跑。
-+- python3 -I /项目/vendor/rustls/verify-source.py --archive ~/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/rustls-0.23.46.crate --empty-dir /新空目录
++- python3 -I /项目/vendor/rustls/verify-source.py --archive ~/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/rustls-0.23.49.crate --empty-dir /新空目录
 +  先核归档/逐文件摘要及常规文件，再应用upstream.patch，核PATCHED.json全部结果。脚本从项目可信路径执行，不从提取目录加载代码；新目录仅作复现，不用于构建。
 +- 本批 `Config::new_allow_hrr`/最小HRR放行只做静态检查与本机 verify-source 复现，未在本批运行官方客户端互测或全量 vendor 测试。upstream.patch 的 SHA256 及补丁后逐文件 SHA256 以当前 PATCHED.json 为准。
 +
@@ -75,6 +71,9 @@
 +- 首批夹具缺少rcgen关闭crypto时必填serial_number，5失败；加serial后剩3失败为测试未循环读尽长flight（非协议修改），修正后6通过。
 +- 新增负向测试把suite高字节修改成同值造成1失败，改为真实非法值后12通过；没有降低生产验证。
 +- 初次rustfmt默认风格导致上游无关换行差异，调整为style_edition2024/chain_width40匹配上游后仅保留最小相关差异。
+diff --git a-clean-copy/evidence/check.log b/evidence/check.log
+new file mode 100644
+index 0000000..a7bd17a
 --- /dev/null
 +++ b/evidence/check.log
 @@ -0,0 +1,4 @@
@@ -82,11 +81,17 @@
 +    Blocking waiting for file lock on build directory
 +   Compiling rustls v0.23.46 ($PROJECT_ROOT/vendor/rustls)
 +    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.95s
+diff --git a-clean-copy/evidence/clippy.log b/evidence/clippy.log
+new file mode 100644
+index 0000000..4ec453c
 --- /dev/null
 +++ b/evidence/clippy.log
 @@ -0,0 +1,2 @@
 +   Compiling rustls v0.23.46 ($PROJECT_ROOT/vendor/rustls)
 +    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.67s
+diff --git a-clean-copy/evidence/execution.json b/evidence/execution.json
+new file mode 100644
+index 0000000..595e252
 --- /dev/null
 +++ b/evidence/execution.json
 @@ -0,0 +1,46 @@
@@ -136,6 +141,9 @@
 +  "recorded_at": "2026-11-05T07:11:18.150508+00:00",
 +  "root_lock_sha256": "a6f70121acafa096472034013e9572754f8ad2d5adbd8a638a1f0507a3a4b2cd"
 +}
+diff --git a-clean-copy/evidence/tests.log b/evidence/tests.log
+new file mode 100644
+index 0000000..9419142
 --- /dev/null
 +++ b/evidence/tests.log
 @@ -0,0 +1,19 @@
@@ -158,6 +166,9 @@
 +
 +test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 +
+diff --git a-clean-copy/run-tests.py b/run-tests.py
+new file mode 100644
+index 0000000..a6c07b7
 --- /dev/null
 +++ b/run-tests.py
 @@ -0,0 +1,43 @@
@@ -204,9 +215,11 @@
 +    command += ["--extern", f"{name}={all_libs[name]}"]
 +command += ["--extern", f"pki_types={all_libs['rustls_pki_types']}", "--extern", f"webpki={all_libs['webpki']}"]
 +subprocess.run(command, cwd=root, check=True)
+diff --git a/src/client/builder.rs b/src/client/builder.rs
+index 0e5800f..07d79d8 100644
 --- a/src/client/builder.rs
 +++ b/src/client/builder.rs
-@@ -186,6 +186,8 @@
+@@ -187,6 +187,8 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
              cert_decompressors: compress::default_cert_decompressors().to_vec(),
              ech_mode: self.state.client_ech_mode,
              send_ticket_request: None,
@@ -215,9 +228,11 @@
          }
      }
  }
+diff --git a/src/client/client_conn.rs b/src/client/client_conn.rs
+index eef7fe5..ecd0db4 100644
 --- a/src/client/client_conn.rs
 +++ b/src/client/client_conn.rs
-@@ -294,6 +294,10 @@
+@@ -298,6 +298,10 @@ pub struct ClientConfig {
      ///
      /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
      pub send_ticket_request: Option<TicketRequest>,
@@ -228,9 +243,11 @@
  }
  
  /// Desired session ticket counts for the RFC 9149 `ticket_request` extension.
+diff --git a/src/client/hs.rs b/src/client/hs.rs
+index 5f2b4df..c6799f0 100644
 --- a/src/client/hs.rs
 +++ b/src/client/hs.rs
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,7 @@ use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
  use crate::hash_hs::HandshakeHashBuffer;
  use crate::log::{debug, trace};
  use crate::msgs::base::Payload;
@@ -238,7 +255,7 @@
  use crate::msgs::enums::{Compression, ExtensionType};
  use crate::msgs::handshake::{
      CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-@@ -402,6 +403,36 @@
+@@ -375,6 +376,37 @@ fn emit_client_hello_for_retry(
          extensions: exts,
      };
  
@@ -258,8 +275,9 @@
 +        // carry the session ID sent in the first ClientHello. Never rebuild or
 +        // zero it here: HRR requires the same legacy session ID.
 +        if retryreq.is_none() {
-+            let key_share = key_share
-+                .as_deref()
++            let key_share = key_shares
++                .as_ref()
++                .and_then(|ks| ks.reality_key_share())
 +                .ok_or_else(|| Error::General("REALITY client requires a key share".into()))?;
 +            chp_payload.session_id = SessionId::from_bytes([0u8; 32]);
 +            let zero_hello =
@@ -275,7 +293,7 @@
      let ech_grease_ext = config
          .ech_mode
          .as_ref()
-@@ -690,6 +721,12 @@
+@@ -663,6 +695,12 @@ impl State<ClientConnectionData> for ExpectServerHello {
      {
          let server_hello =
              require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
@@ -288,9 +306,12 @@
          trace!("We got ServerHello {server_hello:#?}");
  
          use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
+diff --git a-clean-copy/src/client/reality.rs b/src/client/reality.rs
+new file mode 100644
+index 0000000..962f60a
 --- /dev/null
 +++ b/src/client/reality.rs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,85 @@
 +//! Additive REALITY client hook.
 +//!
 +//! This module only lets the caller replace the ClientHello legacy session ID
@@ -310,6 +331,7 @@
 +/// four-byte handshake header) encoded with a zero-filled 32-byte session ID.
 +/// `key_share` is the exact active key exchange used in that ClientHello.
 +pub trait BuildsSessionId: Debug + Send + Sync {
++    /// Builds the 32-byte REALITY session ID for a ClientHello.
 +    fn build(
 +        &self,
 +        random: [u8; 32],
@@ -333,6 +355,7 @@
 +}
 +
 +impl Config {
++    /// Creates a new REALITY client session-ID config with HRR disabled.
 +    pub fn new(builder: Arc<dyn BuildsSessionId>) -> Self {
 +        Self {
 +            builder,
@@ -369,14 +392,34 @@
 +    }
 +}
 +
-+impl fmt::Debug for Config {
++impl Debug for Config {
 +    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 +        f.write_str("reality::client::Config([REDACTED])")
 +    }
 +}
+diff --git a/src/client/tls13.rs b/src/client/tls13.rs
+index 44d9744..51fa9f6 100644
+--- a/src/client/tls13.rs
++++ b/src/client/tls13.rs
+@@ -317,6 +317,13 @@ impl KeyShares {
+         }]))
+     }
+ 
++    #[cfg(feature = "reality")]
++    pub(super) fn reality_key_share(&self) -> Option<&dyn ActiveKeyExchange> {
++        self.0
++            .first()
++            .map(|share| share.kx.as_ref())
++    }
++
+     /// Returns the key share entries, in the order of `supported`.
+     ///
+     /// RFC 8446 section 4.2.8 requires this to match the order of `supported_groups`.
+diff --git a/src/common_state.rs b/src/common_state.rs
+index 304c6f5..6300e46 100644
 --- a/src/common_state.rs
 +++ b/src/common_state.rs
-@@ -61,6 +61,10 @@
+@@ -64,6 +64,10 @@ pub struct CommonState {
      pub(crate) refresh_traffic_keys_pending: bool,
      pub(crate) fips: bool,
      pub(crate) tls13_tickets_received: u32,
@@ -387,7 +430,7 @@
  }
  
  impl CommonState {
-@@ -94,6 +98,8 @@
+@@ -98,6 +102,8 @@ impl CommonState {
              refresh_traffic_keys_pending: false,
              fips: false,
              tls13_tickets_received: 0,
@@ -396,7 +439,7 @@
          }
      }
  
-@@ -517,6 +523,10 @@
+@@ -533,6 +539,10 @@ impl CommonState {
  
      /// Send a raw TLS message, fragmenting it if needed.
      pub(crate) fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) {
@@ -407,7 +450,7 @@
          {
              if let Protocol::Quic = self.protocol {
                  if let MessagePayload::Alert(alert) = m.payload {
-@@ -635,6 +645,10 @@
+@@ -651,6 +661,10 @@ impl CommonState {
          desc: AlertDescription,
          err: impl Into<Error>,
      ) -> Error {
@@ -418,7 +461,7 @@
          debug_assert!(!self.sent_fatal_alert);
          let m = Message::build_alert(AlertLevel::Fatal, desc);
          self.send_msg(m, self.record_layer.is_encrypting());
-@@ -1114,6 +1128,11 @@
+@@ -1130,6 +1144,11 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
              .add(&self.body[start_len..]);
      }
  
@@ -430,13 +473,14 @@
      pub(crate) fn finish(self, common: &mut CommonState) {
          common.send_msg(
              Message {
+diff --git a/src/crypto/aws_lc_rs/tls13.rs b/src/crypto/aws_lc_rs/tls13.rs
+index dbc9d91..bef9b74 100644
 --- a/src/crypto/aws_lc_rs/tls13.rs
 +++ b/src/crypto/aws_lc_rs/tls13.rs
-@@ -254,6 +254,51 @@
- 
+@@ -255,6 +255,51 @@ impl MessageEncrypter for AeadMessageEncrypter {
      fn encrypted_payload_len(&self, payload_len: usize) -> usize {
          payload_len + 1 + self.enc_key.algorithm().tag_len()
-+    }
+     }
 +
 +    #[cfg(feature = "reality")]
 +    fn reality_encrypted_payload_len(
@@ -481,10 +525,11 @@
 +            ProtocolVersion::TLSv1_2,
 +            payload,
 +        ))
-     }
++    }
  }
  
-@@ -314,6 +359,51 @@
+ impl MessageDecrypter for AeadMessageDecrypter {
+@@ -314,6 +359,51 @@ impl MessageEncrypter for GcmMessageEncrypter {
      fn encrypted_payload_len(&self, payload_len: usize) -> usize {
          payload_len + 1 + self.enc_key.algorithm().tag_len()
      }
@@ -536,9 +581,11 @@
  }
  
  struct GcmMessageDecrypter {
+diff --git a/src/crypto/cipher.rs b/src/crypto/cipher.rs
+index b5a6046..226b1d3 100644
 --- a/src/crypto/cipher.rs
 +++ b/src/crypto/cipher.rs
-@@ -157,6 +157,29 @@
+@@ -157,6 +157,29 @@ pub trait MessageEncrypter: Send + Sync {
      /// Return the length of the ciphertext that results from encrypting plaintext of
      /// length `payload_len`
      fn encrypted_payload_len(&self, payload_len: usize) -> usize;
@@ -568,9 +615,11 @@
  }
  
  impl dyn MessageEncrypter {
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index e26f50b..ec8d4d0 100644
 --- a/src/crypto/mod.rs
 +++ b/src/crypto/mod.rs
-@@ -471,6 +471,19 @@
+@@ -497,6 +497,20 @@ pub trait ActiveKeyExchange: Send + Sync {
      /// from a `&[u8]`.
      ///
      /// This consumes and so terminates the [`ActiveKeyExchange`].
@@ -587,12 +636,15 @@
 +        None
 +    }
 +
++    /// Completes the key exchange using rules for `tls_version`.
      fn complete_for_tls_version(
          self: Box<Self>,
          peer_pub_key: &[u8],
+diff --git a/src/lib.rs b/src/lib.rs
+index 081470b..4f76bdd 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -586,6 +586,9 @@
+@@ -584,6 +584,9 @@ pub mod client {
      mod ech;
      pub(super) mod handy;
      mod hs;
@@ -602,7 +654,12 @@
      #[cfg(test)]
      mod test;
      #[cfg(feature = "tls12")]
-@@ -629,6 +632,9 @@
+@@ -625,9 +628,14 @@ pub use client::ClientConnection;
+ pub mod server {
+     pub(crate) mod builder;
+     mod common;
++    /// RFC 9849 Server-side Encrypted Client Hello (ECH) support.
++    pub mod ech;
      pub(crate) mod handy;
      mod hs;
      mod server_conn;
@@ -612,27 +669,29 @@
      #[cfg(test)]
      mod test;
      #[cfg(feature = "tls12")]
+diff --git a/src/msgs/handshake.rs b/src/msgs/handshake.rs
+index 63b836a..086b918 100644
 --- a/src/msgs/handshake.rs
 +++ b/src/msgs/handshake.rs
-@@ -178,6 +178,10 @@
-             data: [0u8; 32],
-             len: 0,
+@@ -180,6 +180,10 @@ impl SessionId {
          }
-+    }
-+
-+    pub(crate) fn from_bytes(data: [u8; 32]) -> Self {
-+        Self { data, len: 32 }
      }
  
-     #[cfg(feature = "tls12")]
---- a/src/record_layer.rs
-+++ b/src/record_layer.rs
-@@ -115,6 +115,46 @@
-         self.message_encrypter
-             .encrypt(plain, seq)
-             .unwrap()
++    pub(crate) fn from_bytes(data: [u8; 32]) -> Self {
++        Self { data, len: 32 }
 +    }
 +
+     #[cfg(feature = "tls12")]
+     pub(crate) fn is_empty(&self) -> bool {
+         self.len == 0
+diff --git a/src/record_layer.rs b/src/record_layer.rs
+index 0106daf..948c6ba 100644
+--- a/src/record_layer.rs
++++ b/src/record_layer.rs
+@@ -117,6 +117,46 @@ impl RecordLayer {
+             .unwrap()
+     }
+ 
 +    #[cfg(feature = "reality")]
 +    pub(crate) fn check_reality_padding(
 +        &self,
@@ -671,23 +730,850 @@
 +            return Err(Error::EncryptError);
 +        }
 +        Ok(encrypted)
-     }
- 
++    }
++
      /// Prepare to use the given `MessageEncrypter` for future message encryption.
+     /// It is not used until you call `start_encrypting`.
+     pub(crate) fn prepare_message_encrypter(
+diff --git a/src/server/builder.rs b/src/server/builder.rs
+index 22b30ab..4f4da9e 100644
 --- a/src/server/builder.rs
 +++ b/src/server/builder.rs
-@@ -104,6 +104,8 @@
+@@ -104,6 +104,9 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
          let require_ems = self.provider.fips();
  
          ServerConfig {
 +            #[cfg(feature = "reality")]
 +            reality: None,
++            ech: None,
              provider: self.provider,
              verifier: self.state.verifier,
              cert_resolver,
+diff --git a-clean-copy/src/server/ech.rs b/src/server/ech.rs
+new file mode 100644
+index 0000000..43cfb12
+--- /dev/null
++++ b/src/server/ech.rs
+@@ -0,0 +1,779 @@
++//! RFC 9849 Server-side Encrypted Client Hello (ECH) support.
++
++use alloc::boxed::Box;
++use alloc::sync::Arc;
++use alloc::vec;
++use alloc::vec::Vec;
++use core::fmt;
++
++use pki_types::{DnsName, EchConfigListBytes};
++
++use crate::crypto::hpke::{EncapsulatedSecret, Hpke, HpkeOpener, HpkePrivateKey, HpkeSuite};
++use crate::enums::{AlertDescription, HandshakeType, ProtocolVersion};
++use crate::error::{EncryptedClientHelloError, Error, PeerMisbehaved};
++use crate::log::{debug, trace};
++use crate::msgs::base::{Payload, PayloadU16};
++use crate::msgs::codec::{Codec, Reader};
++use crate::msgs::enums::{ExtensionType, HpkeAead, HpkeKdf};
++use crate::msgs::handshake::{
++    ClientHelloPayload, EchConfigContents, EchConfigPayload, EncryptedClientHello,
++    HandshakeMessagePayload, HandshakePayload, HpkeKeyConfig, HpkeSymmetricCipherSuite, Random,
++};
++use crate::msgs::message::{Message, MessagePayload};
++
++use super::hs::ServerContext;
++
++const ECH_EXTENSION_TYPE: u16 = 0xfe0d;
++const ECH_OUTER_EXTENSIONS_TYPE: u16 = 0xfd00;
++
++/// Single server-side ECH key entry (one `ECHConfig` + matching HPKE private key).
++pub struct ServerEchKey {
++    config: EchConfigPayload,
++    config_id: u8,
++    hpke_info: Vec<u8>,
++    private_key: HpkePrivateKey,
++    suites: Vec<&'static dyn Hpke>,
++}
++
++impl fmt::Debug for ServerEchKey {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("ServerEchKey")
++            .field("config_id", &self.config_id)
++            .field("suites", &self.suites.len())
++            .finish()
++    }
++}
++
++impl ServerEchKey {
++    /// Construct a [`ServerEchKey`] from a serialized `ECHConfigList` (containing one
++    /// supported v18 `ECHConfig`) and its matching raw HPKE KEM private key.
++    ///
++    /// Performs an HPKE self-test at construction time to verify that `private_key`
++    /// matches the `public_key` embedded in the `ECHConfig`.
++    pub fn new(
++        ech_config_list: EchConfigListBytes<'_>,
++        private_key: HpkePrivateKey,
++        hpke_suites: &[&'static dyn Hpke],
++    ) -> Result<Self, Error> {
++        let configs = Vec::<EchConfigPayload>::read(&mut Reader::init(&ech_config_list)).map_err(
++            |_| Error::InvalidEncryptedClientHello(EncryptedClientHelloError::InvalidConfigList),
++        )?;
++
++        let mut selected: Option<(EchConfigPayload, &EchConfigContents)> = None;
++        for cfg in &configs {
++            if let EchConfigPayload::V18(contents) = cfg {
++                if contents.has_unknown_mandatory_extension() || contents.has_duplicate_extension()
++                {
++                    continue;
++                }
++                selected = Some((cfg.clone(), contents));
++                break;
++            }
++        }
++        let (config, contents) = selected
++            .ok_or(Error::InvalidEncryptedClientHello(EncryptedClientHelloError::NoCompatibleConfig))?;
++
++        let key_config = &contents.key_config;
++        let mut suites = Vec::new();
++        for sym in &key_config.symmetric_cipher_suites {
++            if sym.aead_id.tag_len().is_none() {
++                continue;
++            }
++            let want = HpkeSuite {
++                kem: key_config.kem_id,
++                sym: *sym,
++            };
++            if let Some(&hpke) = hpke_suites.iter().find(|h| h.suite() == want) {
++                if !suites.iter().any(|existing: &&dyn Hpke| existing.suite() == want) {
++                    suites.push(hpke);
++                }
++            }
++        }
++        if suites.is_empty() {
++            return Err(EncryptedClientHelloError::NoCompatibleConfig.into());
++        }
++
++        let mut hpke_info = Vec::with_capacity(128);
++        hpke_info.extend_from_slice(b"tls ech\0");
++        config.encode(&mut hpke_info);
++
++        // Self-test that `private_key` matches `key_config.public_key`.
++        let probe_suite = suites[0];
++        let pub_key = crate::crypto::hpke::HpkePublicKey(key_config.public_key.0.clone());
++        let (enc, ct) = probe_suite.seal(&hpke_info, b"ech-key-check", b"ok", &pub_key)?;
++        let pt = probe_suite
++            .open(&enc, &hpke_info, b"ech-key-check", &ct, &private_key)
++            .map_err(|_| {
++                Error::General("ECH private key does not match ECHConfig public key".into())
++            })?;
++        if pt != b"ok" {
++            return Err(Error::General(
++                "ECH private key self-test failed".into(),
++            ));
++        }
++
++        Ok(Self {
++            config_id: key_config.config_id,
++            config,
++            hpke_info,
++            private_key,
++            suites,
++        })
++    }
++
++    fn find_suite(&self, sym: HpkeSymmetricCipherSuite) -> Option<&'static dyn Hpke> {
++        self.suites
++            .iter()
++            .copied()
++            .find(|hpke| hpke.suite().sym == sym)
++    }
++}
++
++#[derive(Debug)]
++struct ServerEchKeySet {
++    keys: Vec<ServerEchKey>,
++    retry_configs: Vec<EchConfigPayload>,
++}
++
++/// Server-side ECH configuration supporting one or more active ECH keys and
++/// zero-downtime in-memory key rotation.
++pub struct ServerEchConfig {
++    #[cfg(feature = "std")]
++    inner: std::sync::RwLock<Arc<ServerEchKeySet>>,
++    #[cfg(not(feature = "std"))]
++    inner: Arc<ServerEchKeySet>,
++}
++
++impl fmt::Debug for ServerEchConfig {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let set = self.snapshot();
++        f.debug_struct("ServerEchConfig")
++            .field("keys", &set.keys)
++            .field("retry_configs", &set.retry_configs.len())
++            .finish()
++    }
++}
++
++impl ServerEchConfig {
++    fn from_set(set: ServerEchKeySet) -> Self {
++        let arc = Arc::new(set);
++        Self {
++            #[cfg(feature = "std")]
++            inner: std::sync::RwLock::new(arc),
++            #[cfg(not(feature = "std"))]
++            inner: arc,
++        }
++    }
++
++    fn snapshot(&self) -> Arc<ServerEchKeySet> {
++        #[cfg(feature = "std")]
++        {
++            self.inner
++                .read()
++                .unwrap_or_else(|e| e.into_inner())
++                .clone()
++        }
++        #[cfg(not(feature = "std"))]
++        {
++            self.inner.clone()
++        }
++    }
++
++    /// Create a [`ServerEchConfig`] from one or more [`ServerEchKey`] entries.
++    pub fn new(keys: Vec<ServerEchKey>) -> Result<Self, Error> {
++        if keys.is_empty() {
++            return Err(
++                Error::InvalidEncryptedClientHello(EncryptedClientHelloError::InvalidConfigList),
++            );
++        }
++        let retry_configs = keys.iter().map(|k| k.config.clone()).collect();
++        Ok(Self::from_set(ServerEchKeySet {
++            keys,
++            retry_configs,
++        }))
++    }
++
++    /// Create a [`ServerEchConfig`] with one primary active key (advertised in
++    /// `retry_configs`) plus zero or more previous keys still accepted during
++    /// graceful key rotation.
++    pub fn with_previous_keys(active: ServerEchKey, previous: Vec<ServerEchKey>) -> Self {
++        let retry_configs = vec![active.config.clone()];
++        let mut keys = Vec::with_capacity(1 + previous.len());
++        keys.push(active);
++        keys.extend(previous);
++        Self::from_set(ServerEchKeySet {
++            keys,
++            retry_configs,
++        })
++    }
++
++    /// Atomically replace the active/previous ECH key set in place without rebuilding listeners.
++    #[cfg(feature = "std")]
++    pub fn replace_with(&self, next: &Self) {
++        let next_set = next.snapshot();
++        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next_set;
++    }
++
++    /// Serialized `ECHConfigList` advertised as `retry_configs` on ECH rejection.
++    pub fn retry_configs_bytes(&self) -> EchConfigListBytes<'static> {
++        let set = self.snapshot();
++        EchConfigListBytes::from(set.retry_configs.get_encoding())
++    }
++}
++
++/// Generate a fresh RFC 9849 `ECHConfigList` and matching HPKE private key.
++///
++/// The primary suite (`hpke_suites[0]`) determines the KEM (typically `DHKEM_X25519_HKDF_SHA256`),
++/// and all symmetric cipher suites in `hpke_suites` sharing that KEM are advertised.
++pub fn generate_ech_config(
++    config_id: u8,
++    public_name: DnsName<'static>,
++    maximum_name_length: u8,
++    hpke_suites: &[&'static dyn Hpke],
++) -> Result<(EchConfigListBytes<'static>, HpkePrivateKey), Error> {
++    let primary = *hpke_suites
++        .first()
++        .ok_or(Error::InvalidEncryptedClientHello(
++            EncryptedClientHelloError::NoCompatibleConfig,
++        ))?;
++    let kem = primary.suite().kem;
++    let mut symmetric_cipher_suites = Vec::new();
++    for &suite in hpke_suites {
++        let s = suite.suite();
++        if s.kem == kem
++            && s.sym.aead_id.tag_len().is_some()
++            && !symmetric_cipher_suites.contains(&s.sym)
++        {
++            symmetric_cipher_suites.push(s.sym);
++        }
++    }
++    if symmetric_cipher_suites.is_empty() {
++        return Err(EncryptedClientHelloError::NoCompatibleConfig.into());
++    }
++
++    let (pub_key, priv_key) = primary.generate_key_pair()?;
++    let payload = EchConfigPayload::V18(EchConfigContents {
++        key_config: HpkeKeyConfig {
++            config_id,
++            kem_id: kem,
++            public_key: PayloadU16::new(pub_key.0),
++            symmetric_cipher_suites,
++        },
++        maximum_name_length,
++        public_name,
++        extensions: Vec::new(),
++    });
++    let encoded = vec![payload].get_encoding();
++    Ok((EchConfigListBytes::from(encoded), priv_key))
++}
++
++/// Per-connection server ECH handshake state.
++pub(super) enum ServerEchState {
++    /// Server decrypted `ClientHelloInner` and accepted ECH.
++    /// `opener` is kept in case a HelloRetryRequest is sent and CH2 needs decryption.
++    Accepted {
++        opener: Box<dyn HpkeOpener>,
++        config_id: u8,
++        cipher_suite: HpkeSymmetricCipherSuite,
++        inner_client_random: Random,
++    },
++    /// Client offered `EncryptedClientHello::Outer`, decryption failed, and the server
++    /// will continue with `ClientHelloOuter` and include `retry_configs` in EncryptedExtensions.
++    Rejected {
++        retry_configs: Vec<EchConfigPayload>,
++    },
++}
++
++/// Process a received `ClientHello` message for server-side ECH.
++///
++/// Returns `Ok(Some(inner_message))` if ECH was accepted and `inner_message` should
++/// replace `outer_msg` for the remainder of the handshake.
++/// Returns `Ok(None)` if ECH was not offered or was rejected (proceed with `outer_msg`).
++pub(super) fn process_client_hello_ech(
++    ech_config: &ServerEchConfig,
++    ech_state: &mut Option<ServerEchState>,
++    is_retry: bool,
++    outer_msg: &Message<'_>,
++    cx: &mut ServerContext<'_>,
++) -> Result<Option<Message<'static>>, Error> {
++    let raw_hs = match &outer_msg.payload {
++        MessagePayload::Handshake {
++            encoded,
++            parsed: HandshakeMessagePayload(HandshakePayload::ClientHello(_)),
++        } => encoded.bytes(),
++        _ => return Ok(None),
++    };
++    if raw_hs.len() < 4 || raw_hs[0] != u8::from(HandshakeType::ClientHello) {
++        return Ok(None);
++    }
++    let raw_body = &raw_hs[4..];
++
++    let parsed_outer = match parse_outer_client_hello(raw_body) {
++        Ok(parsed) => parsed,
++        Err(alert) => {
++            return Err(cx
++                .common
++                .send_fatal_alert(alert, Error::General("malformed ClientHello for ECH".into())));
++        }
++    };
++
++    let outer_ech = match parsed_outer.ech {
++        OuterEchExt::None => {
++            if is_retry && matches!(ech_state, Some(ServerEchState::Accepted { .. })) {
++                return Err(cx.common.send_fatal_alert(
++                    AlertDescription::MissingExtension,
++                    PeerMisbehaved::MissingPskExtensionInSecondClientHello,
++                ));
++            }
++            return Ok(None);
++        }
++        OuterEchExt::Inner => {
++            // Unencrypted ClientHelloInner is invalid on a shared-mode ECH server.
++            return Err(cx.common.send_fatal_alert(
++                AlertDescription::IllegalParameter,
++                Error::General("unexpected unencrypted ECH inner ClientHello".into()),
++            ));
++        }
++        OuterEchExt::Outer(ext) => ext,
++    };
++
++    // Build exact ClientHelloOuterAAD by zeroing the ECH payload bytes in-place.
++    let mut aad = raw_body.to_vec();
++    aad[outer_ech.payload_range.clone()].fill(0);
++    let ciphertext = &raw_body[outer_ech.payload_range.clone()];
++
++    if is_retry {
++        return match ech_state {
++            Some(ServerEchState::Accepted {
++                opener,
++                config_id,
++                cipher_suite,
++                inner_client_random,
++            }) => {
++                // RFC 9849 §7.1: second ClientHelloOuter MUST have empty `enc` and matching
++                // config_id & cipher_suite.
++                if !outer_ech.enc.is_empty()
++                    || outer_ech.config_id != *config_id
++                    || outer_ech.cipher_suite != *cipher_suite
++                {
++                    return Err(cx.common.send_fatal_alert(
++                        AlertDescription::IllegalParameter,
++                        Error::General("ECH parameters changed after HelloRetryRequest".into()),
++                    ));
++                }
++                let encoded_inner = opener.open(&aad, ciphertext).map_err(|_| {
++                    cx.common.send_fatal_alert(
++                        AlertDescription::DecryptError,
++                        Error::General("failed to decrypt ECH ClientHelloInner2".into()),
++                    )
++                })?;
++                let (inner_msg, inner_random) = build_inner_hello_message(
++                    &encoded_inner,
++                    parsed_outer.session_id,
++                    &parsed_outer.extensions,
++                    outer_msg.version,
++                )
++                .map_err(|alert| {
++                    cx.common
++                        .send_fatal_alert(alert, Error::General("invalid ECH ClientHelloInner2".into()))
++                })?;
++                *inner_client_random = inner_random;
++                trace!("ECH accepted on retry ClientHello2");
++                Ok(Some(inner_msg))
++            }
++            _ => {
++                // CH1 rejected ECH or didn't offer it: continue outer handshake.
++                Ok(None)
++            }
++        };
++    }
++
++    // Initial ClientHello (CH1): snapshot current ECH keys once without holding any lock during HPKE.
++    let key_set = ech_config.snapshot();
++    if outer_ech.enc.is_empty() {
++        debug!("ECH rejected: empty enc in initial ClientHello");
++        *ech_state = Some(ServerEchState::Rejected {
++            retry_configs: key_set.retry_configs.clone(),
++        });
++        return Ok(None);
++    }
++
++    let enc = EncapsulatedSecret(outer_ech.enc.to_vec());
++    let key_candidates = key_set
++        .keys
++        .iter()
++        .filter(|k| k.config_id == outer_ech.config_id)
++        .chain(
++            key_set
++                .keys
++                .iter()
++                .filter(|k| k.config_id != outer_ech.config_id),
++        );
++
++    for key in key_candidates {
++        let Some(hpke) = key.find_suite(outer_ech.cipher_suite) else {
++            continue;
++        };
++        let Ok(mut opener) = hpke.setup_opener(&enc, &key.hpke_info, &key.private_key) else {
++            continue;
++        };
++        if let Ok(encoded_inner) = opener.open(&aad, ciphertext) {
++            let (inner_msg, inner_random) = build_inner_hello_message(
++                &encoded_inner,
++                parsed_outer.session_id,
++                &parsed_outer.extensions,
++                outer_msg.version,
++            )
++            .map_err(|alert| {
++                cx.common.send_fatal_alert(
++                    alert,
++                    Error::General("invalid ECH ClientHelloInner".into()),
++                )
++            })?;
++            debug!("ECH accepted (config_id={})", key.config_id);
++            *ech_state = Some(ServerEchState::Accepted {
++                opener,
++                config_id: outer_ech.config_id,
++                cipher_suite: outer_ech.cipher_suite,
++                inner_client_random: inner_random,
++            });
++            return Ok(Some(inner_msg));
++        }
++    }
++
++    debug!(
++        "ECH decryption failed (config_id={}); falling back to ClientHelloOuter with retry_configs",
++        outer_ech.config_id
++    );
++    *ech_state = Some(ServerEchState::Rejected {
++        retry_configs: key_set.retry_configs.clone(),
++    });
++    Ok(None)
++}
++
++struct ParsedOuterHello<'a> {
++    session_id: &'a [u8],
++    extensions: Vec<(u16, &'a [u8])>,
++    ech: OuterEchExt<'a>,
++}
++
++enum OuterEchExt<'a> {
++    None,
++    Inner,
++    Outer(ParsedOuterEch<'a>),
++}
++
++struct ParsedOuterEch<'a> {
++    cipher_suite: HpkeSymmetricCipherSuite,
++    config_id: u8,
++    enc: &'a [u8],
++    payload_range: core::ops::Range<usize>,
++}
++
++fn parse_outer_client_hello(raw_body: &[u8]) -> Result<ParsedOuterHello<'_>, AlertDescription> {
++    let mut pos = 0usize;
++    let take = |pos: &mut usize, n: usize| -> Result<&[u8], AlertDescription> {
++        let end = pos
++            .checked_add(n)
++            .ok_or(AlertDescription::DecodeError)?;
++        if end > raw_body.len() {
++            return Err(AlertDescription::DecodeError);
++        }
++        let slice = &raw_body[*pos..end];
++        *pos = end;
++        Ok(slice)
++    };
++
++    // legacy_version (2) + random (32)
++    let _ = take(&mut pos, 34)?;
++    // legacy_session_id
++    let sid_len = usize::from(take(&mut pos, 1)?[0]);
++    let session_id = take(&mut pos, sid_len)?;
++    // cipher_suites
++    let cs_len = usize::from(u16::from_be_bytes(
++        take(&mut pos, 2)?.try_into().unwrap(),
++    ));
++    let _ = take(&mut pos, cs_len)?;
++    // compression_methods
++    let comp_len = usize::from(take(&mut pos, 1)?[0]);
++    let _ = take(&mut pos, comp_len)?;
++
++    if pos == raw_body.len() {
++        return Ok(ParsedOuterHello {
++            session_id,
++            extensions: Vec::new(),
++            ech: OuterEchExt::None,
++        });
++    }
++
++    let exts_len = usize::from(u16::from_be_bytes(
++        take(&mut pos, 2)?.try_into().unwrap(),
++    ));
++    let exts_end = pos
++        .checked_add(exts_len)
++        .ok_or(AlertDescription::DecodeError)?;
++    if exts_end != raw_body.len() {
++        return Err(AlertDescription::DecodeError);
++    }
++
++    let mut extensions = Vec::new();
++    let mut ech = OuterEchExt::None;
++
++    while pos < exts_end {
++        let ext_start = pos;
++        let ext_type = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap());
++        let ext_len = usize::from(u16::from_be_bytes(
++            take(&mut pos, 2)?.try_into().unwrap(),
++        ));
++        let body_start = pos;
++        let ext_body = take(&mut pos, ext_len)?;
++        let ext_end = pos;
++
++        extensions.push((ext_type, &raw_body[ext_start..ext_end]));
++
++        if ext_type == ECH_EXTENSION_TYPE {
++            if !matches!(ech, OuterEchExt::None) {
++                return Err(AlertDescription::IllegalParameter);
++            }
++            if ext_body.is_empty() {
++                return Err(AlertDescription::DecodeError);
++            }
++            match ext_body[0] {
++                0 => {
++                    // outer: kdf_id(2) + aead_id(2) + config_id(1) + enc(u16) + payload(u16)
++                    let mut ep = 1usize;
++                    if ep + 7 > ext_body.len() {
++                        return Err(AlertDescription::DecodeError);
++                    }
++                    let kdf_id = HpkeKdf::from(u16::from_be_bytes([ext_body[ep], ext_body[ep + 1]]));
++                    ep += 2;
++                    let aead_id =
++                        HpkeAead::from(u16::from_be_bytes([ext_body[ep], ext_body[ep + 1]]));
++                    ep += 2;
++                    let config_id = ext_body[ep];
++                    ep += 1;
++                    let enc_len = usize::from(u16::from_be_bytes([ext_body[ep], ext_body[ep + 1]]));
++                    ep += 2;
++                    if ep + enc_len + 2 > ext_body.len() {
++                        return Err(AlertDescription::DecodeError);
++                    }
++                    let enc = &ext_body[ep..ep + enc_len];
++                    ep += enc_len;
++                    let payload_len =
++                        usize::from(u16::from_be_bytes([ext_body[ep], ext_body[ep + 1]]));
++                    ep += 2;
++                    if payload_len == 0 || ep + payload_len != ext_body.len() {
++                        return Err(AlertDescription::DecodeError);
++                    }
++                    let payload_abs_start = body_start + ep;
++                    let payload_abs_end = payload_abs_start + payload_len;
++                    ech = OuterEchExt::Outer(ParsedOuterEch {
++                        cipher_suite: HpkeSymmetricCipherSuite { kdf_id, aead_id },
++                        config_id,
++                        enc,
++                        payload_range: payload_abs_start..payload_abs_end,
++                    });
++                }
++                1 => {
++                    if ext_body.len() != 1 {
++                        return Err(AlertDescription::DecodeError);
++                    }
++                    ech = OuterEchExt::Inner;
++                }
++                _ => return Err(AlertDescription::IllegalParameter),
++            }
++        }
++    }
++
++    Ok(ParsedOuterHello {
++        session_id,
++        extensions,
++        ech,
++    })
++}
++
++fn build_inner_hello_message(
++    encoded_inner: &[u8],
++    outer_session_id: &[u8],
++    outer_extensions: &[(u16, &[u8])],
++    record_version: ProtocolVersion,
++) -> Result<(Message<'static>, Random), AlertDescription> {
++    let mut pos = 0usize;
++    let take = |pos: &mut usize, n: usize| -> Result<&[u8], AlertDescription> {
++        let end = pos
++            .checked_add(n)
++            .ok_or(AlertDescription::IllegalParameter)?;
++        if end > encoded_inner.len() {
++            return Err(AlertDescription::IllegalParameter);
++        }
++        let slice = &encoded_inner[*pos..end];
++        *pos = end;
++        Ok(slice)
++    };
++
++    let legacy_version = take(&mut pos, 2)?;
++    if legacy_version != [0x03, 0x03] {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    let random_bytes = take(&mut pos, 32)?;
++    let inner_random = Random::from(<[u8; 32]>::try_from(random_bytes).unwrap());
++
++    // RFC 9849 §5.1: legacy_session_id MUST be empty in EncodedClientHelloInner.
++    let inner_sid_len = take(&mut pos, 1)?[0];
++    if inner_sid_len != 0 {
++        return Err(AlertDescription::IllegalParameter);
++    }
++
++    let cs_start = pos;
++    let cs_len = usize::from(u16::from_be_bytes(
++        take(&mut pos, 2)?.try_into().unwrap(),
++    ));
++    if cs_len == 0 || cs_len % 2 != 0 {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    let _ = take(&mut pos, cs_len)?;
++    let cipher_suites_raw = &encoded_inner[cs_start..pos];
++
++    let comp_start = pos;
++    let comp_len = usize::from(take(&mut pos, 1)?[0]);
++    if comp_len != 1 {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    let comp_val = take(&mut pos, 1)?[0];
++    if comp_val != 0 {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    let compression_raw = &encoded_inner[comp_start..pos];
++
++    let exts_len = usize::from(u16::from_be_bytes(
++        take(&mut pos, 2)?.try_into().unwrap(),
++    ));
++    let exts_raw = take(&mut pos, exts_len)?;
++
++    // RFC 9849 §5.1: all trailing padding bytes MUST be zero.
++    if encoded_inner[pos..].iter().any(|&b| b != 0) {
++        return Err(AlertDescription::IllegalParameter);
++    }
++
++    // Reconstruct extensions, expanding `ech_outer_extensions` (0xfd00) in-place.
++    let mut reconstructed_exts = Vec::with_capacity(exts_raw.len() + 128);
++    let mut ep = 0usize;
++    let mut outer_cursor = 0usize;
++    let mut seen_outer_exts_marker = false;
++
++    while ep < exts_raw.len() {
++        if ep + 4 > exts_raw.len() {
++            return Err(AlertDescription::IllegalParameter);
++        }
++        let ext_start = ep;
++        let ext_type = u16::from_be_bytes([exts_raw[ep], exts_raw[ep + 1]]);
++        let ext_len = usize::from(u16::from_be_bytes([exts_raw[ep + 2], exts_raw[ep + 3]]));
++        ep += 4;
++        if ep + ext_len > exts_raw.len() {
++            return Err(AlertDescription::IllegalParameter);
++        }
++        let ext_body = &exts_raw[ep..ep + ext_len];
++        ep += ext_len;
++
++        if ext_type == ECH_OUTER_EXTENSIONS_TYPE {
++            if seen_outer_exts_marker || ext_body.is_empty() {
++                return Err(AlertDescription::IllegalParameter);
++            }
++            seen_outer_exts_marker = true;
++            let list_len = usize::from(ext_body[0]);
++            if list_len == 0 || list_len % 2 != 0 || 1 + list_len != ext_body.len() {
++                return Err(AlertDescription::IllegalParameter);
++            }
++            for chunk in ext_body[1..].chunks_exact(2) {
++                let target_type = u16::from_be_bytes([chunk[0], chunk[1]]);
++                if target_type == ECH_EXTENSION_TYPE || target_type == ECH_OUTER_EXTENSIONS_TYPE {
++                    return Err(AlertDescription::IllegalParameter);
++                }
++                let mut found = None;
++                for (idx, &(outer_t, outer_slice)) in outer_extensions.iter().enumerate().skip(outer_cursor)
++                {
++                    if outer_t == target_type {
++                        found = Some((idx, outer_slice));
++                        break;
++                    }
++                }
++                let Some((idx, outer_slice)) = found else {
++                    return Err(AlertDescription::IllegalParameter);
++                };
++                reconstructed_exts.extend_from_slice(outer_slice);
++                outer_cursor = idx + 1;
++            }
++        } else {
++            reconstructed_exts.extend_from_slice(&exts_raw[ext_start..ep]);
++        }
++    }
++
++    if reconstructed_exts.len() > usize::from(u16::MAX) {
++        return Err(AlertDescription::IllegalParameter);
++    }
++
++    // Assemble reconstructed ClientHelloInner body (with outer's legacy_session_id).
++    let body_len = 2
++        + 32
++        + 1
++        + outer_session_id.len()
++        + cipher_suites_raw.len()
++        + compression_raw.len()
++        + 2
++        + reconstructed_exts.len();
++    if body_len > 0x00ff_ffff {
++        return Err(AlertDescription::IllegalParameter);
++    }
++
++    let mut raw_hs = Vec::with_capacity(4 + body_len);
++    raw_hs.push(u8::from(HandshakeType::ClientHello));
++    raw_hs.push(((body_len >> 16) & 0xff) as u8);
++    raw_hs.push(((body_len >> 8) & 0xff) as u8);
++    raw_hs.push((body_len & 0xff) as u8);
++    raw_hs.extend_from_slice(legacy_version);
++    raw_hs.extend_from_slice(random_bytes);
++    raw_hs.push(outer_session_id.len() as u8);
++    raw_hs.extend_from_slice(outer_session_id);
++    raw_hs.extend_from_slice(cipher_suites_raw);
++    raw_hs.extend_from_slice(compression_raw);
++    raw_hs.extend_from_slice(&(reconstructed_exts.len() as u16).to_be_bytes());
++    raw_hs.extend_from_slice(&reconstructed_exts);
++
++    // Parse reconstructed ClientHelloInner using rustls's standard ClientHello parser.
++    let mut reader = Reader::init(&raw_hs[4..]);
++    let inner_hello =
++        ClientHelloPayload::read(&mut reader).map_err(|_| AlertDescription::IllegalParameter)?;
++    if reader.any_left() {
++        return Err(AlertDescription::IllegalParameter);
++    }
++
++    // RFC 9849 §7.1 validation:
++    // 1. Inner ClientHello MUST contain `encrypted_client_hello` of type `inner`.
++    if !matches!(
++        inner_hello.encrypted_client_hello,
++        Some(EncryptedClientHello::Inner)
++    ) {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    // 2. Inner ClientHello MUST offer TLS 1.3 and MUST NOT offer TLS 1.2 or older.
++    let Some(versions) = &inner_hello.supported_versions else {
++        return Err(AlertDescription::IllegalParameter);
++    };
++    if !versions.tls13 || versions.tls12 {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    // 3. Inner ClientHello MUST NOT contain `ech_outer_extensions` after decompression.
++    if inner_hello.encrypted_client_hello_outer.is_some() {
++        return Err(AlertDescription::IllegalParameter);
++    }
++    let _ = ExtensionType::EncryptedClientHello;
++
++    let msg = Message {
++        version: record_version,
++        payload: MessagePayload::Handshake {
++            encoded: Payload::Owned(raw_hs),
++            parsed: HandshakeMessagePayload(HandshakePayload::ClientHello(inner_hello)),
++        },
++    };
++    Ok((msg, inner_random))
++}
+diff --git a/src/server/hs.rs b/src/server/hs.rs
+index 9991e5e..eef65dc 100644
 --- a/src/server/hs.rs
 +++ b/src/server/hs.rs
-@@ -453,10 +453,27 @@
+@@ -315,6 +315,7 @@ pub(super) struct ExpectClientHello {
+     pub(super) using_ems: bool,
+     pub(super) previous_hello: Option<PreviousClientHello>,
+     pub(super) send_tickets: usize,
++    pub(super) ech_state: Option<super::ech::ServerEchState>,
+ }
+ 
+ impl ExpectClientHello {
+@@ -338,6 +339,7 @@ impl ExpectClientHello {
+             using_ems: false,
+             previous_hello: None,
+             send_tickets: 0,
++            ech_state: None,
+         }
+     }
+ 
+@@ -395,6 +397,18 @@ impl ExpectClientHello {
+ 
+         cx.common.negotiated_version = Some(version);
+ 
++        // RFC 9849 §7.1: ECH inner handshakes MUST negotiate TLS 1.3.
++        if matches!(
++            self.ech_state,
++            Some(super::ech::ServerEchState::Accepted { .. })
++        ) && version != ProtocolVersion::TLSv1_3
++        {
++            return Err(cx.common.send_fatal_alert(
++                AlertDescription::IllegalParameter,
++                PeerIncompatible::Tls13RequiredForQuic,
++            ));
++        }
++
+         // We communicate to the upper layer what kind of key they should choose
+         // via the sigschemes value.  Clients tend to treat this extension
+         // orthogonally to offered ciphersuites (even though, in TLS1.2 it is not).
+@@ -453,10 +467,27 @@ impl ExpectClientHello {
                  )
              })?
          };
@@ -717,7 +1603,7 @@
                  version,
                  certkey.get_key().algorithm(),
                  cx.common.protocol,
-@@ -469,7 +486,15 @@
+@@ -469,7 +500,15 @@ impl ExpectClientHello {
              .map_err(|incompat| {
                  cx.common
                      .send_fatal_alert(AlertDescription::HandshakeFailure, incompat)
@@ -734,6 +1620,49 @@
  
          // RFC 9846 section 4.2.4: the server must negotiate the same cipher suite it
          // named in its HelloRetryRequest
+@@ -521,6 +560,7 @@ impl ExpectClientHello {
+                 previous_hello: self.previous_hello,
+                 send_tickets: self.send_tickets,
+                 extra_exts: self.extra_exts,
++                ech_state: self.ech_state,
+             }
+             .handle_client_hello(cx, certkey, m, client_hello, skxg, sig_schemes),
+             #[cfg(feature = "tls12")]
+@@ -693,16 +733,28 @@ pub(super) struct PreviousClientHello {
+ 
+ impl State<ServerConnectionData> for ExpectClientHello {
+     fn handle<'m>(
+-        self: Box<Self>,
++        mut self: Box<Self>,
+         cx: &mut ServerContext<'_>,
+         m: Message<'m>,
+     ) -> NextStateOrError<'m>
+     where
+         Self: 'm,
+     {
++        let inner_msg = if let Some(ech_config) = self.config.ech.clone() {
++            super::ech::process_client_hello_ech(
++                &ech_config,
++                &mut self.ech_state,
++                self.previous_hello.is_some(),
++                &m,
++                cx,
++            )?
++        } else {
++            None
++        };
++        let effective_msg = inner_msg.as_ref().unwrap_or(&m);
+         let (client_hello, sig_schemes) =
+-            process_client_hello(&m, self.previous_hello.is_some(), cx)?;
+-        self.with_certified_key(sig_schemes, client_hello, &m, cx)
++            process_client_hello(effective_msg, self.previous_hello.is_some(), cx)?;
++        self.with_certified_key(sig_schemes, client_hello, effective_msg, cx)
+     }
+ 
+     fn into_owned(self: Box<Self>) -> NextState<'static> {
+diff --git a-clean-copy/src/server/reality.rs b/src/server/reality.rs
+new file mode 100644
+index 0000000..56c7d08
 --- /dev/null
 +++ b/src/server/reality.rs
 @@ -0,0 +1,543 @@
@@ -1280,9 +2209,11 @@
 +        payload: MessagePayload::new(ContentType::Handshake, ProtocolVersion::TLSv1_3, raw)?,
 +    })
 +}
+diff --git a/src/server/server_conn.rs b/src/server/server_conn.rs
+index ff26a75..24417db 100644
 --- a/src/server/server_conn.rs
 +++ b/src/server/server_conn.rs
-@@ -295,6 +295,11 @@
+@@ -295,6 +295,14 @@ impl<'a> ClientHello<'a> {
  /// [`ServerSessionMemoryCache`]: crate::server::handy::ServerSessionMemoryCache
  #[derive(Clone, Debug)]
  pub struct ServerConfig {
@@ -1291,10 +2222,25 @@
 +    #[cfg(feature = "reality")]
 +    pub reality: Option<Arc<super::reality::Config>>,
 +
++    /// Optional RFC 9849 Server-side Encrypted Client Hello (ECH) configuration.
++    pub ech: Option<Arc<super::ech::ServerEchConfig>>,
++
      /// Source of randomness and other crypto.
      pub(super) provider: Arc<CryptoProvider>,
  
-@@ -1071,6 +1076,15 @@
+@@ -1001,6 +1009,11 @@ impl UnbufferedServerConnection {
+         self.inner.dangerous_extract_secrets()
+     }
+ 
++    /// Retrieves the server name, if any, used to select the certificate and private key.
++    pub fn server_name(&self) -> Option<&str> {
++        self.inner.core.get_sni_str()
++    }
++
+     /// Extract secrets and an [`KernelConnection`] object.
+     ///
+     /// This allows you use rustls to manage keys and then manage encryption and
+@@ -1097,6 +1110,15 @@ impl Accepted {
          }
  
          self.connection.enable_secret_extraction = config.enable_secret_extraction;
@@ -1310,7 +2256,7 @@
  
          let state = hs::ExpectClientHello::new(config, ServerExtensionsInput::default());
          let mut cx = hs::ServerContext::from(&mut self.connection);
-@@ -1227,6 +1241,11 @@
+@@ -1253,6 +1275,11 @@ impl ConnectionCore<ServerConnectionData> {
          common.set_max_fragment_size(config.max_fragment_size)?;
          common.enable_secret_extraction = config.enable_secret_extraction;
          common.fips = config.fips();
@@ -1322,9 +2268,54 @@
          Ok(Self::new(
              Box::new(hs::ExpectClientHello::new(config, extra_exts)),
              ServerConnectionData::default(),
+diff --git a/src/server/tls13.rs b/src/server/tls13.rs
+index 956de37..8ed12e1 100644
 --- a/src/server/tls13.rs
 +++ b/src/server/tls13.rs
-@@ -377,6 +377,8 @@
+@@ -48,14 +48,16 @@ mod client_hello {
+     use crate::msgs::handshake::{
+         CertificatePayloadTls13, CertificateRequestExtensions, CertificateRequestPayloadTls13,
+         ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions, KeyShareEntry, Random,
+-        ServerExtensions, ServerExtensionsInput, ServerHelloPayload, ServerTicketRequestHint,
+-        SessionId,
++        ServerEncryptedClientHello, ServerExtensions, ServerExtensionsInput, ServerHelloPayload,
++        ServerTicketRequestHint, SessionId,
+     };
+     use crate::server::common::ActiveCertifiedKey;
++    use crate::server::ech::ServerEchState;
+     use crate::server::hs::PreviousClientHello;
+     use crate::sign;
+     use crate::tls13::key_schedule::{
+         KeyScheduleEarly, KeyScheduleHandshake, KeySchedulePreHandshake,
++        server_ech_confirmation_secret, server_ech_hrr_confirmation_secret,
+     };
+     use crate::verify::DigitallySignedStruct;
+ 
+@@ -74,6 +76,7 @@ mod client_hello {
+         pub(in crate::server) previous_hello: Option<PreviousClientHello>,
+         pub(in crate::server) send_tickets: usize,
+         pub(in crate::server) extra_exts: ServerExtensionsInput<'static>,
++        pub(in crate::server) ech_state: Option<ServerEchState>,
+     }
+ 
+     fn max_early_data_size(configured: u32) -> usize {
+@@ -226,6 +229,7 @@ mod client_hello {
+                     client_hello.session_id,
+                     cx.common,
+                     selected_kxg.name(),
++                    self.ech_state.as_ref(),
+                 );
+                 emit_fake_ccs(cx.common);
+ 
+@@ -243,6 +247,7 @@ mod client_hello {
+                     }),
+                     send_tickets: self.send_tickets,
+                     extra_exts: self.extra_exts,
++                    ech_state: self.ech_state,
+                 });
+ 
+                 return if early_data_requested {
+@@ -359,6 +364,8 @@ mod client_hello {
  
              let full_handshake = resumedata.is_none();
              self.transcript.add_message(chm);
@@ -1333,10 +2324,11 @@
              let key_schedule = emit_server_hello(
                  &mut self.transcript,
                  &self.randoms,
-@@ -389,7 +391,22 @@
+@@ -371,7 +378,23 @@ mod client_hello {
                      .as_ref()
                      .map(|x| &x.master_secret.0[..]),
                  &self.config,
++                self.ech_state.as_ref(),
 +                #[cfg(feature = "reality")]
 +                &mut final_raw_sh,
              )?;
@@ -1356,7 +2348,15 @@
              if !self.previous_hello.is_some() {
                  emit_fake_ccs(cx.common);
              }
-@@ -430,11 +447,16 @@
+@@ -396,6 +419,7 @@ mod client_hello {
+                 self.extra_exts,
+                 &self.config,
+                 self.send_tickets,
++                self.ech_state.as_ref(),
+             )?;
+ 
+             let doing_client_auth = if full_handshake {
+@@ -412,11 +436,16 @@ mod client_hello {
                  } else {
                      emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
                  }
@@ -1373,7 +2373,7 @@
                  )?;
                  client_auth
              } else {
-@@ -466,8 +488,15 @@
+@@ -448,8 +477,15 @@ mod client_hello {
              }
  
              cx.common.check_aligned_handshake()?;
@@ -1391,15 +2391,16 @@
  
              if !doing_client_auth && self.config.send_half_rtt_data {
                  // Application data can be sent immediately after Finished, in one
-@@ -533,6 +562,7 @@
+@@ -515,6 +551,8 @@ mod client_hello {
          chosen_psk_idx: Option<usize>,
          resuming_psk: Option<&[u8]>,
          config: &ServerConfig,
++        ech_state: Option<&ServerEchState>,
 +        #[cfg(feature = "reality")] final_raw_sh: &mut Option<Vec<u8>>,
      ) -> Result<KeyScheduleHandshake, Error> {
          // Prepare key exchange; the caller already found the matching SupportedKxGroup
          let (share, kxgroup) = share_and_kxgroup;
-@@ -545,6 +575,18 @@
+@@ -527,6 +565,18 @@ mod client_hello {
              })?;
          cx.common.kx_state.complete();
  
@@ -1418,7 +2419,54 @@
          let extensions = Box::new(ServerExtensions {
              key_share: Some(KeyShareEntry::new(ckx.group, ckx.pub_key)),
              selected_version: Some(ProtocolVersion::TLSv1_3),
-@@ -570,6 +612,11 @@
+@@ -534,12 +584,45 @@ mod client_hello {
+             ..Default::default()
+         });
+ 
++        let mut server_random = randoms.server;
++        if let Some(ServerEchState::Accepted {
++            inner_client_random,
++            ..
++        }) = ech_state
++        {
++            // RFC 9849 §7.2: compute accept_confirmation over ServerHello with
++            // random[24..32] zeroed, then place it into random[24..32].
++            let mut zeroed_random = server_random;
++            zeroed_random[24..32].fill(0);
++            let zeroed_sh = Message {
++                version: ProtocolVersion::TLSv1_2,
++                payload: MessagePayload::handshake(HandshakeMessagePayload(
++                    HandshakePayload::ServerHello(ServerHelloPayload {
++                        legacy_version: ProtocolVersion::TLSv1_2,
++                        random: Random::from(zeroed_random),
++                        session_id: *session_id,
++                        cipher_suite: suite.common.suite,
++                        compression_method: Compression::Null,
++                        extensions: extensions.clone(),
++                    }),
++                )),
++            };
++            let mut conf_transcript = transcript.clone();
++            conf_transcript.add_message(&zeroed_sh);
++            let conf = server_ech_confirmation_secret(
++                suite.hkdf_provider,
++                &inner_client_random.0,
++                conf_transcript.current_hash(),
++            );
++            server_random[24..32].copy_from_slice(&conf);
++        }
++
+         let sh = Message {
+             version: ProtocolVersion::TLSv1_2,
+             payload: MessagePayload::handshake(HandshakeMessagePayload(
+                 HandshakePayload::ServerHello(ServerHelloPayload {
+                     legacy_version: ProtocolVersion::TLSv1_2,
+-                    random: Random::from(randoms.server),
++                    random: Random::from(server_random),
+                     session_id: *session_id,
+                     cipher_suite: suite.common.suite,
+                     compression_method: Compression::Null,
+@@ -552,6 +635,11 @@ mod client_hello {
  
          let client_hello_hash = transcript.hash_given(&[]);
  
@@ -1430,7 +2478,74 @@
          trace!("sending server hello {sh:?}");
          transcript.add_message(&sh);
          cx.common.send_msg(sh, false);
-@@ -829,17 +876,25 @@
+@@ -602,8 +690,9 @@ mod client_hello {
+         session_id: SessionId,
+         common: &mut CommonState,
+         group: NamedGroup,
++        ech_state: Option<&ServerEchState>,
+     ) {
+-        let req = HelloRetryRequest {
++        let mut req = HelloRetryRequest {
+             legacy_version: ProtocolVersion::TLSv1_2,
+             session_id,
+             cipher_suite: suite.common.suite,
+@@ -614,6 +703,31 @@ mod client_hello {
+             },
+         };
+ 
++        if let Some(ServerEchState::Accepted {
++            inner_client_random,
++            ..
++        }) = ech_state
++        {
++            // RFC 9849 §7.2.1: compute hrr_accept_confirmation with 8 zero bytes
++            // in the ECH extension, then replace with the computed 8-byte tag.
++            req.extensions.encrypted_client_hello = Some(Payload::Owned(vec![0u8; 8]));
++            let zeroed_m = Message {
++                version: ProtocolVersion::TLSv1_2,
++                payload: MessagePayload::handshake(HandshakeMessagePayload(
++                    HandshakePayload::HelloRetryRequest(req.clone()),
++                )),
++            };
++            let mut conf_transcript = transcript.clone();
++            conf_transcript.rollup_for_hrr();
++            conf_transcript.add_message(&zeroed_m);
++            let conf = server_ech_hrr_confirmation_secret(
++                suite.hkdf_provider,
++                &inner_client_random.0,
++                conf_transcript.current_hash(),
++            );
++            req.extensions.encrypted_client_hello = Some(Payload::Owned(conf.to_vec()));
++        }
++
+         let m = Message {
+             version: ProtocolVersion::TLSv1_2,
+             payload: MessagePayload::handshake(HandshakeMessagePayload(
+@@ -701,6 +815,7 @@ mod client_hello {
+         extra_exts: ServerExtensionsInput<'static>,
+         config: &ServerConfig,
+         send_tickets: usize,
++        ech_state: Option<&ServerEchState>,
+     ) -> Result<EarlyDataDecision, Error> {
+         let mut ep = hs::ExtensionProcessing::new(extra_exts);
+         ep.process_common(
+@@ -711,6 +826,15 @@ mod client_hello {
+             resuming.map(|(_, session)| session),
+         )?;
+ 
++        // RFC 9849 §7.1: advertise retry_configs in EncryptedExtensions when rejecting ECH.
++        if let Some(ServerEchState::Rejected { retry_configs }) = ech_state {
++            if !retry_configs.is_empty() {
++                ep.extensions.encrypted_client_hello_ack = Some(ServerEncryptedClientHello {
++                    retry_configs: retry_configs.clone(),
++                });
++            }
++        }
++
+         // RFC 9149: echo the expected ticket count if the client sent the extension.
+         if hello.ticket_request.is_some() && config.max_tls13_tickets > 0 {
+             ep.extensions.ticket_request = Some(ServerTicketRequestHint {
+@@ -811,17 +935,25 @@ mod client_hello {
          common: &mut CommonState,
          signing_key: &dyn sign::SigningKey,
          schemes: &[SignatureScheme],
@@ -1464,7 +2579,7 @@
  
          let scheme = signer.scheme();
          let sig = signer.sign(message.as_ref())?;
-@@ -859,7 +914,8 @@
+@@ -841,7 +973,8 @@ mod client_hello {
          cx: &mut ServerContext<'_>,
          key_schedule: KeyScheduleHandshake,
          config: &ServerConfig,
@@ -1474,7 +2589,7 @@
          let handshake_hash = flight.transcript.current_hash();
          let verify_data = key_schedule.sign_server_finish(&handshake_hash);
          let verify_data_payload = Payload::new(verify_data.as_ref());
-@@ -869,16 +925,38 @@
+@@ -851,16 +984,38 @@ mod client_hello {
          trace!("sending finished {fin:?}");
          flight.add(fin);
          let hash_at_server_fin = flight.transcript.current_hash();
@@ -1515,6 +2630,34 @@
      }
  }
  
+diff --git a/src/tls13/key_schedule.rs b/src/tls13/key_schedule.rs
+index 7914ae2..d4014b6 100644
+--- a/src/tls13/key_schedule.rs
++++ b/src/tls13/key_schedule.rs
+@@ -935,6 +935,20 @@ fn hkdf_expand_label_slice(
+     })
+ }
+ 
++pub(crate) fn server_ech_confirmation_secret(
++    hkdf_provider: &'static dyn Hkdf,
++    client_hello_inner_random: &[u8],
++    hs_hash: hash::Output,
++) -> [u8; 8] {
++    hkdf_expand_label(
++        hkdf_provider
++            .extract_from_secret(None, client_hello_inner_random)
++            .as_ref(),
++        SecretKind::ServerEchConfirmationSecret.to_bytes(),
++        hs_hash.as_ref(),
++    )
++}
++
+ pub(crate) fn server_ech_hrr_confirmation_secret(
+     hkdf_provider: &'static dyn Hkdf,
+     client_hello_inner_random: &[u8],
+diff --git a-clean-copy/tests/reality.rs b/tests/reality.rs
+new file mode 100644
+index 0000000..389fc38
 --- /dev/null
 +++ b/tests/reality.rs
 @@ -0,0 +1,826 @@
@@ -2344,6 +3487,9 @@
 +    assert!(!client.is_handshaking());
 +    assert!(!server.is_handshaking());
 +}
+diff --git a-clean-copy/verify-source.py b/verify-source.py
+new file mode 100644
+index 0000000..b630eff
 --- /dev/null
 +++ b/verify-source.py
 @@ -0,0 +1,59 @@
@@ -2375,7 +3521,7 @@
 +with tarfile.open(archive) as source:
 +    for member in source.getmembers():
 +        parts = pathlib.PurePosixPath(member.name).parts
-+        if not (member.isfile() or member.isdir()) or not parts or parts[0] != "rustls-0.23.46" or ".." in parts:
++        if not (member.isfile() or member.isdir()) or not parts or parts[0] != "rustls-0.23.49" or ".." in parts:
 +            raise RuntimeError("归档存在非常规文件或越界路径")
 +        relative = pathlib.Path(*parts[1:])
 +        path = destination / relative

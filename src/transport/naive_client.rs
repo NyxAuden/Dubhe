@@ -433,10 +433,10 @@ async fn connect_h3(ctx: &Context, proxy: &ProxyOutbound, target: &Target) -> io
         h3_pump(send, rx, Duration::from_millis(ctx.limits.dial_timeout_ms)),
     );
     let stream = Stream {
-        reader: Reader::H3(H3Reader {
+        reader: Reader::H3(Box::new(H3Reader {
             recv,
             current: Bytes::new(),
-        }),
+        })),
         writer: Writer::new(tx, shared.clone()),
         shared,
         read_eof: false,
@@ -599,7 +599,7 @@ impl AsyncWrite for Stream {
 }
 enum Reader {
     H2(H2Reader),
-    H3(H3Reader),
+    H3(Box<H3Reader>),
 }
 impl AsyncRead for Reader {
     fn poll_read(
