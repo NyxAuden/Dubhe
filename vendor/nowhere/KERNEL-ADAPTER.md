@@ -1,6 +1,6 @@
 # 内核嵌入加性 API 记录
 
-基线：Nowhere 3.6.1，GPL-3.0-only；协议编解码、TLS/QUIC、Morph（含 Core Morph 与
+基线：Nowhere 3.6.2，GPL-3.0-only；协议编解码、TLS/QUIC、Morph（含 Core Morph 与
 AES-128-CTR）、UDP Socket Extension、认证和 Flow 状态机继续复用本目录上游实现，
 不通过启动独立内核实现。
 

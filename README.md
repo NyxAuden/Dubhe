@@ -81,7 +81,7 @@ flowchart LR
 | `dubhe-wg` | `crates/dubhe-wg` | 纯用户态 WireGuard 服务端与客户端（`smoltcp` + Noise_IKpsk2 + AmneziaWG） |
 | `dubhe-tools` | `crates/dubhe-tools` | 离线配置迁移（`convert`）与多客户端配置导出（`export`） |
 
-> 仓库内另有 `vendor/nowhere`（Nowhere v3.6.1，`GPL-3.0-only`）与受控补丁目录 `vendor/`（详述见 [依赖基线](docs/dependency-baseline.md) 与 [THIRD-PARTY.md](THIRD-PARTY.md)）。
+> 仓库内另有 `vendor/nowhere`（Nowhere v3.6.2，`GPL-3.0-only`）与受控补丁目录 `vendor/`（详述见 [依赖基线](docs/dependency-baseline.md) 与 [THIRD-PARTY.md](THIRD-PARTY.md)）。
 
 ---
 
@@ -102,7 +102,7 @@ flowchart LR
 | `shadowtls` | ShadowTLS v3、`strict_mode`、SNI 映射与 `wildcard_sni`；`detour` 仅支持同配置内明文 TCP 入站（`shadowsocks` / `snell` / `socks5` / `http` / `mixed` / 明文 `vmess`） | [shadowtls.md](docs/shadowtls.md) |
 | `naive` | HTTP/1.1（可选 `h1_padding` + UoT）、HTTP/2、HTTP/3 (QUIC)、TLS ECH、Linux kTLS | [naive-h3-development.md](docs/naive-h3-development.md) |
 | `wireguard` | 纯用户态 `smoltcp` + Noise_IKpsk2，零内核 TUN 依赖；支持 AmneziaWG（AWG v1.0 / v1.5 / v2.0）混淆参数 | [wireguard-server.md](docs/wireguard-server.md) |
-| `nw3` | Nowhere v3.6.1 Portal（Morph `grade` / `cipher`）；`out: "direct"` 默认经内置回环中继进入 `route`/`limits`/`/stats`<sup>1</sup> | [nw3.md](docs/nw3.md) |
+| `nw3` | Nowhere v3.6.2 Portal（Morph `grade` / `cipher`）；`out: "direct"` 默认经内置回环中继进入 `route`/`limits`/`/stats`<sup>1</sup> | [nw3.md](docs/nw3.md) |
 | `socks5` | CONNECT、UDP ASSOCIATE、BIND；支持用户名密码认证 | [usage.md](docs/usage.md) |
 | `http` | HTTP/1.1 CONNECT 与普通代理、HTTP/2 over TLS、可选 Basic 认证与 TLS ECH / kTLS | [http.md](docs/http.md) |
 | `mixed` | 同端口自动识别 SOCKS5 与 HTTP，支持可选 TLS ECH / kTLS | [usage.md](docs/usage.md) |
@@ -287,7 +287,7 @@ cargo deny check
 
 - **威胁模型与失败关闭清单**：详见 [docs/threat-model.md](docs/threat-model.md) 与 [docs/fail-closed-matrix.md](docs/fail-closed-matrix.md)。
 - **安全漏洞披露**：如发现安全隐患，请**勿**公开提交 Issue，请严格按照 [SECURITY.md](SECURITY.md) 指引私密报告。
-- **许可证**：本项目整体以 **[GNU General Public License v3.0 only (GPL-3.0-only)](LICENSE)** 许可发布（详见 [NOTICE](NOTICE) 与 [THIRD-PARTY.md](THIRD-PARTY.md)）。因 NW3 Portal/Egress 模块集成了采用 GPL-3.0-only 许可的 [Nowhere](https://github.com/NodePassProject/Nowhere)（vendored 版本 **v3.6.1**），整个项目及二次分发产物均须遵守 GPL-3.0-only 条款并保留完整许可与版权声明。
+- **许可证**：本项目整体以 **[GNU General Public License v3.0 only (GPL-3.0-only)](LICENSE)** 许可发布（详见 [NOTICE](NOTICE) 与 [THIRD-PARTY.md](THIRD-PARTY.md)）。因 NW3 Portal/Egress 模块集成了采用 GPL-3.0-only 许可的 [Nowhere](https://github.com/NodePassProject/Nowhere)（vendored 版本 **v3.6.2**），整个项目及二次分发产物均须遵守 GPL-3.0-only 条款并保留完整许可与版权声明。
 
 ---
 

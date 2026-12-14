@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::protocol::{FlowKind, FlowResult, SetupResult, Target};
+use crate::protocol::{FlowKind, SetupResult, Target};
 use crate::transport::{QuicConnection, Stats};
 use crate::vector::{BoxReader, BoxWriter, TcpTunnelGuard, UdpTunnel};
 
@@ -64,7 +64,7 @@ impl Incoming {
             writer: &mut W,
             result: SetupResult,
         ) -> Result<()> {
-            crate::protocol::write_flow_result(writer, FlowResult::from(result)).await?;
+            crate::protocol::write_setup_result(writer, result).await?;
             writer.flush().await?;
             if result != SetupResult::Ready {
                 writer.shutdown().await?;
@@ -133,10 +133,12 @@ impl Incoming {
                 send,
                 connection,
             } => {
-                let id = connection.flow_id(u64::from(send.id()))?;
                 let (route, datagrams) = match pending {
                     Some(route) => route,
-                    None => connection.register(id)?,
+                    None => {
+                        let id = connection.flow_id(u64::from(send.id()))?;
+                        connection.register(id)?
+                    }
                 };
                 UdpTunnel::quic(route, datagrams, send, recv, stats, false)
             }

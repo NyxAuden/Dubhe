@@ -1,9 +1,78 @@
 // Copyright (C) 2026 NodePassProject <https://github.com/NodePassProject>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! QUIC first-flow pipelining, rejection, and authenticated reuse tests.
+//! QUIC first-flow pipelining, rejection, authenticated reuse, and TCP relay lifetime tests.
+
+use tokio::io::AsyncReadExt;
 
 use super::*;
+
+#[tokio::test]
+async fn socks_half_close_allows_upload_until_quic_connection_closes() {
+    timeout(Duration::from_secs(5), async {
+        let (endpoint, mut url) = quic_server(|_| {});
+        url.query_pairs_mut().append_pair("in", "127.0.0.1:1080");
+        let vector = crate::vector::VectorRuntime::new(url, Logger)
+            .unwrap()
+            .inner;
+        let admission = &vector.socks_client_admission;
+        let capacity = admission.available_permits();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(crate::vector::socks::serve_listener(
+            vector.clone(),
+            listener,
+            vector.shutdown.clone(),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let peer = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv, kind) =
+            read_first_request(&peer, &vector.client.credentials).await;
+        assert_eq!(kind, FlowKind::Tcp);
+        write_setup_result(&mut send, SetupResult::Ready)
+            .await
+            .unwrap();
+        let mut replies = [0; 12];
+        stream.read_exact(&mut replies).await.unwrap();
+        assert_eq!(&replies[..4], &[5, 0, 5, 0]);
+
+        send.finish().unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        let q = vector.client.quic.lock().await.as_ref().unwrap().1.clone();
+        q.draining.cancel();
+        stream.write_all(b"after").await.unwrap();
+        let mut upload = [0; 5];
+        recv.read_exact(&mut upload).await.unwrap();
+        assert_eq!(&upload, b"after");
+        assert_eq!(vector.stats.tcp_active.load(Ordering::Relaxed), 1);
+        assert_eq!(admission.available_permits(), capacity - 1);
+        assert_eq!(vector.buffers.cached_tcp_buffers(), 1);
+
+        peer.close(0u32.into(), b"test");
+        timeout(Duration::from_secs(1), async {
+            while admission.available_permits() != capacity {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("QUIC close did not release SOCKS admission");
+        assert_eq!(vector.stats.tcp_active.load(Ordering::Relaxed), 0);
+        assert_eq!(vector.buffers.cached_tcp_buffers(), 2);
+        drop(stream);
+        vector.shutdown.cancel();
+        serving.await.unwrap();
+        vector
+            .client
+            .close(Instant::now() + Duration::from_secs(1))
+            .await;
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_connection_concurrently()
@@ -15,7 +84,7 @@ async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_conn
         let connection = peer_endpoint.accept().await.unwrap().await.unwrap();
         let (mut send, _recv, kind) = read_first_request(&connection, &credentials).await;
         assert_eq!(kind, FlowKind::Udp);
-        write_flow_result(&mut send, SetupResult::FlowLimit.into())
+        write_setup_result(&mut send, SetupResult::FlowLimit)
             .await
             .unwrap();
         send.finish().unwrap();
@@ -25,7 +94,7 @@ async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_conn
                 crate::protocol::read_flow_start(&mut recv).await.unwrap(),
                 Some(FlowKind::Udp)
             );
-            write_flow_result(&mut send, FlowResult::Ready)
+            write_setup_result(&mut send, SetupResult::Ready)
                 .await
                 .unwrap();
             send.finish().unwrap();
@@ -111,7 +180,7 @@ async fn normal_tcp_and_udp_first_flows_pipeline_on_stream_zero_and_reuse_withou
                 if kind == FlowKind::Tcp {
                     assert_eq!(read_request(&mut recv).await.unwrap(), expected);
                 }
-                write_flow_result(&mut send, FlowResult::Ready)
+                write_setup_result(&mut send, SetupResult::Ready)
                     .await
                     .unwrap();
                 let _ = recv.read_to_end(0).await;
@@ -165,7 +234,7 @@ async fn server_initiated_stream_still_closes_vector_after_authentication() {
     let peer = tokio::spawn(async move {
         let connection = server_endpoint.accept().await.unwrap().await.unwrap();
         let (mut send, _recv, _) = read_first_request(&connection, &credentials).await;
-        write_flow_result(&mut send, FlowResult::Ready)
+        write_setup_result(&mut send, SetupResult::Ready)
             .await
             .unwrap();
         let (mut illegal, _) = connection.open_bi().await.unwrap();

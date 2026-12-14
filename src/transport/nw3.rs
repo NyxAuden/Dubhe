@@ -1,6 +1,6 @@
 //! NW3（Nowhere Protocol v3）Portal 适配。
 //!
-//! 协议线格式、TLS/QUIC 承载与转发逻辑直接复用 Nowhere 3.6.1（GPL-3.0-only）；
+//! 协议线格式、TLS/QUIC 承载与转发逻辑直接复用 Nowhere 3.6.2（GPL-3.0-only）；
 //! 本模块只负责把本内核的 [`Inbound::Nw3`] 配置翻译成 Portal URL 并构造驱动。
 
 use std::{io, net::SocketAddr, path::Path};

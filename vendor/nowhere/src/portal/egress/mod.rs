@@ -83,12 +83,13 @@ impl TlsConnection {
 pub(crate) async fn open_tcp(registry: &EgressRegistry, target: &Target) -> Result<TcpTunnel> {
     match registry.claim().await? {
         Selected::Quic(q) => {
-            let (send, recv) = open(q, FlowRequest::Tcp(target)).await?;
+            let (send, recv) = open(&q, FlowRequest::Tcp(target)).await?;
             Ok(TcpTunnel::new(
                 Box::pin(recv),
                 Box::pin(send),
                 Carrier::Quic,
                 TcpTunnelGuard { _flow: None },
+                Some(q.connection.clone()),
             ))
         }
         Selected::Tls(receiver) => {
@@ -103,6 +104,7 @@ pub(crate) async fn open_tcp(registry: &EgressRegistry, target: &Target) -> Resu
                 writer,
                 Carrier::TlsTcp,
                 TcpTunnelGuard { _flow: None },
+                None,
             ))
         }
     }
@@ -144,7 +146,7 @@ pub(crate) async fn open_udp(
 }
 
 async fn open(
-    q: Arc<QuicConnection>,
+    q: &Arc<QuicConnection>,
     request: FlowRequest<'_>,
 ) -> Result<(quinn::SendStream, quinn::RecvStream)> {
     let (mut send, mut recv) = q.connection.open_bi().await?;
@@ -164,11 +166,10 @@ async fn write_request(send: &mut quinn::SendStream, request: FlowRequest<'_>) -
 async fn ready(recv: &mut quinn::RecvStream) -> Result<()> {
     let result = tokio::time::timeout(
         crate::common::flow_setup_timeout(),
-        crate::protocol::read_flow_result(recv),
+        crate::protocol::read_setup_result(recv),
     )
     .await
     .context("Egress setup timeout")??;
-    let result = SetupResult::from(result);
     if result != SetupResult::Ready {
         return Err(crate::vector::OpenFlowError::Setup(result).into());
     }
