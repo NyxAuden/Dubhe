@@ -1015,13 +1015,15 @@ mod remaining_fields_tests {
     fn snell_userkey_mode_and_obfs_are_exported() {
         let node = one(json!({
             "type": "snell", "tag": "snell", "listen": "0.0.0.0:6160",
-            "psk": "snell-psk-v5", "version": 5,
+            "psk": "snell-psk-v6-long-enough-key-01", "version": 6,
+            "mode": "unshaped",
             "users": [{"name": "a", "userkey": "client-id-1"}]
         }));
         let mihomo = get(Target::Mihomo, &node);
         let proxy = &mihomo["proxies"][0];
-        assert_eq!(proxy["psk"], "snell-psk-v5");
-        assert_eq!(proxy["version"], 5);
+        assert_eq!(proxy["psk"], "snell-psk-v6-long-enough-key-01");
+        assert_eq!(proxy["version"], 6);
+        assert_eq!(proxy["mode"], "unshaped");
         assert_eq!(proxy["userkey"], "client-id-1");
     }
 
@@ -1042,14 +1044,16 @@ mod version_limit_tests {
     use dubhe_config::Config;
 
     #[test]
-    fn mihomo_rejects_snell_v6_because_the_binary_does_not_accept_it() {
-        // 文档写 1-6，但 mihomo v1.19.33 实测拒绝 v6，这里按实测行为处理。
+    fn mihomo_exports_snell_v6_and_rejects_v5_userkey() {
+        // Mihomo v1.19.35 正式支持 Snell v6（含 mode 与 userkey），但 v4/v5 不支持 userkey。
         let config = Config::from_json(
             &json!({
                 "version": 2,
                 "inbounds": [{
                     "type": "snell", "tag": "snell", "listen": "0.0.0.0:6160",
-                    "psk": "snell-psk-v6-long-enough", "version": 6
+                    "psk": "snell-psk-v6-long-enough", "version": 6,
+                    "mode": "default",
+                    "users": [{"name": "a", "userkey": "alice-key"}]
                 }],
                 "outbounds": [{"tag": "direct", "type": "direct"}],
                 "route": {"default": "direct"}
@@ -1058,14 +1062,37 @@ mod version_limit_tests {
         )
         .unwrap();
         let mut report = ExportReport::default();
-        let nodes = nodes(&config, "example.com", &mut report);
+        let v6_nodes = nodes(&config, "example.com", &mut report);
         let mut report = ExportReport::default();
-        let error = export(Target::Mihomo, &nodes, &mut report)
+        let parsed = export(Target::Mihomo, &v6_nodes, &mut report).unwrap();
+        assert_eq!(parsed["proxies"][0]["type"], "snell");
+        assert_eq!(parsed["proxies"][0]["version"], 6);
+        assert_eq!(parsed["proxies"][0]["mode"], "default");
+        assert_eq!(parsed["proxies"][0]["userkey"], "alice-key");
+
+        let v5_with_user = Config::from_json(
+            &json!({
+                "version": 2,
+                "inbounds": [{
+                    "type": "snell", "tag": "snell-v5", "listen": "0.0.0.0:6161",
+                    "psk": "snell-psk-v5", "version": 5,
+                    "users": [{"name": "a", "userkey": "alice-key"}]
+                }],
+                "outbounds": [{"tag": "direct", "type": "direct"}],
+                "route": {"default": "direct"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut report = ExportReport::default();
+        let v5_nodes = nodes(&v5_with_user, "example.com", &mut report);
+        let mut report = ExportReport::default();
+        let error = export(Target::Mihomo, &v5_nodes, &mut report)
             .unwrap_err()
             .to_string();
         assert!(error.contains("没有可用节点"), "{error}");
         assert!(
-            report.notes.iter().any(|note| note.contains("Snell v6")),
+            report.notes.iter().any(|note| note.contains("userkey")),
             "{:?}",
             report.notes
         );

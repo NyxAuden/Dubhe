@@ -35,7 +35,7 @@ use crate::config::OutboundReality;
 use crate::controlled::Controlled;
 
 const REALITY_INFO: &[u8] = b"REALITY";
-const DEFAULT_VERSION: [u8; 3] = [26, 10, 31];
+const DEFAULT_VERSION: [u8; 3] = [26, 11, 9];
 const X25519_LEN: usize = 32;
 const MLKEM_PUBLIC_LEN: usize = 1184;
 const MLKEM_CIPHERTEXT_LEN: usize = 1088;

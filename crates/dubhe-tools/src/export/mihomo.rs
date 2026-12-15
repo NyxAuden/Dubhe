@@ -134,21 +134,28 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
                 obfs_mode,
             },
         ) => {
-            // Mihomo v1.19.33 的 Snell 只到 v5；v6 会被内核拒绝
-            // （文档写的是 1-6，与实测不符）。
-            if *version > 5 {
-                return Err(format!("Mihomo 不支持 Snell v{version}（最高 v5）"));
+            // Mihomo v1.19.35 支持 Snell v1..v6，其中 userkey 与 mode 仅允许在 v6 下配置，
+            // 且 v6 不允许搭配 simple-obfs（http/tls）。
+            if *version == 0 || *version > 6 {
+                return Err(format!("Mihomo 不支持 Snell v{version}（仅支持 v1–v6）"));
+            }
+            if *version != 6 && userkey.is_some() {
+                return Err("Mihomo 仅在 Snell v6 下支持 userkey".to_owned());
+            }
+            if *version == 6 && obfs_mode.as_deref().is_some_and(|m| m != "none") {
+                return Err("Mihomo Snell v6 不支持 simple-obfs".to_owned());
             }
             out.insert("type".into(), json!("snell"));
             out.insert("psk".into(), json!(psk));
             out.insert("version".into(), json!(version));
-            if let Some(userkey) = userkey {
-                out.insert("userkey".into(), json!(userkey));
-            }
-            if let Some(mode) = mode {
-                out.insert("mode".into(), json!(mode));
-            }
-            if let Some(obfs) = obfs_mode {
+            if *version == 6 {
+                if let Some(userkey) = userkey {
+                    out.insert("userkey".into(), json!(userkey));
+                }
+                if let Some(mode) = mode {
+                    out.insert("mode".into(), json!(mode));
+                }
+            } else if let Some(obfs) = obfs_mode.as_deref().filter(|m| *m != "none") {
                 out.insert("obfs-opts".into(), json!({"mode": obfs}));
             }
         }

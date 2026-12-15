@@ -3,13 +3,16 @@
 本页只记录**可复核的事实**，以及**由事实直接得出的差距**。每条都标证据等级，
 不写推测。
 
-固定基线：
+固定基线（2026-12-15 复核并完成实机互操作验收）：
 
 | 上游 | 版本 | commit |
 |---|---|---|
-| XTLS/Xray-core | v26.10.31 | `a4a3dff5b20c2faae567b742c172c7b95e75c083` |
-| SagerNet/sing-box | v1.14.4 | 见 `docs/reference-clients.md` |
-| SagerNet/sing | `v0.9.7-0.20261023115459-5dc452e537bf` | sing-box v1.14.4 的 `go.mod` 指定 |
+| XTLS/Xray-core | v26.11.9 | `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` |
+| SagerNet/sing-box | v1.14.9 | `45705f2fd5aaece9b64ee55802b5ec04e658c6a0` |
+| SagerNet/sing | `v0.9.7-0.20261206004712-46da6330808e` | sing-box v1.14.9 的 `go.mod` 指定 |
+| MetaCubeX/mihomo | v1.19.35 | `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` |
+
+> 注：初版源码摘录核对自 `Xray-core v26.10.31`（`a4a3dff5...`）与 `sing-box v1.14.4`（`c005f353...`）；2026-12-15 已复核升级至上述最新稳定版并确认下述协议与路由语义未发生破坏性变化，同时同步吸收了 Mihomo `v1.19.34`/`v1.19.35` 新增的 Snell v6（`mode` + `userkey`）客户端支持（**A** `adapter/outbound/snell.go` 提交 `f1f640b1`、`d569d9eb`，**C** `mihomo_snell_v6_authentication` 实机通过）。
 
 ## 证据等级
 

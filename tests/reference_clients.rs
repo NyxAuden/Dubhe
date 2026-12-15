@@ -38,10 +38,13 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const NEGATIVE_DEADLINE: Duration = Duration::from_secs(20);
 const WRONG_PASSWORD: &str = "deliberately-wrong-reference-test-password";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-/// Snell v4 的 psk。Mihomo 支持 v1–v5 但拒绝 v6；
-/// sing-box 1.14.4 只支持 v4/v6。交集只有 v4。
+/// Snell v4 与 v6 的 psk / userkey。Mihomo v1.19.35 支持 v1–v6（v6 含 mode/userkey）；
+/// sing-box 1.14.9 支持 v4 与 v6（含 mode/userkey）。
 const SNELL_PSK: &str = "snell-reference-test-psk";
 const WRONG_PSK: &str = "deliberately-wrong-snell-psk";
+const SNELL_V6_PSK: &str = "0123456789abcdef0123456789abcdef";
+const SNELL_V6_USERKEY: &str = "snell-v6-reference-userkey";
+const WRONG_SNELL_USERKEY: &str = "deliberately-wrong-snell-userkey";
 const WRONG_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30812";
 /// VLESS Encryption 的固定密钥对，由 `xray vlessenc` 生成后固化。
 ///
@@ -93,6 +96,8 @@ enum Protocol {
     Hysteria2,
     Tuic,
     Snell,
+    /// Snell v6（`version: 6`, `mode: "default"`, per-user `userkey`）。
+    SnellV6,
     AnyTls,
     Naive,
     ShadowTls,
@@ -117,7 +122,7 @@ impl Protocol {
             Self::Vmess => "vmess",
             Self::Hysteria2 => "hysteria2",
             Self::Tuic => "tuic",
-            Self::Snell => "snell",
+            Self::Snell | Self::SnellV6 => "snell",
             Self::AnyTls => "anytls",
             Self::Naive => "naive",
             Self::ShadowTls => "shadowtls",
@@ -137,6 +142,7 @@ impl Protocol {
             Self::VlessQuic => "vless-quic",
             Self::VlessEncryption => "vless-encryption",
             Self::VlessReality => "vless-reality",
+            Self::SnellV6 => "snell-v6",
             _ => self.name(),
         }
     }
@@ -163,6 +169,8 @@ impl Protocol {
             ) => PASSWORD,
             (Self::Snell, Scenario::WrongCredential) => WRONG_PSK,
             (Self::Snell, _) => SNELL_PSK,
+            (Self::SnellV6, Scenario::WrongCredential) => WRONG_SNELL_USERKEY,
+            (Self::SnellV6, _) => SNELL_V6_USERKEY,
             (
                 Self::Vless
                 | Self::VlessXudp
@@ -228,7 +236,7 @@ impl Protocol {
     fn uses_tls(self) -> bool {
         // Snell 无 TLS；REALITY 的证书不是常规 TLS 校验，而由临时证书
         // HMAC + 目标证书链决定，因此 `untrusted-certificate` 场景不适用。
-        !matches!(self, Self::Snell | Self::VlessReality)
+        !matches!(self, Self::Snell | Self::SnellV6 | Self::VlessReality)
     }
 
     /// 该参考客户端是否实现了此协议。
@@ -246,35 +254,37 @@ impl Protocol {
     /// 否则会被误读成「该客户端不支持 VLESS」。
     fn unsupported_reason(self, client: &str) -> Option<&'static str> {
         match self {
-            Self::Hysteria2 | Self::Tuic | Self::Snell | Self::AnyTls if client == "xray" => {
-                Some("Xray v26.10.31 没有该协议出站")
+            Self::Hysteria2 | Self::Tuic | Self::Snell | Self::SnellV6 | Self::AnyTls
+                if client == "xray" =>
+            {
+                Some("Xray v26.11.9 没有该协议出站")
             }
-            Self::Naive if client == "mihomo" => Some("Mihomo v1.19.33 没有 naive 代理类型"),
+            Self::Naive if client == "mihomo" => Some("Mihomo v1.19.35 没有 naive 代理类型"),
             // sing-box 的 naive 出站通过 cgo 调用 Cronet C API，运行时 dlopen
             // libcronet.so；官方 release 二进制不带该库，启动即
             // `FATAL create service: initialize outbound[0]: cronet: library not found`，
             // 从未发起连接。实测 3/3 稳定复现，与 Dubhe 服务端行为无关。
             Self::Naive if client == "sing-box" => {
-                Some("sing-box 1.14.4 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
+                Some("sing-box 1.14.9 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
             }
-            Self::ShadowTls if client == "xray" => Some("Xray v26.10.31 没有 ShadowTLS"),
+            Self::ShadowTls if client == "xray" => Some("Xray v26.11.9 没有 ShadowTLS"),
             Self::VlessXhttp if client == "sing-box" => {
-                Some("sing-box 1.14.4 的 v2ray transport 无 xhttp")
+                Some("sing-box 1.14.9 的 v2ray transport 无 xhttp")
             }
-            // Xray v26.10.31 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
+            // Xray v26.11.9 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
             Self::VlessHttp if client == "xray" => {
-                Some("Xray v26.10.31 已移除 http transport，改用 XHTTP")
+                Some("Xray v26.11.9 已移除 http transport，改用 XHTTP")
             }
             Self::VlessQuic if client == "xray" => {
-                Some("Xray v26.10.31 已移除旧 QUIC transport，改用 XHTTP H3")
+                Some("Xray v26.11.9 已移除旧 QUIC transport，改用 XHTTP H3")
             }
-            // Mihomo v1.19.33 的 VLESS 出站只有 ws/http(h2)/xhttp/grpc 分支，无 kcp/quic。
+            // Mihomo v1.19.35 的 VLESS 出站只有 ws/http(h2)/xhttp/grpc 分支，无 kcp/quic。
             Self::VlessKcp | Self::VlessQuic if client == "mihomo" => {
-                Some("Mihomo v1.19.33 的 VLESS 出站无 kcp/quic 分支")
+                Some("Mihomo v1.19.35 的 VLESS 出站无 kcp/quic 分支")
             }
-            // sing-box 1.14.4 的 v2ray transport 无 kcp。
+            // sing-box 1.14.9 的 v2ray transport 无 kcp。
             Self::VlessKcp if client == "sing-box" => {
-                Some("sing-box 1.14.4 的 v2ray transport 无 kcp")
+                Some("sing-box 1.14.9 的 v2ray transport 无 kcp")
             }
             // sing-box 与 Mihomo 的 VLESS 出站没有 encryption 字段的实现
             // （sing-box option/vless.go 无该字段；Mihomo VlessOption 无该字段），
@@ -395,6 +405,17 @@ impl Protocol {
                     "listen": "127.0.0.1:0",
                     "psk": SNELL_PSK,
                     "version": 4
+                });
+            }
+            Self::SnellV6 => {
+                inbound = json!({
+                    "type": "snell",
+                    "tag": self.mode(),
+                    "listen": "127.0.0.1:0",
+                    "psk": SNELL_V6_PSK,
+                    "version": 6,
+                    "mode": "default",
+                    "users": [{"name": "test", "userkey": SNELL_V6_USERKEY}]
                 });
             }
             Self::Naive => {
@@ -802,6 +823,7 @@ impl Scenario {
                 | Protocol::ShadowTls,
             ) => "wrong-password",
             (Self::WrongCredential, Protocol::Snell) => "wrong-psk",
+            (Self::WrongCredential, Protocol::SnellV6) => "wrong-userkey",
             (
                 Self::WrongCredential,
                 Protocol::Vless
@@ -960,9 +982,14 @@ fn client_config(
                     proxy["reduce-rtt"] = json!(false);
                 }
                 Protocol::Snell => {
-                    // v4 是 Mihomo（v1–v5）与 sing-box 1.14.4（v4/v6）的交集。
                     proxy["psk"] = json!(credential);
                     proxy["version"] = json!(4);
+                }
+                Protocol::SnellV6 => {
+                    proxy["psk"] = json!(SNELL_V6_PSK);
+                    proxy["version"] = json!(6);
+                    proxy["mode"] = json!("default");
+                    proxy["userkey"] = json!(credential);
                 }
                 Protocol::AnyTls => {
                     proxy["password"] = json!(credential);
@@ -1082,9 +1109,15 @@ fn client_config(
                     outbound["zero_rtt_handshake"] = json!(false);
                 }
                 Protocol::Snell => {
-                    // sing-box 的 Snell 走公共 tls 段（本内核入站无 TLS）。
                     outbound["version"] = json!(4);
                     outbound["psk"] = json!(credential);
+                    outbound["reuse"] = json!(false);
+                }
+                Protocol::SnellV6 => {
+                    outbound["version"] = json!(6);
+                    outbound["psk"] = json!(SNELL_V6_PSK);
+                    outbound["mode"] = json!("default");
+                    outbound["userkey"] = json!(credential);
                     outbound["reuse"] = json!(false);
                 }
                 Protocol::AnyTls => {
@@ -1103,7 +1136,7 @@ fn client_config(
             }
             // Snell 没有 TLS；sing-box 的 snell 出站不接受 tls 字段，
             // 而公共模板带上了它，必须移除。
-            if matches!(protocol, Protocol::Snell) {
+            if matches!(protocol, Protocol::Snell | Protocol::SnellV6) {
                 outbound.as_object_mut().expect("对象").remove("tls");
             }
             json!({
@@ -1154,6 +1187,7 @@ fn client_config(
                 Protocol::Hysteria2
                 | Protocol::Tuic
                 | Protocol::Snell
+                | Protocol::SnellV6
                 | Protocol::AnyTls
                 | Protocol::Naive
                 | Protocol::ShadowTls => unreachable!("Xray 不支持该协议"),
@@ -1168,6 +1202,7 @@ fn client_config(
                 | Protocol::Hysteria2
                 | Protocol::Tuic
                 | Protocol::Snell
+                | Protocol::SnellV6
                 | Protocol::AnyTls
                 | Protocol::Naive
                 | Protocol::ShadowTls => json!({"enabled": false}),
@@ -1581,6 +1616,7 @@ async fn positive_udp(proxy: SocketAddr, protocol: Protocol) -> Result<Value> {
         | Protocol::Hysteria2
         | Protocol::Tuic
         | Protocol::Snell
+        | Protocol::SnellV6
         | Protocol::AnyTls
         | Protocol::Naive
         | Protocol::ShadowTls => 2,
@@ -1832,6 +1868,47 @@ async fn socks_connect(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
         "SOCKS 探测 CONNECT 被拒绝：code={}",
         header[1]
     );
+    match header[3] {
+        1 => {
+            let mut rest = [0u8; 6];
+            timeout(Duration::from_millis(500), stream.read_exact(&mut rest))
+                .await
+                .context("SOCKS 探测读取 IPv4 绑定地址超时")?
+                .context("SOCKS 探测读取 IPv4 绑定地址失败")?;
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            timeout(Duration::from_millis(500), stream.read_exact(&mut len))
+                .await
+                .context("SOCKS 探测读取域名长度超时")?
+                .context("SOCKS 探测读取域名长度失败")?;
+            let mut rest = vec![0u8; usize::from(len[0]) + 2];
+            timeout(Duration::from_millis(500), stream.read_exact(&mut rest))
+                .await
+                .context("SOCKS 探测读取域名绑定地址超时")?
+                .context("SOCKS 探测读取域名绑定地址失败")?;
+        }
+        4 => {
+            let mut rest = [0u8; 18];
+            timeout(Duration::from_millis(500), stream.read_exact(&mut rest))
+                .await
+                .context("SOCKS 探测读取 IPv6 绑定地址超时")?
+                .context("SOCKS 探测读取 IPv6 绑定地址失败")?;
+        }
+        atyp => bail!("SOCKS 探测应答地址类型无效：atyp={atyp}"),
+    }
+    // sing-box / Xray 在 Shadowsocks、Snell、VLESS 等协议上采用延迟拨号（early data），
+    // 只有客户端写入首个应用字节后才会真正连接代理与目标。
+    stream
+        .write_all(b"p")
+        .await
+        .context("SOCKS 探测写入探针字节失败")?;
+    let mut echoed = [0u8; 1];
+    timeout(Duration::from_millis(500), stream.read_exact(&mut echoed))
+        .await
+        .context("SOCKS 探测读取回显超时")?
+        .context("SOCKS 探测读取回显失败")?;
+    ensure!(echoed == *b"p", "SOCKS 探测回显字节不匹配");
     Ok(())
 }
 
@@ -2190,10 +2267,13 @@ async fn run_scenarios(
             // 私钥 + 客户端公钥派生，证书链来自 target 的真实握手）。
             if !matches!(
                 protocol,
-                Protocol::Snell | Protocol::VlessKcp | Protocol::VlessReality
+                Protocol::Snell | Protocol::SnellV6 | Protocol::VlessKcp | Protocol::VlessReality
             ) {
-                inbound["certificate"] = json!(cert_path);
-                inbound["private_key"] = json!(key_path);
+                inbound["security"] = json!({
+                    "type": "tls",
+                    "certificate": cert_path,
+                    "private_key": key_path,
+                });
             }
             // Naive 的 cronet 客户端会把 server 当域名解析（上游硬编码
             // `RemoteIsDomain: true`），本机 localhost 同时解析出 127.0.0.1
@@ -2589,6 +2669,7 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
                 Protocol::Trojan => "password",
                 Protocol::Hysteria2 | Protocol::Tuic => "password",
                 Protocol::Snell => "psk",
+                Protocol::SnellV6 => "userkey",
                 Protocol::AnyTls | Protocol::Naive | Protocol::ShadowTls => "password",
                 Protocol::Vless
                 | Protocol::VlessXudp
@@ -2651,6 +2732,7 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
                             Protocol::Hysteria2
                             | Protocol::Tuic
                             | Protocol::Snell
+                            | Protocol::SnellV6
                             | Protocol::AnyTls
                             | Protocol::Naive
                             | Protocol::ShadowTls => unreachable!("Xray 不支持该协议"),
@@ -3349,7 +3431,7 @@ async fn sing_box_hysteria2_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.10.31 没有 hysteria2 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.11.9 没有 hysteria2 协议；此用例应显式跳过"]
 async fn xray_hysteria2_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Hysteria2).await
 }
@@ -3367,15 +3449,21 @@ async fn sing_box_tuic_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.10.31 没有 tuic 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.11.9 没有 tuic 协议；此用例应显式跳过"]
 async fn xray_tuic_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Tuic).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "需要已校验官方客户端和执行许可；v4 是两边交集（Mihomo v1-5 / sing-box v4,v6）"]
+#[ignore = "需要已校验官方客户端和执行许可"]
 async fn mihomo_snell_v4_authentication() -> Result<()> {
     real_interop("mihomo", Protocol::Snell).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "需要已校验官方客户端和执行许可；Mihomo v1.19.35 Snell v6 + mode + userkey"]
+async fn mihomo_snell_v6_authentication() -> Result<()> {
+    real_interop("mihomo", Protocol::SnellV6).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3385,7 +3473,13 @@ async fn sing_box_snell_v4_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.10.31 没有 snell 协议；此用例应显式跳过"]
+#[ignore = "需要已校验官方客户端和执行许可；sing-box 1.14.9 Snell v6 + mode + userkey"]
+async fn sing_box_snell_v6_authentication() -> Result<()> {
+    real_interop("sing-box", Protocol::SnellV6).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Xray v26.11.9 没有 snell 协议；此用例应显式跳过"]
 async fn xray_snell_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Snell).await
 }
@@ -3403,7 +3497,7 @@ async fn sing_box_anytls_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.10.31 没有 anytls 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.11.9 没有 anytls 协议；此用例应显式跳过"]
 async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::AnyTls).await
 }
@@ -3437,13 +3531,13 @@ async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
 /// 这不是 dubhe 服务端行为的结论；若改用带 libcronet.so 的构建，应恢复
 /// 该用例对这一组合的验证。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "sing-box 1.14.4 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
+#[ignore = "sing-box 1.14.9 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
 async fn sing_box_naive_is_explicitly_skipped() -> Result<()> {
     real_interop("sing-box", Protocol::Naive).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Mihomo v1.19.33 没有 naive 代理类型；此用例应显式跳过"]
+#[ignore = "Mihomo v1.19.35 没有 naive 代理类型；此用例应显式跳过"]
 async fn mihomo_naive_is_explicitly_skipped() -> Result<()> {
     real_interop("mihomo", Protocol::Naive).await
 }
@@ -3488,7 +3582,7 @@ async fn sing_box_shadowtls_tcp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.10.31 没有 ShadowTLS；此用例应显式跳过"]
+#[ignore = "Xray v26.11.9 没有 ShadowTLS；此用例应显式跳过"]
 async fn xray_shadowtls_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::ShadowTls).await
 }

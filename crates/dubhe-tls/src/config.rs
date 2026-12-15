@@ -209,7 +209,7 @@ pub struct OutboundReality {
     pub short_id: String,
     /// SNI 与 REALITY serverName；必须是 DNS 名，不能是 IP。
     pub server_name: String,
-    /// 客户端版本三元组，例如 `26.10.31`；缺省使用当前固定基线。
+    /// 客户端版本三元组，例如 `26.11.9`；缺省使用当前固定基线。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// 可选的 ML-DSA-65 服务端临时证书公钥（base64）；启用后校验证书
