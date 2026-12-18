@@ -124,10 +124,16 @@ impl Limits {
             );
         }
         // 0 是显式的「不限制」，与其它非零超时字段不同。
-        ensure!(
-            self.idle_timeout_ms <= 86_400_000,
-            "limits.idle_timeout_ms 不得超过一天（0 表示不限制）"
-        );
+        for (field, value) in [
+            ("idle_timeout_ms", self.idle_timeout_ms),
+            ("uplink_only_ms", self.uplink_only_ms),
+            ("downlink_only_ms", self.downlink_only_ms),
+        ] {
+            ensure!(
+                value <= 86_400_000,
+                "limits.{field} 不得超过一天（0 表示不限制）"
+            );
+        }
         Ok(())
     }
 }

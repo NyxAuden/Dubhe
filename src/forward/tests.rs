@@ -129,6 +129,96 @@ mod lease_tests {
     fn zero_idle_timeout_disables_the_limit() {
         let stats = Stats::with_idle_timeout(0);
         assert!(stats.idle_timeout().is_none());
+        assert!(stats.uplink_only_timeout().is_none());
+        assert!(stats.downlink_only_timeout().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_half_close_reaps_stalled_downlink_at_downlink_only_ms() {
+        // 客户端发送 FIN 后目标一直沉默：应在 downlink_only_ms（150ms）内回收，而非等满 10s idle。
+        let stats = Arc::new(Stats::with_timeouts(10_000, 100, 150));
+        let (client, client_peer) = tokio::io::duplex(64);
+        let (target, mut target_peer) = tokio::io::duplex(64);
+        let (client_rd, mut client_wr) = tokio::io::split(client_peer);
+        let relay = tokio::spawn(relay(client, target, stats));
+
+        client_wr.write_all(b"req").await.unwrap();
+        let mut req = [0u8; 3];
+        target_peer.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"req");
+
+        // 仅关闭客户端写方向（半关闭），保持读方向与目标端均不关闭。
+        client_wr.shutdown().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = relay
+            .await
+            .expect("中继任务不应 panic")
+            .expect_err("半关闭静默连接必须超时回收");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "半关闭应按 downlink_only_ms 回收，实际耗时 {:?}",
+            started.elapsed()
+        );
+        drop((client_rd, target_peer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_half_close_reaps_stalled_uplink_at_uplink_only_ms() {
+        // 目标发送 FIN 后客户端一直沉默：应在 uplink_only_ms（120ms）内回收。
+        let stats = Arc::new(Stats::with_timeouts(10_000, 120, 5_000));
+        let (client, mut client_peer) = tokio::io::duplex(64);
+        let (target, target_peer) = tokio::io::duplex(64);
+        let (target_rd, mut target_wr) = tokio::io::split(target_peer);
+        let relay = tokio::spawn(relay(client, target, stats));
+
+        target_wr.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        client_peer.read_exact(&mut buf).await.unwrap();
+        target_wr.shutdown().await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let err = relay
+            .await
+            .expect("中继任务不应 panic")
+            .expect_err("下行关闭后上行静默必须超时回收");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "半关闭应按 uplink_only_ms 回收，实际耗时 {:?}",
+            started.elapsed()
+        );
+        drop((target_rd, client_peer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_half_close_keeps_active_streaming_download_alive() {
+        // 客户端发 FIN 后，只要目标持续有下行数据流（超过 downlink_only_ms），绝不能误杀合法下载。
+        let stats = Arc::new(Stats::with_timeouts(10_000, 100, 120));
+        let (client, client_peer) = tokio::io::duplex(64);
+        let (target, mut target_peer) = tokio::io::duplex(64);
+        let (mut client_rd, mut client_wr) = tokio::io::split(client_peer);
+        let relay = tokio::spawn(relay(client, target, stats));
+
+        client_wr.write_all(b"get").await.unwrap();
+        client_wr.shutdown().await.unwrap();
+        let mut req = [0u8; 3];
+        target_peer.read_exact(&mut req).await.unwrap();
+        assert_eq!(target_peer.read(&mut req).await.unwrap(), 0);
+
+        // 持续 400ms（> 3x downlink_only_ms），每 40ms 稳定吐出下行数据块。
+        for _ in 0..10 {
+            target_peer.write_all(b"chunk").await.unwrap();
+            let mut got = [0u8; 5];
+            client_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"chunk");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        target_peer.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(client_rd.read(&mut eof).await.unwrap(), 0);
+        let res = relay.await.expect("中继任务不应 panic");
+        assert!(res.is_ok(), "合法半关闭持续下载不应中断: {res:?}");
     }
 
     #[tokio::test]

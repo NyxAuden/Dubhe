@@ -291,6 +291,8 @@ where
 {
     let _flow = stats.enter(Gauge::Tcp);
     let idle = stats.idle_timeout();
+    let uplink_only = stats.uplink_only_timeout();
+    let downlink_only = stats.downlink_only_timeout();
     let client = Counted {
         inner: client,
         stats: stats.clone(),
@@ -301,7 +303,16 @@ where
         stats,
         uplink: true,
     };
-    copy_with_idle_sizes(client, target, idle, uplink, downlink).await
+    copy_with_timeouts_sizes(
+        client,
+        target,
+        idle,
+        uplink_only,
+        downlink_only,
+        uplink,
+        downlink,
+    )
+    .await
 }
 
 /// 带空闲超时的双向复制；供不经 `relay` 的中继路径复用同一语义。
@@ -311,14 +322,108 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let (uplink, downlink) = relay_blocks();
-    copy_with_idle_sizes(client, target, idle, uplink, downlink).await
+    copy_with_timeouts_sizes(client, target, idle, None, None, uplink, downlink).await
 }
 
-/// 同 [`copy_with_idle`]，但两个方向可以各自指定块大小。
-async fn copy_with_idle_sizes<S, T>(
+/// 支持双向空闲超时与单向半关闭收紧（`uplink_only` / `downlink_only`）的无系统调用看门狗。
+///
+/// 每次读写成功只置位原子活跃标志（已在位时仅做 Relaxed 读，零时钟系统调用）；
+/// 一旦某个方向完成写端关闭（半关闭），看门狗立即切换至对应的更短空闲上限并重新起算窗口，
+/// 只要剩余方向仍有字节持续流动就不会中断，彻底避免半关闭僵尸连接长占槽位。
+pub(super) struct RelayWatchdog {
+    active: std::sync::atomic::AtomicBool,
+    limit_ms: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl RelayWatchdog {
+    pub(super) fn new(idle: Option<Duration>) -> Arc<Self> {
+        let initial_ms = idle.map_or(0, duration_to_nonzero_ms);
+        Arc::new(Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            limit_ms: std::sync::atomic::AtomicU64::new(initial_ms),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    #[inline]
+    pub(super) fn mark_active(&self) {
+        if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            self.active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 某个方向已完成写端关闭（半关闭），将空闲上限收紧为 `half_close`（不放宽更严的既有上限）。
+    pub(super) fn tighten(&self, half_close: Option<Duration>) {
+        let Some(duration) = half_close else {
+            return;
+        };
+        let next_ms = duration_to_nonzero_ms(duration);
+        let mut current = self.limit_ms.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current != 0 && current <= next_ms {
+                return;
+            }
+            match self.limit_ms.compare_exchange_weak(
+                current,
+                next_ms,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.notify.notify_one();
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(super) async fn wait(&self) {
+        let mut last_active = Instant::now();
+        loop {
+            let limit_ms = self.limit_ms.load(std::sync::atomic::Ordering::Acquire);
+            if limit_ms == 0 {
+                self.notify.notified().await;
+                self.active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                last_active = Instant::now();
+                continue;
+            }
+            let limit = Duration::from_millis(limit_ms);
+            // 检查间隔取空闲上限的四分之一，兼顾及时性与定时器开销。
+            let tick = (limit / 4).max(Duration::from_millis(1));
+            tokio::select! {
+                () = tokio::time::sleep(tick) => {
+                    if self.active.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        last_active = Instant::now();
+                    } else if last_active.elapsed() >= limit {
+                        return;
+                    }
+                }
+                () = self.notify.notified() => {
+                    self.active
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    last_active = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+fn duration_to_nonzero_ms(duration: Duration) -> u64 {
+    let millis = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+    millis.max(1)
+}
+
+/// 同 [`copy_with_idle`]，支持不对称块大小以及单向半关闭空闲收紧。
+async fn copy_with_timeouts_sizes<S, T>(
     client: S,
     target: T,
     idle: Option<Duration>,
+    uplink_only: Option<Duration>,
+    downlink_only: Option<Duration>,
     uplink: usize,
     downlink: usize,
 ) -> io::Result<()>
@@ -326,48 +431,45 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(idle) = idle else {
+    if idle.is_none() && uplink_only.is_none() && downlink_only.is_none() {
         let mut client = client;
         let mut target = target;
         tokio::io::copy_bidirectional_with_sizes(&mut client, &mut target, uplink, downlink)
             .await?;
         return Ok(());
-    };
-    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let watchdog = RelayWatchdog::new(idle);
     let mut client = Activity {
         inner: client,
-        active: active.clone(),
+        watchdog: watchdog.clone(),
+        // `client.poll_shutdown` 表示 target→client（下行）已结束，仅剩上行开放 → 收紧为 `uplink_only`。
+        on_shutdown_timeout: uplink_only,
+        shutdown_fired: false,
     };
     let mut target = Activity {
         inner: target,
-        active: active.clone(),
+        watchdog: watchdog.clone(),
+        // `target.poll_shutdown` 表示 client→target（上行）已结束，仅剩下行开放 → 收紧为 `downlink_only`。
+        on_shutdown_timeout: downlink_only,
+        shutdown_fired: false,
     };
     tokio::select! {
         result = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut target, uplink, downlink) => {
             result?;
         }
-        () = idle_watchdog(active, idle) => {
+        () = watchdog.wait() => {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "中继空闲超时"));
         }
     }
     Ok(())
 }
 
-/// 每次读写成功只置位原子活跃标志（已在位时只做 Relaxed 读，零时钟系统调用）；
-/// 由看门狗按 `idle / 4` 周期清零并衡量单调耗时。
+/// 每次读写成功只置位原子活跃标志（零系统调用）；本侧写端完成关闭后通知看门狗收紧半关闭上限。
 struct Activity<T> {
     inner: T,
-    active: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl<T> Activity<T> {
-    #[inline]
-    fn mark_active(&self) {
-        if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
-            self.active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    watchdog: Arc<RelayWatchdog>,
+    on_shutdown_timeout: Option<Duration>,
+    shutdown_fired: bool,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
@@ -381,7 +483,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
         if let std::task::Poll::Ready(Ok(())) = &result
             && buf.filled().len() > before
         {
-            self.mark_active();
+            self.watchdog.mark_active();
         }
         result
     }
@@ -397,7 +499,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
         if let std::task::Poll::Ready(Ok(n)) = &result
             && *n > 0
         {
-            self.mark_active();
+            self.watchdog.mark_active();
         }
         result
     }
@@ -413,7 +515,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        let result = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let std::task::Poll::Ready(Ok(())) = &result
+            && !self.shutdown_fired
+        {
+            self.shutdown_fired = true;
+            self.watchdog.tighten(self.on_shutdown_timeout);
+        }
+        result
     }
 
     // 必须转发：默认实现会退化为非 vectored 写入，改变底层分块与时序，
@@ -427,26 +536,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
         if let std::task::Poll::Ready(Ok(written)) = &result
             && *written > 0
         {
-            self.mark_active();
+            self.watchdog.mark_active();
         }
         result
     }
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
-    }
-}
-
-pub(super) async fn idle_watchdog(active: Arc<std::sync::atomic::AtomicBool>, idle: Duration) {
-    let mut last_active = Instant::now();
-    // 检查间隔取空闲上限的四分之一，兼顾及时性与定时器开销。
-    let tick = (idle / 4).max(Duration::from_millis(1));
-    loop {
-        tokio::time::sleep(tick).await;
-        if active.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            last_active = Instant::now();
-        } else if last_active.elapsed() >= idle {
-            return;
-        }
     }
 }

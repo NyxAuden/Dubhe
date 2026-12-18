@@ -28,11 +28,11 @@ ARTIFACTS = ROOT / ".test-artifacts"
 API = "https://api.github.com"
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_EXTRACTED = 512 * 1024 * 1024
-# Mihomo / sing-box / Xray pinned to latest stable releases on 2026-12-14.
+# Mihomo / sing-box / Xray pinned to latest stable releases on 2026-12-18.
 # 资源文件名按平台展开：`{platform}` 由 detect_platform() 给出。
 CLIENTS = (
     ("mihomo", "MetaCubeX/mihomo", "v1.19.35", "mihomo-{platform}-v1.19.35.gz", "mihomo", "-v"),
-    ("sing-box", "SagerNet/sing-box", "v1.14.9", "sing-box-1.14.9-{platform}.tar.gz", "sing-box", "version"),
+    ("sing-box", "SagerNet/sing-box", "v1.14.10", "sing-box-1.14.10-{platform}.tar.gz", "sing-box", "version"),
     ("xray", "XTLS/Xray-core", "v26.11.9", "Xray-{xray_platform}.zip", "xray", "version"),
 )
 

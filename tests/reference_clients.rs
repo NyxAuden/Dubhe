@@ -39,7 +39,7 @@ const NEGATIVE_DEADLINE: Duration = Duration::from_secs(20);
 const WRONG_PASSWORD: &str = "deliberately-wrong-reference-test-password";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 /// Snell v4 与 v6 的 psk / userkey。Mihomo v1.19.35 支持 v1–v6（v6 含 mode/userkey）；
-/// sing-box 1.14.9 支持 v4 与 v6（含 mode/userkey）。
+/// sing-box 1.14.10 支持 v4 与 v6（含 mode/userkey）。
 const SNELL_PSK: &str = "snell-reference-test-psk";
 const WRONG_PSK: &str = "deliberately-wrong-snell-psk";
 const SNELL_V6_PSK: &str = "0123456789abcdef0123456789abcdef";
@@ -265,11 +265,11 @@ impl Protocol {
             // `FATAL create service: initialize outbound[0]: cronet: library not found`，
             // 从未发起连接。实测 3/3 稳定复现，与 Dubhe 服务端行为无关。
             Self::Naive if client == "sing-box" => {
-                Some("sing-box 1.14.9 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
+                Some("sing-box 1.14.10 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
             }
             Self::ShadowTls if client == "xray" => Some("Xray v26.11.9 没有 ShadowTLS"),
             Self::VlessXhttp if client == "sing-box" => {
-                Some("sing-box 1.14.9 的 v2ray transport 无 xhttp")
+                Some("sing-box 1.14.10 的 v2ray transport 无 xhttp")
             }
             // Xray v26.11.9 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
             Self::VlessHttp if client == "xray" => {
@@ -282,9 +282,9 @@ impl Protocol {
             Self::VlessKcp | Self::VlessQuic if client == "mihomo" => {
                 Some("Mihomo v1.19.35 的 VLESS 出站无 kcp/quic 分支")
             }
-            // sing-box 1.14.9 的 v2ray transport 无 kcp。
+            // sing-box 1.14.10 的 v2ray transport 无 kcp。
             Self::VlessKcp if client == "sing-box" => {
-                Some("sing-box 1.14.9 的 v2ray transport 无 kcp")
+                Some("sing-box 1.14.10 的 v2ray transport 无 kcp")
             }
             // sing-box 与 Mihomo 的 VLESS 出站没有 encryption 字段的实现
             // （sing-box option/vless.go 无该字段；Mihomo VlessOption 无该字段），
@@ -752,7 +752,7 @@ fn reference_client(name: &str) -> Result<ReferenceClient> {
 fn verify_reference_binary(client: &ReferenceClient) -> Result<()> {
     let pinned = match client.name.as_str() {
         "mihomo" => "v1.19.35",
-        "sing-box" => "v1.14.9",
+        "sing-box" => "v1.14.10",
         "xray" => "v26.11.9",
         _ => bail!("未知参考客户端"),
     };
@@ -3473,7 +3473,7 @@ async fn sing_box_snell_v4_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "需要已校验官方客户端和执行许可；sing-box 1.14.9 Snell v6 + mode + userkey"]
+#[ignore = "需要已校验官方客户端和执行许可；sing-box 1.14.10 Snell v6 + mode + userkey"]
 async fn sing_box_snell_v6_authentication() -> Result<()> {
     real_interop("sing-box", Protocol::SnellV6).await
 }
@@ -3531,7 +3531,7 @@ async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
 /// 这不是 dubhe 服务端行为的结论；若改用带 libcronet.so 的构建，应恢复
 /// 该用例对这一组合的验证。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "sing-box 1.14.9 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
+#[ignore = "sing-box 1.14.10 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
 async fn sing_box_naive_is_explicitly_skipped() -> Result<()> {
     real_interop("sing-box", Protocol::Naive).await
 }

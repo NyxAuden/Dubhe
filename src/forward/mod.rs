@@ -278,7 +278,11 @@ impl Context {
                 config.limits.max_dns_queries,
                 Duration::from_millis(config.limits.dns_timeout_ms),
             )?,
-            stats: Arc::new(Stats::with_idle_timeout(config.limits.idle_timeout_ms)),
+            stats: Arc::new(Stats::with_timeouts(
+                config.limits.idle_timeout_ms,
+                config.limits.uplink_only_ms,
+                config.limits.downlink_only_ms,
+            )),
             udp_slots: Arc::new(Semaphore::new(config.limits.max_udp_associations)),
             udp_bytes: Arc::new(Semaphore::new(config.limits.udp_queue_bytes)),
             budgets,
@@ -331,6 +335,11 @@ impl Context {
             user_sessions: previous.user_sessions.clone(),
             auth: previous.auth.clone(),
         };
+        previous.stats.set_timeouts(
+            config.limits.idle_timeout_ms,
+            config.limits.uplink_only_ms,
+            config.limits.downlink_only_ms,
+        );
         Ok((context, next_auth))
     }
 

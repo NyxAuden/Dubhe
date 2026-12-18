@@ -15,13 +15,12 @@
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use tokio::{io::Interest, net::TcpStream};
+
+use super::relay::RelayWatchdog;
 
 use crate::{
     connections::Connection,
@@ -132,6 +131,8 @@ pub(super) async fn relay_ktls_tcp(
     let _flow = stats.enter(Gauge::Tcp);
     let _session_guard = session.clone();
     let idle = stats.idle_timeout();
+    let uplink_only = stats.uplink_only_timeout();
+    let downlink_only = stats.downlink_only_timeout();
 
     // 先将嗅探前缀与 kTLS 握手粘包前置明文按原始顺序刷给直连目标，保证记录边界完全对齐。
     let ktls_prefix = ktls.take_prefix();
@@ -158,38 +159,54 @@ pub(super) async fn relay_ktls_tcp(
 
     let pipe_up = Pipe::new()?;
     let pipe_dn = Pipe::new()?;
-    let active = Arc::new(AtomicBool::new(false));
+    let watchdog = RelayWatchdog::new(idle);
     let ktls_ref: &KtlsStream = &ktls;
     let target_ref: &TcpStream = &target;
 
     let copy = async {
-        let up = splice_uplink(
-            ktls_ref,
-            target_ref,
-            &pipe_up,
-            session.as_ref(),
-            &stats,
-            user.as_ref(),
-            &active,
-        );
-        let dn = splice_downlink(
-            target_ref,
-            ktls_ref,
-            &pipe_dn,
-            session.as_ref(),
-            &stats,
-            user.as_ref(),
-            &active,
-        );
+        let up = async {
+            let res = splice_uplink(
+                ktls_ref,
+                target_ref,
+                &pipe_up,
+                session.as_ref(),
+                &stats,
+                user.as_ref(),
+                &watchdog,
+            )
+            .await;
+            if res.is_ok() {
+                watchdog.tighten(downlink_only);
+            }
+            res
+        };
+        let dn = async {
+            let res = splice_downlink(
+                target_ref,
+                ktls_ref,
+                &pipe_dn,
+                session.as_ref(),
+                &stats,
+                user.as_ref(),
+                &watchdog,
+            )
+            .await;
+            if res.is_ok() {
+                watchdog.tighten(uplink_only);
+            }
+            res
+        };
         tokio::try_join!(up, dn)?;
         Ok::<_, io::Error>(())
     };
 
-    let watchdog_active = active.clone();
+    let has_timeout = idle.is_some() || uplink_only.is_some() || downlink_only.is_some();
+    let watchdog_wait = watchdog.clone();
     let idle_fut = async move {
-        match idle {
-            Some(duration) => super::relay::idle_watchdog(watchdog_active, duration).await,
-            None => std::future::pending().await,
+        if has_timeout {
+            watchdog_wait.wait().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     };
     tokio::select! {
@@ -211,7 +228,7 @@ async fn splice_uplink(
     session: Option<&Arc<Connection>>,
     stats: &Stats,
     user: Option<&Arc<UserCounters>>,
-    active: &AtomicBool,
+    watchdog: &RelayWatchdog,
 ) -> io::Result<()> {
     let ktls_tcp = ktls.tcp_stream();
     let ktls_fd = ktls_tcp.as_raw_fd();
@@ -235,7 +252,7 @@ async fn splice_uplink(
                         Ok(0) => break,
                         Ok(n) => {
                             in_pipe = n;
-                            active.store(true, Ordering::Relaxed);
+                            watchdog.mark_active();
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                         Err(err)
@@ -256,7 +273,7 @@ async fn splice_uplink(
                                 Ok(KtlsRxEvent::ControlHandled) => continue,
                                 Ok(KtlsRxEvent::Data(n)) => {
                                     write_all_tcp(target, &ctrl_scratch[..n]).await?;
-                                    active.store(true, Ordering::Relaxed);
+                                    watchdog.mark_active();
                                     stats.add_bytes(true, n);
                                     if let Some(conn) = session {
                                         conn.add_upload(n as u64);
@@ -283,7 +300,7 @@ async fn splice_uplink(
                         Ok(KtlsRxEvent::ControlHandled) => continue,
                         Ok(KtlsRxEvent::Data(n)) => {
                             write_all_tcp(target, &ctrl_scratch[..n]).await?;
-                            active.store(true, Ordering::Relaxed);
+                            watchdog.mark_active();
                             stats.add_bytes(true, n);
                             if let Some(conn) = session {
                                 conn.add_upload(n as u64);
@@ -313,7 +330,7 @@ async fn splice_uplink(
                     }
                     Ok(n) => {
                         in_pipe -= n;
-                        active.store(true, Ordering::Relaxed);
+                        watchdog.mark_active();
                         stats.add_bytes(true, n);
                         if let Some(conn) = session {
                             conn.add_upload(n as u64);
@@ -340,7 +357,7 @@ async fn splice_downlink(
     session: Option<&Arc<Connection>>,
     stats: &Stats,
     user: Option<&Arc<UserCounters>>,
-    active: &AtomicBool,
+    watchdog: &RelayWatchdog,
 ) -> io::Result<()> {
     let ktls_tcp = ktls.tcp_stream();
     let target_fd = target.as_raw_fd();
@@ -359,7 +376,7 @@ async fn splice_downlink(
                 Ok(0) => break,
                 Ok(n) => {
                     in_pipe = n;
-                    active.store(true, Ordering::Relaxed);
+                    watchdog.mark_active();
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
@@ -380,7 +397,7 @@ async fn splice_downlink(
                 }
                 Ok(n) => {
                     in_pipe -= n;
-                    active.store(true, Ordering::Relaxed);
+                    watchdog.mark_active();
                     stats.add_bytes(false, n);
                     if let Some(conn) = session {
                         conn.add_download(n as u64);
@@ -411,6 +428,8 @@ pub(super) async fn relay_tcp_tcp(
     let _flow = stats.enter(Gauge::Tcp);
     let _session_guard = session.clone();
     let idle = stats.idle_timeout();
+    let uplink_only = stats.uplink_only_timeout();
+    let downlink_only = stats.downlink_only_timeout();
 
     if !sniff_prefix.is_empty() {
         check_session_open(session.as_ref())?;
@@ -424,40 +443,56 @@ pub(super) async fn relay_tcp_tcp(
 
     let pipe_up = Pipe::new()?;
     let pipe_dn = Pipe::new()?;
-    let active = Arc::new(AtomicBool::new(false));
+    let watchdog = RelayWatchdog::new(idle);
     let client_ref: &TcpStream = &client;
     let target_ref: &TcpStream = &target;
 
     let copy = async {
-        let up = splice_tcp_dir(
-            client_ref,
-            target_ref,
-            &pipe_up,
-            true,
-            session.as_ref(),
-            &stats,
-            user.as_ref(),
-            &active,
-        );
-        let dn = splice_tcp_dir(
-            target_ref,
-            client_ref,
-            &pipe_dn,
-            false,
-            session.as_ref(),
-            &stats,
-            user.as_ref(),
-            &active,
-        );
+        let up = async {
+            let res = splice_tcp_dir(
+                client_ref,
+                target_ref,
+                &pipe_up,
+                true,
+                session.as_ref(),
+                &stats,
+                user.as_ref(),
+                &watchdog,
+            )
+            .await;
+            if res.is_ok() {
+                watchdog.tighten(downlink_only);
+            }
+            res
+        };
+        let dn = async {
+            let res = splice_tcp_dir(
+                target_ref,
+                client_ref,
+                &pipe_dn,
+                false,
+                session.as_ref(),
+                &stats,
+                user.as_ref(),
+                &watchdog,
+            )
+            .await;
+            if res.is_ok() {
+                watchdog.tighten(uplink_only);
+            }
+            res
+        };
         tokio::try_join!(up, dn)?;
         Ok::<_, io::Error>(())
     };
 
-    let watchdog_active = active.clone();
+    let has_timeout = idle.is_some() || uplink_only.is_some() || downlink_only.is_some();
+    let watchdog_wait = watchdog.clone();
     let idle_fut = async move {
-        match idle {
-            Some(duration) => super::relay::idle_watchdog(watchdog_active, duration).await,
-            None => std::future::pending().await,
+        if has_timeout {
+            watchdog_wait.wait().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     };
     tokio::select! {
@@ -481,7 +516,7 @@ async fn splice_tcp_dir(
     session: Option<&Arc<Connection>>,
     stats: &Stats,
     user: Option<&Arc<UserCounters>>,
-    active: &AtomicBool,
+    watchdog: &RelayWatchdog,
 ) -> io::Result<()> {
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
@@ -499,7 +534,7 @@ async fn splice_tcp_dir(
                 Ok(0) => break,
                 Ok(n) => {
                     in_pipe = n;
-                    active.store(true, Ordering::Relaxed);
+                    watchdog.mark_active();
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
@@ -518,7 +553,7 @@ async fn splice_tcp_dir(
                 }
                 Ok(n) => {
                     in_pipe -= n;
-                    active.store(true, Ordering::Relaxed);
+                    watchdog.mark_active();
                     stats.add_bytes(uplink, n);
                     if let Some(conn) = session {
                         if uplink {

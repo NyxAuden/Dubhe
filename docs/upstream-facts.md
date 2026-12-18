@@ -3,16 +3,16 @@
 本页只记录**可复核的事实**，以及**由事实直接得出的差距**。每条都标证据等级，
 不写推测。
 
-固定基线（2026-12-15 复核并完成实机互操作验收）：
+固定基线（2026-12-18 复核并完成实机互操作验收）：
 
 | 上游 | 版本 | commit |
 |---|---|---|
 | XTLS/Xray-core | v26.11.9 | `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` |
-| SagerNet/sing-box | v1.14.9 | `45705f2fd5aaece9b64ee55802b5ec04e658c6a0` |
-| SagerNet/sing | `v0.9.7-0.20261206004712-46da6330808e` | sing-box v1.14.9 的 `go.mod` 指定 |
+| SagerNet/sing-box | v1.14.10 | `b6687472371b340a3eb800beeba34d899c5df659` |
+| SagerNet/sing | `v0.9.7-0.20261215065025-7151e5119da6` | sing-box v1.14.10 的 `go.mod` 指定 |
 | MetaCubeX/mihomo | v1.19.35 | `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` |
 
-> 注：初版源码摘录核对自 `Xray-core v26.10.31`（`a4a3dff5...`）与 `sing-box v1.14.4`（`c005f353...`）；2026-12-15 已复核升级至上述最新稳定版并确认下述协议与路由语义未发生破坏性变化，同时同步吸收了 Mihomo `v1.19.34`/`v1.19.35` 新增的 Snell v6（`mode` + `userkey`）客户端支持（**A** `adapter/outbound/snell.go` 提交 `f1f640b1`、`d569d9eb`，**C** `mihomo_snell_v6_authentication` 实机通过）。
+> 注：初版源码摘录核对自 `Xray-core v26.10.31`（`a4a3dff5...`）与 `sing-box v1.14.4`（`c005f353...`）；2026-12-18 已复核升级至上述最新稳定版（`sing-box v1.14.10` 核心协议实机互操作通过），确认下述协议与路由语义未发生破坏性变化，同时同步吸收了 Mihomo `v1.19.34`/`v1.19.35` 新增的 Snell v6（`mode` + `userkey`）客户端支持（**A** `adapter/outbound/snell.go` 提交 `f1f640b1`、`d569d9eb`，**C** `mihomo_snell_v6_authentication` 实机通过）。
 
 ## 证据等级
 
@@ -50,8 +50,7 @@ no egress or ingress traffic in this connection.`
 **C** `idle_timeout_ms=1000` 时，客户端每 0.3 秒收发一次、持续 4.2 秒，连接存活；
 停止收发后连接关闭，日志 `{"event":"connection_closed","reason":"TimedOut"}`。
 
-**差距（A）**：上游另有 `UplinkOnly`/`DownlinkOnly`（各默认 1 秒），语义是
-「单向已关闭后等待另一方向的时长」。本内核无对应配置。
+**已对齐（2026-12-18）**：本内核现已补齐 `limits.uplink_only_ms`（默认 2000ms）与 `limits.downlink_only_ms`（默认 5000ms，`0` 表示不单独收紧），覆盖用户态 `relay` 与 Linux `splice(2)` 零拷贝双路径；半关闭后仍保持活跃数据流动时重置计时器，不中断合法半关闭大流下载，静默后按对应窗口快速回收槽位。
 
 ### 2. 路由 `ip_is_private`
 
@@ -247,7 +246,6 @@ func readDefaultBufferSize() int32 {
 
 | 项 | 等级 | 具体事实 | 本内核现状 |
 |---|---|---|---|
-| `UplinkOnly`/`DownlinkOnly` | A | 各默认 1 秒 | 无配置项 |
 | 规则集 | A | `RuleSetItem` + local/remote 两种来源 | 无 |
 | 负载均衡策略 | A | 4 种 | 仅 `selector`/`urltest` |
 | 路由 `source_ip_cidr` | A | `NewIPCIDRItem(true, ...)` 挂在 `sourceAddressItems` | 源 IP 未进入选路调用链 |

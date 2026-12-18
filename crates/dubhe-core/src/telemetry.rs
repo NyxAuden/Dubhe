@@ -41,6 +41,10 @@ pub struct Stats {
     /// TCP 中继的双向空闲超时（毫秒）；`0` 表示不限制。
     /// 对齐 Xray `policy.levels.*.connIdle`（默认 300 秒）。
     pub idle_timeout_ms: AtomicU64,
+    /// 下行关闭后的上行空闲超时（毫秒）；`0` 表示不收紧。
+    pub uplink_only_ms: AtomicU64,
+    /// 上行关闭后的下行空闲超时（毫秒）；`0` 表示不收紧。
+    pub downlink_only_ms: AtomicU64,
     /// 按入口 tag → 用户标识两级归集的业务载荷字节；读路径直接按 `&str` 借用查找零分配。
     users: RwLock<HashMap<String, HashMap<String, Arc<UserCounters>>>>,
 }
@@ -274,16 +278,44 @@ impl Stats {
 
     /// 带中继空闲超时的统计实例；测试与其它路径仍可用 `Default`。
     pub fn with_idle_timeout(idle_timeout_ms: u64) -> Self {
+        Self::with_timeouts(idle_timeout_ms, 0, 0)
+    }
+
+    /// 带双向空闲超时与单向半关闭超时的统计实例。
+    pub fn with_timeouts(idle_timeout_ms: u64, uplink_only_ms: u64, downlink_only_ms: u64) -> Self {
         let stats = Self::default();
+        stats.set_timeouts(idle_timeout_ms, uplink_only_ms, downlink_only_ms);
         stats
-            .idle_timeout_ms
+    }
+
+    /// 热重载时原子更新中继超时配置（仅影响新建立或后续收紧的连接）。
+    pub fn set_timeouts(&self, idle_timeout_ms: u64, uplink_only_ms: u64, downlink_only_ms: u64) {
+        self.idle_timeout_ms
             .store(idle_timeout_ms, Ordering::Relaxed);
-        stats
+        self.uplink_only_ms.store(uplink_only_ms, Ordering::Relaxed);
+        self.downlink_only_ms
+            .store(downlink_only_ms, Ordering::Relaxed);
     }
 
     /// 中继空闲超时；`None` 表示不限制。
     pub fn idle_timeout(&self) -> Option<std::time::Duration> {
         match self.idle_timeout_ms.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(std::time::Duration::from_millis(value)),
+        }
+    }
+
+    /// 下行关闭后的上行半关闭空闲超时；`None` 表示不单独收紧。
+    pub fn uplink_only_timeout(&self) -> Option<std::time::Duration> {
+        match self.uplink_only_ms.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(std::time::Duration::from_millis(value)),
+        }
+    }
+
+    /// 上行关闭后的下行半关闭空闲超时；`None` 表示不单独收紧。
+    pub fn downlink_only_timeout(&self) -> Option<std::time::Duration> {
+        match self.downlink_only_ms.load(Ordering::Relaxed) {
             0 => None,
             value => Some(std::time::Duration::from_millis(value)),
         }

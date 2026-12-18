@@ -21,3 +21,7 @@ Cubic / BBR / NewReno behavior:
    - Fix Startup `self.cwnd < target_window` comparison (was comparing `self.cwnd_gain`), initialize
      `min_rtt` and `probe_rtt_last_started_at` on the first RTT sample (preventing an immediate
      200ms `ProbeRtt` stall on connection start), and default `BbrConfig::initial_window` to 32 packets (~38 KiB).
+5. Upstream flow-control fix (`quinn-rs/quinn` commit `48ce7bb`, 2026-12-18):
+   - In `StreamsState::set_receive_window`, pay off `receive_window_shrink_debt` before granting
+     additional `local_max_data` credit when expanding the receive window after an earlier shrink.
+   - Silence deprecation lint on `rustls::ConnectionCommon::read_hs` under `rustls 0.23.49`.

@@ -1320,6 +1320,12 @@ pub struct Limits {
     pub udp_idle_timeout_ms: u64,
     /// TCP 中继双向空闲超时；`0` 表示不限制。对齐 Xray `connIdle` 的默认 300 秒。
     pub idle_timeout_ms: u64,
+    /// 下行关闭后等待上行余量数据的空闲超时（毫秒）；`0` 表示不单独收紧（沿用 `idle_timeout_ms`）。
+    /// 对齐 Xray `policy.levels.*.uplinkOnly`（默认 2 秒，快速回收半关闭僵尸连接）。
+    pub uplink_only_ms: u64,
+    /// 上行关闭后等待下行余量数据的空闲超时（毫秒）；`0` 表示不单独收紧（沿用 `idle_timeout_ms`）。
+    /// 对齐 Xray `policy.levels.*.downlinkOnly`（默认 5 秒，持续下载不中断、静默后快速回收）。
+    pub downlink_only_ms: u64,
     pub shutdown_timeout_ms: u64,
     pub stats_interval_ms: u64,
 }
@@ -1351,6 +1357,8 @@ impl Default for Limits {
             max_dns_queries: 64,
             udp_idle_timeout_ms: 60_000,
             idle_timeout_ms: 300_000,
+            uplink_only_ms: 2_000,
+            downlink_only_ms: 5_000,
             shutdown_timeout_ms: 5_000,
             stats_interval_ms: 30_000,
         }

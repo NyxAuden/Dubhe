@@ -173,6 +173,8 @@ fn valid_dual_inbounds_defaults_and_serialization() {
         "max_dns_queries": 64,
         "udp_idle_timeout_ms": 60000,
         "idle_timeout_ms": 300000,
+        "uplink_only_ms": 2000,
+        "downlink_only_ms": 5000,
         "shutdown_timeout_ms": 5000,
         "stats_interval_ms": 30000
     });
