@@ -304,18 +304,20 @@ fn proxy_v2(peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
     let mut out = Vec::with_capacity(52);
     out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
     out.extend_from_slice(&[0x21]); // version 2, PROXY
-    match (peer, local) {
-        (SocketAddr::V4(peer), SocketAddr::V4(local)) => {
+    let peer_ip = peer.ip().to_canonical();
+    let local_ip = local.ip().to_canonical();
+    match (peer_ip, local_ip) {
+        (IpAddr::V4(p), IpAddr::V4(l)) => {
             out.extend_from_slice(&[0x11, 0, 12]);
-            out.extend_from_slice(&peer.ip().octets());
-            out.extend_from_slice(&local.ip().octets());
+            out.extend_from_slice(&p.octets());
+            out.extend_from_slice(&l.octets());
             out.extend_from_slice(&peer.port().to_be_bytes());
             out.extend_from_slice(&local.port().to_be_bytes());
         }
-        (SocketAddr::V6(peer), SocketAddr::V6(local)) => {
+        (IpAddr::V6(p), IpAddr::V6(l)) => {
             out.extend_from_slice(&[0x21, 0, 36]);
-            out.extend_from_slice(&peer.ip().octets());
-            out.extend_from_slice(&local.ip().octets());
+            out.extend_from_slice(&p.octets());
+            out.extend_from_slice(&l.octets());
             out.extend_from_slice(&peer.port().to_be_bytes());
             out.extend_from_slice(&local.port().to_be_bytes());
         }
@@ -341,4 +343,46 @@ fn request_path(recorded: &[u8]) -> Option<String> {
     uri.path_and_query()
         .map(|value| value.path().to_owned())
         .filter(|path| path.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V2_SIG: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
+
+    #[test]
+    fn proxy_v2_canonicalizes_ipv4_mapped_ipv6_addresses() {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(V2_SIG);
+        expected.extend_from_slice(&[0x21, 0x11, 0, 12]);
+        expected.extend_from_slice(&[192, 0, 2, 1]);
+        expected.extend_from_slice(&[198, 51, 100, 2]);
+        expected.extend_from_slice(&12345u16.to_be_bytes());
+        expected.extend_from_slice(&443u16.to_be_bytes());
+
+        let mapped_peer: SocketAddr = "[::ffff:192.0.2.1]:12345".parse().unwrap();
+        let mapped_local: SocketAddr = "[::ffff:198.51.100.2]:443".parse().unwrap();
+        let v4_peer: SocketAddr = "192.0.2.1:12345".parse().unwrap();
+        let v4_local: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        assert_eq!(proxy_v2(mapped_peer, mapped_local), expected);
+        assert_eq!(proxy_v2(mapped_peer, v4_local), expected);
+        assert_eq!(proxy_v2(v4_peer, mapped_local), expected);
+        assert_eq!(proxy_v2(v4_peer, v4_local), expected);
+    }
+
+    #[test]
+    fn proxy_v2_preserves_ipv6_and_mixed_family_unknown() {
+        let v6_peer: SocketAddr = "[2001:db8::1]:12345".parse().unwrap();
+        let v6_local: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4_local: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        let v6 = proxy_v2(v6_peer, v6_local);
+        assert_eq!(&v6[..16], [V2_SIG, &[0x21, 0x21, 0, 36]].concat().as_slice());
+        assert_eq!(v6.len(), 52);
+
+        let mixed = proxy_v2(v6_peer, v4_local);
+        assert_eq!(mixed, [V2_SIG, &[0x21, 0x00, 0, 0]].concat());
+    }
 }

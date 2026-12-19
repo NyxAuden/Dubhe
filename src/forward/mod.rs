@@ -914,9 +914,52 @@ impl Context {
 pub(crate) type OpenStream =
     Arc<dyn Fn() -> dubhe_core::stream::BoxFuture<'static, io::Result<Upstream>> + Send + Sync>;
 
+/// 按顺序尝试多个候选地址建立连接：
+/// - 候选为空时返回 `AddrNotAvailable`；
+/// - 多地址且非最后一个候选时施加 `attempt` 超时上限，避免首个黑洞地址耗尽总预算；
+/// - 最后一个候选直接使用调用方剩余总预算；
+/// - 任一成功即返回，全部失败时返回最后一个错误。
+#[cfg(any(feature = "quic", feature = "transport-kcp"))]
+pub(crate) async fn try_addresses<T, F, Fut>(
+    addresses: &[SocketAddr],
+    attempt: Duration,
+    empty_message: &'static str,
+    timeout_message: &'static str,
+    mut connect: F,
+) -> io::Result<T>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            empty_message,
+        ));
+    }
+    let total = addresses.len();
+    let mut last_err = None;
+    for (index, &peer) in addresses.iter().enumerate() {
+        let result = if total > 1 && index + 1 < total {
+            match timeout(attempt, connect(peer)).await {
+                Ok(res) => res,
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message)),
+            }
+        } else {
+            connect(peer).await
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, empty_message)))
+}
+
 fn base_transport_factory(
     proxy: &ProxyOutbound,
     dns: Dns,
+    #[cfg_attr(not(any(feature = "quic", feature = "transport-kcp")), allow(unused_variables))]
     attempt: Duration,
     #[cfg_attr(not(feature = "quic"), allow(unused_variables))] handshake: Duration,
     #[cfg_attr(
@@ -941,12 +984,8 @@ fn base_transport_factory(
             let addresses = dns.resolve(&proxy.endpoint).await?;
             #[cfg(feature = "quic")]
             if let Some(quic) = &proxy.quic {
-                let peer = addresses.first().copied().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "QUIC 端点无可用地址")
-                })?;
                 #[cfg(feature = "transport-http")]
                 if is_xhttp3(&proxy) {
-                    let lease = quic.open_dedicated_at(peer, handshake).await?;
                     let options = xhttp_client_options(&proxy)?;
                     let downlink = xhttp_downlink_starter(
                         &proxy,
@@ -955,24 +994,60 @@ fn base_transport_factory(
                         handshake,
                         tracker.clone(),
                     );
-                    let stream = crate::transport::xhttp_client::connect_h3_with_downlink_tracked(
-                        lease.connection(),
-                        &options,
-                        downlink,
-                        &tracker,
+                    return try_addresses(
+                        &addresses,
+                        attempt,
+                        "QUIC 端点无可用地址",
+                        "QUIC 候选地址建连超时",
+                        |peer| {
+                            let quic = quic.clone();
+                            let options = options.clone();
+                            let downlink = downlink.clone();
+                            let tracker = tracker.clone();
+                            async move {
+                                let lease = quic.open_dedicated_at(peer, handshake).await?;
+                                let stream = crate::transport::xhttp_client::connect_h3_with_downlink_tracked(
+                                    lease.connection(),
+                                    &options,
+                                    downlink,
+                                    &tracker,
+                                )
+                                .await?;
+                                Ok(lease.wrap(stream))
+                            }
+                        },
                     )
-                    .await?;
-                    return Ok(lease.wrap(stream));
+                    .await;
                 }
-                return quic.connect_at(peer, handshake).await;
+                return try_addresses(
+                    &addresses,
+                    attempt,
+                    "QUIC 端点无可用地址",
+                    "QUIC 候选地址建连超时",
+                    |peer| {
+                        let quic = quic.clone();
+                        async move { quic.connect_at(peer, handshake).await }
+                    },
+                )
+                .await;
             }
             #[cfg(feature = "transport-kcp")]
             if let Some(kcp) = &proxy.kcp {
-                let peer = addresses.first().copied().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "mKCP 端点无可用地址")
-                })?;
-                let stream = kcp.connect_tracked(peer, tracker).await?;
-                return Ok(Upstream::new_send(stream, None));
+                return try_addresses(
+                    &addresses,
+                    attempt,
+                    "mKCP 端点无可用地址",
+                    "mKCP 候选地址建连超时",
+                    |peer| {
+                        let kcp = kcp.clone();
+                        let tracker = tracker.clone();
+                        async move {
+                            let stream = kcp.connect_tracked(peer, tracker).await?;
+                            Ok(Upstream::new_send(stream, None))
+                        }
+                    },
+                )
+                .await;
             }
             let stream = dial_addresses(&addresses, attempt).await?;
             let local = stream.local_addr().ok();
@@ -1176,13 +1251,17 @@ fn xhttp_downlink_starter(
                             io::Error::other("XHTTP download_settings HTTP/3 缺少 QUIC 客户端")
                         })?;
                         let addresses = dns.resolve(&dl.endpoint).await?;
-                        let peer = addresses.first().copied().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "XHTTP download_settings QUIC 端点无可用地址",
-                            )
-                        })?;
-                        let lease = quic.open_dedicated_at(peer, handshake).await?;
+                        let lease = try_addresses(
+                            &addresses,
+                            attempt,
+                            "XHTTP download_settings QUIC 端点无可用地址",
+                            "XHTTP download_settings QUIC 候选地址建连超时",
+                            |peer| {
+                                let quic = quic.clone();
+                                async move { quic.open_dedicated_at(peer, handshake).await }
+                            },
+                        )
+                        .await?;
                         let result = crate::transport::xhttp_client::run_h3_downlink(
                             lease.connection(),
                             options,
@@ -1417,5 +1496,82 @@ mod reload_timeout_tests {
         assert_eq!(previous.stats.idle_timeout(), Some(Duration::from_millis(12_000)));
         assert_eq!(previous.stats.uplink_only_timeout(), Some(Duration::from_millis(3_000)));
         assert_eq!(previous.stats.downlink_only_timeout(), Some(Duration::from_millis(4_000)));
+    }
+
+    #[cfg(any(feature = "quic", feature = "transport-kcp"))]
+    #[tokio::test]
+    async fn try_addresses_falls_back_with_per_attempt_timeout_and_last_error() {
+        let a1: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:3".parse().unwrap();
+
+        // 空列表返回 AddrNotAvailable。
+        let empty = try_addresses(&[], Duration::from_millis(50), "empty", "timeout", |_| async {
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::AddrNotAvailable);
+
+        // 首地址静默超时（受 attempt 约束），次地址立即失败，末地址成功。
+        let mut visited = Vec::new();
+        let started = Instant::now();
+        let ok = try_addresses(
+            &[a1, a2, a3],
+            Duration::from_millis(50),
+            "empty",
+            "timeout",
+            |peer| {
+                visited.push(peer);
+                async move {
+                    if peer == a1 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Err(io::Error::other("slow"))
+                    } else if peer == a2 {
+                        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+                    } else {
+                        Ok(peer)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, a3);
+        assert_eq!(visited, vec![a1, a2, a3]);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 全部失败时返回最后一个错误。
+        let err = try_addresses(
+            &[a1, a2],
+            Duration::from_millis(50),
+            "empty",
+            "timeout",
+            |peer| async move {
+                if peer == a1 {
+                    Err::<(), _>(io::Error::new(io::ErrorKind::ConnectionReset, "first"))
+                } else {
+                    Err::<(), _>(io::Error::new(io::ErrorKind::ConnectionRefused, "last"))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        // 单地址不受 attempt 限制（交由外层总预算控制）。
+        let single = try_addresses(
+            &[a1],
+            Duration::from_millis(20),
+            "empty",
+            "timeout",
+            |peer| async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(peer)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(single, a1);
     }
 }

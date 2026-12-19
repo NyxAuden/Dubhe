@@ -111,9 +111,6 @@ const MAX_DATAGRAM_BUFFER: usize = 2 * 1024 * 1024;
 /// Hysteria2 QUIC 单流接收窗口（2 MiB）与整连接接收窗口（8 MiB）。
 const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-/// UDP 分片重组条目上限（每项最多 4 KiB，故总内存上界为 256 KiB）。
-const MAX_REASSEMBLY_ENTRIES: usize = 64;
-const REASSEMBLY_TTL: Duration = Duration::from_secs(8);
 /// QUIC keep-alive；与上游默认值一致。
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
@@ -812,7 +809,7 @@ async fn udp_loop(
 ) {
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks: JoinSet<()> = JoinSet::new();
-    let mut reassembler = Reassembler::default();
+    let mut reassembler = client_udp::Reassembler::default();
     loop {
         // 回收已结束的会话任务句柄。
         while tasks.try_join_next().is_some() {}
@@ -827,7 +824,8 @@ async fn udp_loop(
                 continue;
             }
         };
-        let Some(payload) = reassembler.feed(&message) else {
+        let Some(payload) = reassembler.feed((message.session_id, message.packet_id), &message)
+        else {
             continue;
         };
         let (host, port) = match wire::parse_host_port(message.destination) {
@@ -1387,126 +1385,6 @@ async fn forward_to(
         counter.add(true, written);
     }
     Ok(())
-}
-
-/// UDP 分片重组。键为 `(sessionID, packetID)`，所有维度都有硬上限。
-///
-/// 每个条目最多 4 KiB、最多 64 个条目，因此总内存上界为 256 KiB，
-/// 无需额外维护全局字节计数。
-#[derive(Default)]
-struct Reassembler {
-    entries: HashMap<(u32, u16), FragmentEntry>,
-    last_sweep: Option<Instant>,
-}
-
-struct FragmentEntry {
-    total: u8,
-    received: u8,
-    chunks: Vec<Option<Vec<u8>>>,
-    bytes: usize,
-    created: Instant,
-}
-
-impl Reassembler {
-    fn feed(&mut self, message: &wire::UdpMessage<'_>) -> Option<Vec<u8>> {
-        if message.fragment_total <= 1 {
-            return Some(message.payload.to_vec());
-        }
-        if message.fragment_total > wire::MAX_FRAGMENTS {
-            return None;
-        }
-        let now = Instant::now();
-        if self
-            .last_sweep
-            .is_none_or(|last| now.saturating_duration_since(last) >= REASSEMBLY_TTL / 2)
-        {
-            self.sweep(now);
-        }
-        let key = (message.session_id, message.packet_id);
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAX_REASSEMBLY_ENTRIES {
-                self.evict_oldest();
-            }
-            self.entries.insert(
-                key,
-                FragmentEntry {
-                    total: message.fragment_total,
-                    received: 0,
-                    chunks: vec![None; usize::from(message.fragment_total)],
-                    bytes: 0,
-                    created: now,
-                },
-            );
-        }
-
-        let invalid_entry = {
-            let entry = self.entries.get_mut(&key)?;
-            if entry.total != message.fragment_total {
-                true
-            } else {
-                let index = usize::from(message.fragment_id);
-                // 先取出“槽位是否存在/已占用”的纯值，避免同时持有不可变与
-                // 可变借用。
-                match entry.chunks.get(index).map(|slot| slot.is_some()) {
-                    None | Some(true) => true,
-                    Some(false) => {
-                        if entry.bytes.saturating_add(message.payload.len()) > wire::MAX_UDP_PAYLOAD
-                        {
-                            true
-                        } else {
-                            if let Some(slot) = entry.chunks.get_mut(index) {
-                                *slot = Some(message.payload.to_vec());
-                            }
-                            entry.bytes = entry.bytes.saturating_add(message.payload.len());
-                            entry.received = entry.received.saturating_add(1);
-                            false
-                        }
-                    }
-                }
-            }
-        };
-        if invalid_entry {
-            self.entries.remove(&key);
-            return None;
-        }
-        let complete = self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.received >= entry.total);
-        if !complete {
-            return None;
-        }
-        let entry = self.entries.remove(&key)?;
-        if entry.bytes > wire::MAX_UDP_PAYLOAD {
-            return None;
-        }
-        let mut output = Vec::with_capacity(entry.bytes);
-        for chunk in entry.chunks.into_iter().flatten() {
-            output.extend_from_slice(&chunk);
-        }
-        if output.len() != entry.bytes || output.len() > wire::MAX_UDP_PAYLOAD {
-            return None;
-        }
-        Some(output)
-    }
-
-    fn sweep(&mut self, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.created) < REASSEMBLY_TTL);
-        self.last_sweep = Some(now);
-    }
-
-    fn evict_oldest(&mut self) {
-        let mut oldest: Option<((u32, u16), Instant)> = None;
-        for (key, entry) in &self.entries {
-            if oldest.is_none_or(|(_, created)| entry.created < created) {
-                oldest = Some((*key, entry.created));
-            }
-        }
-        if let Some((key, _)) = oldest {
-            self.entries.remove(&key);
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

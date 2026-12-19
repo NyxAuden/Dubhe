@@ -284,12 +284,26 @@ impl ClientPrepared {
 
     async fn start_inner(&self, context: &Context) -> io::Result<State> {
         let addresses = context.dns.resolve(&self.endpoint).await?;
-        let peer = addresses.first().copied().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "Hysteria2 服务端无可用地址",
-            )
-        })?;
+        let attempt = Duration::from_millis(context.limits.dial_attempt_timeout_ms);
+        self.start_addresses(&addresses, attempt).await
+    }
+
+    async fn start_addresses(
+        &self,
+        addresses: &[std::net::SocketAddr],
+        attempt: Duration,
+    ) -> io::Result<State> {
+        crate::forward::try_addresses(
+            addresses,
+            attempt,
+            "Hysteria2 服务端无可用地址",
+            "Hysteria2 候选地址建连超时",
+            |peer| self.start_peer(peer),
+        )
+        .await
+    }
+
+    async fn start_peer(&self, peer: std::net::SocketAddr) -> io::Result<State> {
         let bind: std::net::SocketAddr = if peer.is_ipv4() {
             "0.0.0.0:0".parse().expect("IPv4 通配地址")
         } else {
@@ -650,6 +664,87 @@ mod reply_tests {
             "start() 必须受 dial_timeout_ms 约束，实际耗时 {:?}",
             started.elapsed()
         );
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn start_addresses_falls_back_from_silent_peer_to_live_server() {
+        let (client_tls, server_tls) = loopback_tls_pair();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let config = crate::config::Config::from_json(
+            &serde_json::json!({
+                "version": 2,
+                "inbounds": [{"type": "socks5", "tag": "hy2-in", "listen": "127.0.0.1:0"}],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"default": "direct"},
+                "dns": {"servers": ["127.0.0.1:53"]},
+                "limits": {"dial_timeout_ms": 2000, "dial_attempt_timeout_ms": 80}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = Arc::new(Context::new(&config).unwrap());
+        let shared = crate::forward::SharedContext::new();
+        shared.replace(ctx.clone());
+        let stop = CancellationToken::new();
+        let force = CancellationToken::new();
+        let options = super::super::Options::with_bandwidth(
+            "hy2-in".into(),
+            &[crate::config::User {
+                name: "u".into(),
+                password: "pw".into(),
+            }],
+            None,
+            None,
+            true,
+            Bandwidth::default(),
+            true,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let server_stop = stop.clone();
+        let server_force = force.clone();
+        let server = tokio::spawn(async move {
+            super::super::serve(
+                server_socket,
+                server_tls,
+                options,
+                ctx,
+                shared,
+                server_stop,
+                server_force,
+            )
+            .await
+        });
+
+        let prepared = ClientPrepared::new(
+            Target::from(server_addr),
+            client_tls,
+            "localhost".into(),
+            "pw".into(),
+            None,
+            Bandwidth::default(),
+            FallbackCongestion::Cubic,
+            false,
+        );
+        let started = std::time::Instant::now();
+        let state = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepared.start_addresses(&[silent_addr, server_addr], Duration::from_millis(80)),
+        )
+        .await
+        .expect("多地址回退应在 2 秒内完成")
+        .expect("应成功回退到第二个 Hysteria2 服务端地址");
+        assert_eq!(state.connection.remote_address(), server_addr);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        drop(state);
+        stop.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         drop(silent);
     }
 }

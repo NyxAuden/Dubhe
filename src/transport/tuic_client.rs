@@ -540,9 +540,31 @@ impl ClientPrepared {
         request: Option<&[u8]>,
     ) -> io::Result<(State, Option<(SendStream, RecvStream)>)> {
         let addresses = context.dns.resolve(&self.endpoint).await?;
-        let peer = addresses.first().copied().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AddrNotAvailable, "TUIC 服务端无可用地址")
-        })?;
+        let attempt = Duration::from_millis(context.limits.dial_attempt_timeout_ms);
+        self.start_addresses(&addresses, attempt, request).await
+    }
+
+    async fn start_addresses(
+        &self,
+        addresses: &[std::net::SocketAddr],
+        attempt: Duration,
+        request: Option<&[u8]>,
+    ) -> io::Result<(State, Option<(SendStream, RecvStream)>)> {
+        crate::forward::try_addresses(
+            addresses,
+            attempt,
+            "TUIC 服务端无可用地址",
+            "TUIC 候选地址建连超时",
+            |peer| self.start_peer(peer, request),
+        )
+        .await
+    }
+
+    async fn start_peer(
+        &self,
+        peer: std::net::SocketAddr,
+        request: Option<&[u8]>,
+    ) -> io::Result<(State, Option<(SendStream, RecvStream)>)> {
         let endpoint = self.endpoint_for(peer.is_ipv4()).await?;
         let connecting = endpoint
             .0
@@ -700,5 +722,79 @@ impl AsyncWrite for TuicStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_addresses_falls_back_from_silent_peer_to_live_server() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+        );
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let server_ep = Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+            )),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let incoming = server_ep.clone();
+        let server = tokio::spawn(async move {
+            let conn = incoming.accept().await.unwrap().await.unwrap();
+            let mut auth = conn.accept_uni().await.unwrap();
+            let _ = auth.read_to_end(64).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        });
+
+        let client = ClientPrepared::new(
+            server_addr.into(),
+            Arc::new(client_tls),
+            "localhost".into(),
+            [0x42; 16],
+            "pw".into(),
+            TuicClientOptions::default(),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let (state, stream) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.start_addresses(&[silent_addr, server_addr], Duration::from_millis(80), None),
+        )
+        .await
+        .expect("TUIC 多地址回退应在 2 秒内完成")
+        .expect("应成功回退到第二个 TUIC 服务端地址");
+        assert!(stream.is_none());
+        assert_eq!(state.connection.remote_address(), server_addr);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        drop(state);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        server_ep.close(0u32.into(), b"done");
+        drop(silent);
     }
 }

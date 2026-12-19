@@ -213,7 +213,7 @@ enum RecvSource {
 pub(crate) struct UdpSessionReceiver {
     source: RecvSource,
     session_id: u32,
-    reassembler: Reassembler,
+    reassembler: Reassembler<u16>,
 }
 
 impl UdpSessionReceiver {
@@ -271,7 +271,7 @@ impl UdpSessionReceiver {
                 Ok(target) => target,
                 Err(_) => continue,
             };
-            if let Some(payload) = self.reassembler.feed(&message) {
+            if let Some(payload) = self.reassembler.feed(message.packet_id, &message) {
                 return Ok((target, payload));
             }
         }
@@ -317,13 +317,34 @@ pub(crate) fn split(connection: Connection) -> io::Result<(UdpSessionSender, Udp
 ///
 /// 只保留半成品条目；每个条目受 `MAX_FRAGMENTS`、`MAX_UDP_PAYLOAD` 约束，
 /// 全局受条目数、载荷字节数和 TTL 约束，因此对端无法靠伪造分片无限占用内存。
-#[derive(Default)]
-struct Reassembler {
-    /// 键为 packetID；调用方已按会话 ID 过滤，故无需再带 sessionID。
-    entries: HashMap<u16, FragmentEntry>,
+pub(super) struct Reassembler<K> {
+    /// 键由调用方决定（出站按会话过滤后为 `u16`，服务端为 `(u32, u16)`）。
+    entries: HashMap<K, FragmentEntry>,
     /// 当前所有条目占用的载荷字节数。
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    ttl: Duration,
     last_sweep: Option<Instant>,
+}
+
+impl<K> Default for Reassembler<K> {
+    fn default() -> Self {
+        Self::with_limits(MAX_REASSEMBLY_ENTRIES, MAX_REASSEMBLY_BYTES, REASSEMBLY_TTL)
+    }
+}
+
+impl<K> Reassembler<K> {
+    pub(super) fn with_limits(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            ttl,
+            last_sweep: None,
+        }
+    }
 }
 
 struct FragmentEntry {
@@ -335,9 +356,9 @@ struct FragmentEntry {
     created: Instant,
 }
 
-impl Reassembler {
+impl<K: Eq + std::hash::Hash + Copy> Reassembler<K> {
     /// 喂入一条分片；仅当消息完整时返回重组后的载荷。
-    fn feed(&mut self, message: &wire::UdpMessage<'_>) -> Option<Vec<u8>> {
+    pub(super) fn feed(&mut self, key: K, message: &wire::UdpMessage<'_>) -> Option<Vec<u8>> {
         // decode_udp_message 已保证 fragment_total >= 1。
         if message.fragment_total <= 1 {
             return Some(message.payload.to_vec());
@@ -353,15 +374,15 @@ impl Reassembler {
         let now = Instant::now();
         if self
             .last_sweep
-            .is_none_or(|last| now.saturating_duration_since(last) >= REASSEMBLY_TTL / 2)
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.ttl / 2)
         {
             self.sweep(now);
         }
 
-        let key = message.packet_id;
         let index = usize::from(message.fragment_id);
-        if !self.entries.contains_key(&key) {
-            if !self.make_room(payload_len) {
+        let is_new = !self.entries.contains_key(&key);
+        if is_new {
+            if index >= usize::from(message.fragment_total) || !self.make_room(payload_len) {
                 return None;
             }
             self.entries.insert(
@@ -377,30 +398,23 @@ impl Reassembler {
             );
         }
 
-        let mut invalid = false;
-        let mut added = false;
-        let mut complete = false;
-        {
-            let entry = self.entries.get_mut(&key)?;
+        let (invalid, duplicate) = {
+            let entry = self.entries.get(&key)?;
             if entry.total != message.fragment_total
                 || entry.destination != message.destination
                 || index >= entry.chunks.len()
             {
-                // 同一 packetID 的分片元数据必须完全一致，否则整条消息作废。
-                invalid = true;
-            } else if entry.chunks[index].is_none() {
-                if entry.bytes.saturating_add(payload_len) > wire::MAX_UDP_PAYLOAD {
-                    invalid = true;
-                } else {
-                    entry.chunks[index] = Some(message.payload.to_vec());
-                    entry.bytes = entry.bytes.saturating_add(payload_len);
-                    entry.received = entry.received.saturating_add(1);
-                    added = true;
-                    complete = entry.received >= entry.total;
-                }
+                // 同一 key 的分片元数据必须完全一致，否则整条消息作废。
+                (true, false)
+            } else if entry.chunks[index].is_some() {
+                // 重复分片直接忽略：槽位已占用，不重复计数也不扩大内存。
+                (false, true)
+            } else if entry.bytes.saturating_add(payload_len) > wire::MAX_UDP_PAYLOAD {
+                (true, false)
+            } else {
+                (false, false)
             }
-            // 重复分片直接忽略：槽位已占用，不重复计数也不扩大内存。
-        }
+        };
 
         if invalid {
             if let Some(entry) = self.entries.remove(&key) {
@@ -408,9 +422,26 @@ impl Reassembler {
             }
             return None;
         }
-        if added {
-            self.bytes = self.bytes.saturating_add(payload_len);
+        if duplicate {
+            return None;
         }
+
+        if !is_new
+            && self.bytes.saturating_add(payload_len) > self.max_bytes
+            && !self.make_room_for_existing(payload_len, key)
+        {
+            // 除当前条目外已无空间可驱逐，拒绝该分片以保证全局字节预算永不越界。
+            return None;
+        }
+
+        let complete = {
+            let entry = self.entries.get_mut(&key)?;
+            entry.chunks[index] = Some(message.payload.to_vec());
+            entry.bytes = entry.bytes.saturating_add(payload_len);
+            entry.received = entry.received.saturating_add(1);
+            entry.received >= entry.total
+        };
+        self.bytes = self.bytes.saturating_add(payload_len);
         if !complete {
             return None;
         }
@@ -432,13 +463,26 @@ impl Reassembler {
 
     /// 为新条目腾出条目数与载荷字节额度；腾不出则拒绝。
     fn make_room(&mut self, additional: usize) -> bool {
-        if additional > MAX_REASSEMBLY_BYTES {
+        if self.max_entries == 0 || additional > self.max_bytes {
             return false;
         }
-        while self.entries.len() >= MAX_REASSEMBLY_ENTRIES
-            || self.bytes.saturating_add(additional) > MAX_REASSEMBLY_BYTES
+        while self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(additional) > self.max_bytes
         {
-            if !self.evict_oldest() {
+            if !self.evict_oldest(None) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 为已有条目的后续分片腾出载荷字节额度；绝不驱逐 `exclude` 自身。
+    fn make_room_for_existing(&mut self, additional: usize, exclude: K) -> bool {
+        if additional > self.max_bytes {
+            return false;
+        }
+        while self.bytes.saturating_add(additional) > self.max_bytes {
+            if !self.evict_oldest(Some(exclude)) {
                 return false;
             }
         }
@@ -449,7 +493,7 @@ impl Reassembler {
     fn sweep(&mut self, now: Instant) {
         let mut removed = 0usize;
         self.entries.retain(|_, entry| {
-            let keep = now.saturating_duration_since(entry.created) < REASSEMBLY_TTL;
+            let keep = now.saturating_duration_since(entry.created) < self.ttl;
             if !keep {
                 removed = removed.saturating_add(entry.bytes);
             }
@@ -459,11 +503,12 @@ impl Reassembler {
         self.last_sweep = Some(now);
     }
 
-    /// 淘汰创建时间最早的条目；空表时返回 false。
-    fn evict_oldest(&mut self) -> bool {
+    /// 淘汰创建时间最早的条目（跳过 `exclude`）；无可淘汰条目时返回 false。
+    fn evict_oldest(&mut self, exclude: Option<K>) -> bool {
         let oldest = self
             .entries
             .iter()
+            .filter(|(key, _)| exclude.is_none_or(|excluded| **key != excluded))
             .min_by_key(|(_, entry)| entry.created)
             .map(|(key, _)| *key);
         match oldest {
@@ -502,32 +547,88 @@ mod tests {
 
     #[test]
     fn single_fragment_returns_payload() {
-        let mut reassembler = Reassembler::default();
+        let mut reassembler = Reassembler::<u16>::default();
         let payload = b"hello";
         let message = message(1, 7, 0, 1, "example.com:53", payload);
-        assert_eq!(reassembler.feed(&message), Some(payload.to_vec()));
+        assert_eq!(
+            reassembler.feed(message.packet_id, &message),
+            Some(payload.to_vec())
+        );
     }
 
     #[test]
     fn out_of_order_fragments_reassemble() {
-        let mut reassembler = Reassembler::default();
+        let mut reassembler = Reassembler::<u16>::default();
         let first = message(1, 8, 0, 2, "example.com:53", b"abc");
         let second = message(1, 8, 1, 2, "example.com:53", b"def");
-        assert!(reassembler.feed(&second).is_none());
-        assert_eq!(reassembler.feed(&first), Some(b"abcdef".to_vec()));
+        assert!(reassembler.feed(second.packet_id, &second).is_none());
+        assert_eq!(
+            reassembler.feed(first.packet_id, &first),
+            Some(b"abcdef".to_vec())
+        );
         assert!(reassembler.entries.is_empty());
         assert_eq!(reassembler.bytes, 0);
     }
 
     #[test]
     fn mismatched_destination_drops_message() {
-        let mut reassembler = Reassembler::default();
+        let mut reassembler = Reassembler::<u16>::default();
         let first = message(1, 9, 0, 2, "example.com:53", b"abc");
         let second = message(1, 9, 1, 2, "other.com:53", b"def");
-        assert!(reassembler.feed(&first).is_none());
-        assert!(reassembler.feed(&second).is_none());
+        assert!(reassembler.feed(first.packet_id, &first).is_none());
+        assert!(reassembler.feed(second.packet_id, &second).is_none());
         assert!(reassembler.entries.is_empty());
         assert_eq!(reassembler.bytes, 0);
+    }
+
+    #[test]
+    fn subsequent_fragment_enforces_byte_budget_without_evicting_self() {
+        let mut reassembler = Reassembler::with_limits(4, 10, Duration::from_secs(8));
+        // 先建较老条目 1（4 字节），再建较新条目 2（4 字节），总计 8 字节。
+        let a0 = message(1, 1, 0, 2, "a.example:53", b"abcd");
+        let b0 = message(1, 2, 0, 2, "b.example:53", b"wxyz");
+        assert!(reassembler.feed(a0.packet_id, &a0).is_none());
+        assert!(reassembler.feed(b0.packet_id, &b0).is_none());
+        assert_eq!(reassembler.bytes, 8);
+
+        // 追加到条目 1（+5 字节 = 13 > 10）：应驱逐其它条目 2，保留自身 1 并完成重组。
+        let a1 = message(1, 1, 1, 2, "a.example:53", b"12345");
+        assert_eq!(
+            reassembler.feed(a1.packet_id, &a1),
+            Some(b"abcd12345".to_vec())
+        );
+        assert!(reassembler.entries.is_empty());
+        assert_eq!(reassembler.bytes, 0);
+
+        // 单条超过总预算：即使无其它条目可驱逐，也应拒绝后续分片，保留已收分片且不越界。
+        let mut tight = Reassembler::with_limits(4, 6, Duration::from_secs(8));
+        let c0 = message(1, 3, 0, 2, "c.example:53", b"abcd");
+        let c1_too_big = message(1, 3, 1, 2, "c.example:53", b"1234");
+        let c1_fits = message(1, 3, 1, 2, "c.example:53", b"12");
+        assert!(tight.feed(c0.packet_id, &c0).is_none());
+        assert_eq!(tight.bytes, 4);
+        assert!(tight.feed(c1_too_big.packet_id, &c1_too_big).is_none());
+        assert_eq!(tight.bytes, 4);
+        assert!(tight.entries.contains_key(&3));
+        assert_eq!(tight.feed(c1_fits.packet_id, &c1_fits), Some(b"abcd12".to_vec()));
+        assert_eq!(tight.bytes, 0);
+        assert!(tight.entries.is_empty());
+    }
+
+    #[test]
+    fn duplicate_fragment_is_ignored_and_tuple_key_supported() {
+        let mut reassembler = Reassembler::<(u32, u16)>::with_limits(4, 16, Duration::from_secs(8));
+        let s1_f0 = message(1, 10, 0, 2, "example.com:53", b"ab");
+        let s2_f0 = message(2, 10, 0, 2, "example.com:53", b"XY");
+        let s1_f0_dup = message(1, 10, 0, 2, "example.com:53", b"ab");
+        let s1_f1 = message(1, 10, 1, 2, "example.com:53", b"cd");
+        assert!(reassembler.feed((1, 10), &s1_f0).is_none());
+        assert!(reassembler.feed((2, 10), &s2_f0).is_none());
+        assert!(reassembler.feed((1, 10), &s1_f0_dup).is_none());
+        assert_eq!(reassembler.bytes, 4);
+        assert_eq!(reassembler.feed((1, 10), &s1_f1), Some(b"abcd".to_vec()));
+        assert_eq!(reassembler.bytes, 2);
+        assert!(reassembler.entries.contains_key(&(2, 10)));
     }
 
     #[test]
