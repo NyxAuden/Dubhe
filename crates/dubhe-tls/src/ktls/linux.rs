@@ -333,6 +333,8 @@ impl KtlsStream {
     pub fn shutdown_write(&self) {
         use std::os::fd::AsRawFd;
         let fd = self.stream.as_raw_fd();
+        let mut guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        let _ = guard.flush_pending_tx_key_update(fd);
         let _ = send_ktls_control_record(fd, TLS_RECORD_TYPE_ALERT, &[1, TLS_ALERT_CLOSE_NOTIFY]);
         // SAFETY: `fd` 为当前有效 TCP 套接字，`SHUT_WR` 仅半关闭写方向。
         unsafe {
@@ -600,9 +602,14 @@ fn poll_ktls_write_vectored(
     }
 }
 
-fn poll_ktls_shutdown(stream: &TcpStream) -> Poll<io::Result<()>> {
+fn poll_ktls_shutdown(
+    stream: &TcpStream,
+    shared: &std::sync::Mutex<KtlsShared>,
+) -> Poll<io::Result<()>> {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
+    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    let _ = guard.flush_pending_tx_key_update(fd);
     // 尽力发送 TLS close_notify 告警再半关闭 TCP 写方向，与标准 TLS 语义一致。
     let _ = send_ktls_control_record(fd, TLS_RECORD_TYPE_ALERT, &[1, TLS_ALERT_CLOSE_NOTIFY]);
     // SAFETY: `fd` 为当前有效 TCP 套接字。
@@ -666,7 +673,8 @@ impl AsyncWrite for KtlsStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_ktls_shutdown(&self.get_mut().stream)
+        let this = self.get_mut();
+        poll_ktls_shutdown(&this.stream, &this.shared)
     }
 }
 
@@ -717,6 +725,7 @@ impl AsyncWrite for KtlsWriteHalf {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_ktls_shutdown(&self.get_mut().stream)
+        let this = self.get_mut();
+        poll_ktls_shutdown(&this.stream, &this.shared)
     }
 }

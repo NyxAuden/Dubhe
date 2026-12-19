@@ -197,6 +197,14 @@ impl QueuedUplink {
             _budget: budget,
         })
     }
+
+    /// 直接接管已预约字节额度的载荷，避免二次扣额与拷贝。
+    pub(crate) fn from_reserved(payload: Vec<u8>, budget: OwnedSemaphorePermit) -> Self {
+        Self {
+            payload,
+            _budget: budget,
+        }
+    }
 }
 
 struct Mapping {

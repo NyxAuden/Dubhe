@@ -1018,12 +1018,105 @@ enum UdpMapping {
     },
     Proxied {
         outgoing: mpsc::Sender<crate::udp::QueuedUplink>,
+        reader: tokio::task::AbortHandle,
     },
 }
 
 impl UdpMapping {
     fn is_proxied(&self) -> bool {
         matches!(self, Self::Proxied { .. })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_proxied_mapping(
+    tasks: &mut JoinSet<()>,
+    connection: &Connection,
+    ctx: &Arc<Context>,
+    tag: &str,
+    traffic: &Option<Arc<crate::telemetry::UserCounters>>,
+    session_id: u32,
+    packet_id: Arc<AtomicU16>,
+    activity: &Activity,
+    target: &Target,
+    outlet: crate::udp::RoutedUdp,
+) -> UdpMapping {
+    // 回程要把目标地址写回 QUIC 报头，提前格式化一次避免逐包堆分配。
+    let target_host = match &target.host {
+        crate::session::Host::Ip(ip) => ip.to_string(),
+        crate::session::Host::Domain(domain) => domain.clone(),
+    };
+    let destination = wire::format_host_port(&target_host, target.port);
+    let (tx, mut rx) = mpsc::channel::<crate::udp::QueuedUplink>(64);
+    let reader_connection = connection.clone();
+    let reader_traffic = traffic.clone();
+    let reader_activity = activity.clone();
+    let reader_packet_id = packet_id;
+    let reader_ctx = ctx.clone();
+    let tracker = ctx.children.clone();
+    let reader = tasks.spawn(tracker.track_future(async move {
+        // `RoutedUdp` 的 send 与 recv 必须由同一处持有，因此整个
+        // 移进任务：发送走 channel，回程在这里写回 QUIC。
+        let mut outlet = outlet;
+        loop {
+            tokio::select! {
+                biased;
+                outgoing = rx.recv() => {
+                    let Some(packet) = outgoing else { break };
+                    if outlet.send_queued(packet).await.is_err() {
+                        break;
+                    }
+                }
+                datagram = outlet.recv() => {
+                    let Ok(datagram) = datagram else { break };
+                    let length = datagram.payload.len();
+                    let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
+                    let mtu = reader_connection
+                        .max_datagram_size()
+                        .unwrap_or(wire::UDP_MTU)
+                        .min(wire::UDP_MTU);
+                    let fragments = match wire::fragment_udp_message(
+                        session_id,
+                        id,
+                        &destination,
+                        &datagram.payload,
+                        mtu,
+                    ) {
+                        Ok(fragments) => fragments,
+                        Err(_) => {
+                            reader_ctx.stats.drop_packet();
+                            continue;
+                        }
+                    };
+                    let mut conn_lost = false;
+                    for fragment in fragments {
+                        if let Err(error) = reader_connection.send_datagram(fragment.into()) {
+                            reader_ctx.stats.drop_packet();
+                            if matches!(error, quinn::SendDatagramError::ConnectionLost(_)) {
+                                conn_lost = true;
+                            }
+                            break;
+                        }
+                    }
+                    if conn_lost {
+                        break;
+                    }
+                    *lock(&reader_activity) = Instant::now();
+                    reader_ctx
+                        .stats
+                        .downlink
+                        .fetch_add(length as u64, Ordering::Relaxed);
+                    if let Some(counter) = &reader_traffic {
+                        counter.add(false, length);
+                    }
+                }
+            }
+        }
+    }));
+    let _ = tag;
+    UdpMapping::Proxied {
+        outgoing: tx,
+        reader,
     }
 }
 
@@ -1070,112 +1163,118 @@ async fn forward_to(
             mapping.is_proxied() != proxied
                 || matches!(mapping, UdpMapping::Direct { peer, .. } if !selected.allows_cached_peer(*peer))
         })
-        && let Some(UdpMapping::Direct { reader, .. }) = mappings.remove(&packet.target)
+        && let Some(removed) = mappings.remove(&packet.target)
     {
-        reader.abort();
+        match removed {
+            UdpMapping::Direct { reader, .. } | UdpMapping::Proxied { reader, .. } => {
+                reader.abort();
+            }
+        }
     }
 
+    // 清理已退出的映射，避免占满 max_udp_targets 或落入死映射黑洞。
+    mappings.retain(|_, mapping| match mapping {
+        UdpMapping::Direct { reader, .. } => !reader.is_finished(),
+        UdpMapping::Proxied { outgoing, reader } => {
+            if outgoing.is_closed() || reader.is_finished() {
+                reader.abort();
+                false
+            } else {
+                true
+            }
+        }
+    });
+
     if proxied {
+        let payload_len = packet.payload.len();
+        let queued = crate::udp::QueuedUplink::from_reserved(packet.payload, packet._budget);
         if !mappings.contains_key(&packet.target) {
             if mappings.len() >= ctx.limits.max_udp_targets {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP 目标上限"));
             }
-            // 回程要把目标地址写回 QUIC 报头，提前格式化一次避免逐包堆分配。
-            let target_host = match &packet.target.host {
-                crate::session::Host::Ip(ip) => ip.to_string(),
-                crate::session::Host::Domain(domain) => domain.clone(),
-            };
-            let destination = wire::format_host_port(&target_host, packet.target.port);
-            let (tx, mut rx) = mpsc::channel::<crate::udp::QueuedUplink>(64);
             let outlet =
-                crate::udp::RoutedUdp::new(ctx.clone(), tag.to_owned(), packet.target.clone())
+                crate::udp::RoutedUdp::new_child(ctx.clone(), tag.to_owned(), packet.target.clone())
                     .await?;
-            let reader_connection = connection.clone();
-            let reader_traffic = traffic.clone();
-            let reader_activity = activity.clone();
-            let reader_packet_id = packet_id.clone();
-            let reader_ctx = ctx.clone();
-            let tracker = ctx.children.clone();
-            let _ = tasks.spawn(tracker.track_future(async move {
-                // `RoutedUdp` 的 send 与 recv 必须由同一处持有，因此整个
-                // 移进任务：发送走 channel，回程在这里写回 QUIC。
-                let mut outlet = outlet;
-                loop {
-                    tokio::select! {
-                        biased;
-                        outgoing = rx.recv() => {
-                            let Some(packet) = outgoing else { break };
-                            if outlet.send(&packet.payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        datagram = outlet.recv() => {
-                            let Ok(datagram) = datagram else { break };
-                            let length = datagram.payload.len();
-                            let id = reader_packet_id.fetch_add(1, Ordering::Relaxed);
-                            let mtu = reader_connection
-                                .max_datagram_size()
-                                .unwrap_or(wire::UDP_MTU)
-                                .min(wire::UDP_MTU);
-                            let fragments = match wire::fragment_udp_message(
-                                session_id,
-                                id,
-                                &destination,
-                                &datagram.payload,
-                                mtu,
-                            ) {
-                                Ok(fragments) => fragments,
-                                Err(_) => {
-                                    reader_ctx.stats.drop_packet();
-                                    continue;
-                                }
-                            };
-                            let mut conn_lost = false;
-                            for fragment in fragments {
-                                if let Err(error) = reader_connection.send_datagram(fragment.into()) {
-                                    reader_ctx.stats.drop_packet();
-                                    if matches!(error, quinn::SendDatagramError::ConnectionLost(_)) {
-                                        conn_lost = true;
-                                    }
-                                    break;
-                                }
-                            }
-                            if conn_lost {
-                                break;
-                            }
-                            *lock(&reader_activity) = Instant::now();
-                            reader_ctx
-                                .stats
-                                .downlink
-                                .fetch_add(length as u64, Ordering::Relaxed);
-                            if let Some(counter) = &reader_traffic {
-                                counter.add(false, length);
-                            }
-                        }
-                    }
-                }
-            }));
-            mappings.insert(packet.target.clone(), UdpMapping::Proxied { outgoing: tx });
+            let mapping = spawn_proxied_mapping(
+                tasks,
+                connection,
+                ctx,
+                tag,
+                traffic,
+                session_id,
+                packet_id.clone(),
+                activity,
+                &packet.target,
+                outlet,
+            );
+            mappings.insert(packet.target.clone(), mapping);
         }
-        let Some(UdpMapping::Proxied { outgoing }) = mappings.get(&packet.target) else {
+        let Some(UdpMapping::Proxied { outgoing, .. }) = mappings.get(&packet.target) else {
             return Err(io::Error::other("UDP 映射类型不一致"));
         };
-        let Some(queued) = crate::udp::QueuedUplink::reserve(ctx, packet.payload.clone()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "UDP 队列字节额度不足",
-            ));
-        };
-        outgoing
-            .send(queued)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "UDP 代理映射已失效"))?;
+        match outgoing.try_send(queued) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                ctx.stats.drop_packet();
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Closed(queued)) => {
+                if let Some(UdpMapping::Proxied { reader, .. }) = mappings.remove(&packet.target) {
+                    reader.abort();
+                }
+                if mappings.len() >= ctx.limits.max_udp_targets {
+                    ctx.stats.drop_packet();
+                    return Ok(());
+                }
+                let outlet = match crate::udp::RoutedUdp::new_child(
+                    ctx.clone(),
+                    tag.to_owned(),
+                    packet.target.clone(),
+                )
+                .await
+                {
+                    Ok(outlet) => outlet,
+                    Err(_) => {
+                        ctx.stats.drop_packet();
+                        return Ok(());
+                    }
+                };
+                let mapping = spawn_proxied_mapping(
+                    tasks,
+                    connection,
+                    ctx,
+                    tag,
+                    traffic,
+                    session_id,
+                    packet_id,
+                    activity,
+                    &packet.target,
+                    outlet,
+                );
+                let retry_res = match &mapping {
+                    UdpMapping::Proxied { outgoing, .. } => outgoing.try_send(queued),
+                    UdpMapping::Direct { .. } => unreachable!(),
+                };
+                match retry_res {
+                    Ok(()) => {
+                        mappings.insert(packet.target.clone(), mapping);
+                    }
+                    Err(_) => {
+                        if let UdpMapping::Proxied { reader, .. } = mapping {
+                            reader.abort();
+                        }
+                        ctx.stats.drop_packet();
+                        return Ok(());
+                    }
+                }
+            }
+        }
         *lock(activity) = Instant::now();
         ctx.stats
             .uplink
-            .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
         if let Some(counter) = traffic {
-            counter.add(true, packet.payload.len());
+            counter.add(true, payload_len);
         }
         return Ok(());
     }
@@ -1412,4 +1511,239 @@ impl Reassembler {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    async fn loopback_quic_pair() -> (quinn::Endpoint, quinn::Endpoint, Connection, Connection) {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert);
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        let server_endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_endpoint.local_addr().unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+        let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+
+        let (server_conn, client_conn) = tokio::join!(
+            async { server_endpoint.accept().await.unwrap().await.unwrap() },
+            async { client_endpoint.connect(addr, "localhost").unwrap().await.unwrap() }
+        );
+        (server_endpoint, client_endpoint, server_conn, client_conn)
+    }
+
+    fn proxied_context(max_udp_targets: usize, udp_queue_bytes: usize) -> Arc<Context> {
+        let value = serde_json::json!({
+            "version": 2,
+            "inbounds": [{"type": "socks5", "tag": "hy2", "listen": "127.0.0.1:0"}],
+            "outbounds": [{"type": "socks5", "tag": "proxy", "endpoint": "127.0.0.1:1"}],
+            "route": {"default": "proxy"},
+            "limits": {
+                "max_udp_targets": max_udp_targets,
+                "max_udp_associations": 1,
+                "udp_queue_bytes": udp_queue_bytes,
+                "udp_queue_packets": 4
+            }
+        });
+        Arc::new(Context::new(&Config::from_json(&value.to_string()).unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn proxied_udp_full_queue_drops_without_blocking() {
+        let (server_ep, client_ep, server_conn, client_conn) = loopback_quic_pair().await;
+        let ctx = proxied_context(4, 64);
+        let target: Target = "198.51.100.1:53".parse::<SocketAddr>().unwrap().into();
+        let _outer_slot = ctx.udp_slots.clone().try_acquire_owned().unwrap();
+        let _outer_gauge = ctx.stats.enter(Gauge::Udp);
+
+        let (tx, _rx) = mpsc::channel::<crate::udp::QueuedUplink>(1);
+        let holder = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let fill_permit = ctx.udp_bytes.clone().try_acquire_many_owned(4).unwrap();
+        tx.try_send(crate::udp::QueuedUplink::from_reserved(
+            vec![1, 2, 3, 4],
+            fill_permit,
+        ))
+        .unwrap();
+
+        let mut mappings = HashMap::new();
+        mappings.insert(
+            target.clone(),
+            UdpMapping::Proxied {
+                outgoing: tx,
+                reader: holder.abort_handle(),
+            },
+        );
+        let mut route_cache = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let activity = Arc::new(Mutex::new(Instant::now()));
+        let packet_id = Arc::new(AtomicU16::new(0));
+        let dropped_before = ctx.stats.snapshot().dropped;
+
+        let packet = QueuedPacket::reserve(&ctx, target, b"drop".to_vec()).unwrap();
+        assert_eq!(ctx.udp_bytes.available_permits(), 56);
+
+        timeout(
+            Duration::from_millis(200),
+            forward_to(
+                &mut mappings,
+                &mut route_cache,
+                &mut tasks,
+                &server_conn,
+                &ctx,
+                "hy2",
+                &None,
+                1,
+                packet_id,
+                &activity,
+                packet,
+            ),
+        )
+        .await
+        .expect("满队时 forward_to 绝不得阻塞")
+        .expect("满队丢包应干净返回 Ok(())");
+        assert_eq!(ctx.stats.snapshot().dropped, dropped_before + 1);
+        assert_eq!(
+            ctx.udp_bytes.available_permits(),
+            60,
+            "满队丢弃后必须归还该包已预约的字节额度"
+        );
+        assert_eq!(ctx.udp_slots.available_permits(), 0);
+        assert_eq!(ctx.stats.snapshot().udp_associations, 1);
+
+        holder.abort();
+        drop(_rx);
+        tasks.abort_all();
+        server_conn.close(VarInt::from_u32(0), b"");
+        client_conn.close(VarInt::from_u32(0), b"");
+        server_ep.close(VarInt::from_u32(0), b"");
+        client_ep.close(VarInt::from_u32(0), b"");
+    }
+
+    #[tokio::test]
+    async fn proxied_udp_dead_mapping_is_cleaned_and_rebuilt() {
+        let (server_ep, client_ep, server_conn, client_conn) = loopback_quic_pair().await;
+        let ctx = proxied_context(1, 64);
+        let target_a: Target = "198.51.100.10:53".parse::<SocketAddr>().unwrap().into();
+        let target_b: Target = "198.51.100.20:53".parse::<SocketAddr>().unwrap().into();
+        let _outer_slot = ctx.udp_slots.clone().try_acquire_owned().unwrap();
+        let _outer_gauge = ctx.stats.enter(Gauge::Udp);
+
+        // 预置一个已关闭且任务结束的死映射，占满 max_udp_targets=1。
+        let (dead_tx, dead_rx) = mpsc::channel::<crate::udp::QueuedUplink>(1);
+        drop(dead_rx);
+        let finished = tokio::spawn(async {});
+        let finished_handle = finished.abort_handle();
+        let _ = finished.await;
+
+        let mut mappings = HashMap::new();
+        mappings.insert(
+            target_a.clone(),
+            UdpMapping::Proxied {
+                outgoing: dead_tx,
+                reader: finished_handle,
+            },
+        );
+        let mut route_cache = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let activity = Arc::new(Mutex::new(Instant::now()));
+        let packet_id = Arc::new(AtomicU16::new(0));
+
+        // 转发到 target_b：必须先清理死映射 target_a，否则会误触 max_udp_targets。
+        let packet_b1 = QueuedPacket::reserve(&ctx, target_b.clone(), b"abc".to_vec()).unwrap();
+        forward_to(
+            &mut mappings,
+            &mut route_cache,
+            &mut tasks,
+            &server_conn,
+            &ctx,
+            "hy2",
+            &None,
+            1,
+            packet_id.clone(),
+            &activity,
+            packet_b1,
+        )
+        .await
+        .expect("死映射清理后应允许为新目标建立代理映射");
+        assert!(!mappings.contains_key(&target_a));
+        assert!(mappings.contains_key(&target_b));
+        assert_eq!(ctx.udp_slots.available_permits(), 0);
+        assert_eq!(ctx.stats.snapshot().udp_associations, 1);
+
+        // 让 target_b 的映射失效，再向同一 target_b 发包，应自动清理并重建。
+        if let Some(UdpMapping::Proxied { reader, .. }) = mappings.remove(&target_b) {
+            reader.abort();
+        }
+        let (dead_b_tx, dead_b_rx) = mpsc::channel::<crate::udp::QueuedUplink>(1);
+        drop(dead_b_rx);
+        let still_running = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let still_running_handle = still_running.abort_handle();
+        mappings.insert(
+            target_b.clone(),
+            UdpMapping::Proxied {
+                outgoing: dead_b_tx,
+                reader: still_running_handle.clone(),
+            },
+        );
+        let packet_b2 = QueuedPacket::reserve(&ctx, target_b.clone(), b"defg".to_vec()).unwrap();
+        forward_to(
+            &mut mappings,
+            &mut route_cache,
+            &mut tasks,
+            &server_conn,
+            &ctx,
+            "hy2",
+            &None,
+            1,
+            packet_id,
+            &activity,
+            packet_b2,
+        )
+        .await
+        .expect("失效映射应自动重建而不是永久 BrokenPipe");
+        assert!(
+            matches!(
+                mappings.get(&target_b),
+                Some(UdpMapping::Proxied { outgoing, reader })
+                    if !outgoing.is_closed() && !reader.is_finished()
+            ),
+            "重建后的映射必须处于存活状态"
+        );
+        // 旧 reader 任务在清理时被 abort。
+        let _ = still_running.await;
+
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        server_conn.close(VarInt::from_u32(0), b"");
+        client_conn.close(VarInt::from_u32(0), b"");
+        server_ep.close(VarInt::from_u32(0), b"");
+        client_ep.close(VarInt::from_u32(0), b"");
+    }
 }

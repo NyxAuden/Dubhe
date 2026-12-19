@@ -15,8 +15,8 @@ pub(crate) struct RoutedUdp {
     pub(super) association: Association,
     replies: mpsc::Receiver<Packet>,
     target: Target,
-    _slot: OwnedSemaphorePermit,
-    _gauge: crate::telemetry::Guard,
+    _slot: Option<OwnedSemaphorePermit>,
+    _gauge: Option<crate::telemetry::Guard>,
 }
 
 #[cfg_attr(not(feature = "snell"), allow(dead_code))]
@@ -38,8 +38,26 @@ impl RoutedUdp {
             association,
             replies,
             target,
-            _slot: slot,
-            _gauge: gauge,
+            _slot: Some(slot),
+            _gauge: Some(gauge),
+        })
+    }
+
+    /// 在外层 UDP 会话已持有 `udp_slots` 与 `Gauge::Udp` 时创建子关联，
+    /// 避免重复占用关联槽位与统计计数。
+    pub(crate) async fn new_child(
+        ctx: Arc<Context>,
+        inbound: String,
+        target: Target,
+    ) -> io::Result<Self> {
+        ctx.udp_selected(&inbound, &target).await?;
+        let (association, replies) = Association::new(ctx, inbound);
+        Ok(Self {
+            association,
+            replies,
+            target,
+            _slot: None,
+            _gauge: None,
         })
     }
 
@@ -89,8 +107,8 @@ impl RoutedUdp {
                             association,
                             replies,
                             target,
-                            _slot: slot,
-                            _gauge: gauge,
+                            _slot: Some(slot),
+                            _gauge: Some(gauge),
                         });
                     }
                     Ok(Err(error)) => last_error = Some(error),
@@ -115,6 +133,29 @@ impl RoutedUdp {
         let result = timeout(
             Duration::from_millis(self.association.ctx.limits.dial_timeout_ms),
             self.association.send(packet.target, &packet.payload),
+        )
+        .await
+        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "UDP 出站拨号超时")));
+        if result.as_ref().is_err_and(|error| {
+            !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::InvalidInput
+            )
+        }) && let Some(fixed) = &self.association.fixed
+        {
+            fixed.failed.cancel();
+        }
+        result
+    }
+
+    /// 发送已完成字节额度预约的排队包，避免对 `udp_bytes` 二次扣额与拷贝。
+    pub(crate) async fn send_queued(&mut self, packet: QueuedUplink) -> io::Result<()> {
+        if packet.payload.len() > self.association.ctx.limits.max_udp_payload {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP 载荷过长"));
+        }
+        let result = timeout(
+            Duration::from_millis(self.association.ctx.limits.dial_timeout_ms),
+            self.association.send(self.target.clone(), &packet.payload),
         )
         .await
         .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "UDP 出站拨号超时")));
@@ -181,5 +222,61 @@ impl Drop for RoutedUdp {
         if let Some(relay) = &mut self.association.relay {
             relay.tasks.abort_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn new_child_and_send_queued_do_not_double_charge_budgets() {
+        let value = serde_json::json!({
+            "version": 2,
+            "inbounds": [{"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"default": "direct"},
+            "limits": {"udp_queue_bytes": 5, "udp_queue_packets": 4, "max_udp_associations": 1}
+        });
+        let ctx = Arc::new(Context::new(&Config::from_json(&value.to_string()).unwrap()).unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::from(peer.local_addr().unwrap());
+
+        // 模拟外层会话已独占唯一的 udp_slots 与 Gauge::Udp。
+        let _outer_slot = ctx.udp_slots.clone().try_acquire_owned().unwrap();
+        let _outer_gauge = ctx.stats.enter(Gauge::Udp);
+        assert_eq!(ctx.udp_slots.available_permits(), 0);
+        assert_eq!(ctx.stats.snapshot().udp_associations, 1);
+
+        let mut child = RoutedUdp::new_child(ctx.clone(), "socks".into(), target)
+            .await
+            .expect("new_child 不应重复申请 udp_slots");
+        assert_eq!(ctx.udp_slots.available_permits(), 0);
+        assert_eq!(ctx.stats.snapshot().udp_associations, 1);
+
+        // 总预算刚好容纳一个 5 字节包；若 send_queued 再次扣额，这里会失败或耗尽额度。
+        let permit = ctx.udp_bytes.clone().try_acquire_many_owned(5).unwrap();
+        assert_eq!(ctx.udp_bytes.available_permits(), 0);
+        let queued = QueuedUplink::from_reserved(b"hello".to_vec(), permit);
+        child
+            .send_queued(queued)
+            .await
+            .expect("send_queued 应直接复用已有字节额度");
+        assert_eq!(
+            ctx.udp_bytes.available_permits(),
+            5,
+            "发送完成释放 queued 后字节额度必须完整归还"
+        );
+
+        let mut buf = [0u8; 16];
+        let (n, _) = timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        drop(child);
+        assert_eq!(ctx.stats.snapshot().udp_associations, 1);
     }
 }

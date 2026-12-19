@@ -35,7 +35,9 @@ use crate::session::{Host, Target};
 const PASSWORD_LEN: usize = 32;
 const FRAME_OVERHEAD: usize = 7;
 /// 每个 AnyTLS 流的排队帧上限；与本地双工缓冲共同限制单连接内存。
-const STREAM_BUFFER: usize = 4;
+const STREAM_BUFFER: usize = 16;
+/// 单流 PSH 派发背压上限；防止单一慢消费流永久拖死整条多路复用会话。
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// 每会话并发流上限；超出后新 SYN 立即发送 FIN。
 const MAX_STREAMS: usize = 64;
 const BRIDGE_BUFFER: usize = 64 * 1024;
@@ -472,6 +474,7 @@ where
     let mut settings_received = false;
     let mut peer_version = 0u32;
     let frame_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let stream_send_timeout = frame_timeout.min(STREAM_SEND_TIMEOUT);
     let user_token = ctx.user_sessions.token(tag, &user);
     loop {
         // 先用 cancel-safe 的 `BufReader::fill_buf()` 等到至少有帧头首字节到达，
@@ -620,21 +623,39 @@ where
                     })??;
                 let payload = rx_slab.split().freeze();
                 if let Some(sender) = streams.get(&id).map(|handle| handle.data.clone()) {
-                    tokio::select! {
-                        biased;
-                        _ = force.cancelled() => {
-                            tasks.abort_all();
-                            while tasks.join_next().await.is_some() {}
-                            return Ok(());
+                    match sender.try_send(payload) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            streams.remove(&id);
                         }
-                        _ = user_token.cancelled() => {
-                            tasks.abort_all();
-                            while tasks.join_next().await.is_some() {}
-                            return Ok(());
-                        }
-                        sent = sender.send(payload) => {
-                            if sent.is_err() {
-                                streams.remove(&id);
+                        Err(mpsc::error::TrySendError::Full(payload)) => {
+                            tokio::select! {
+                                biased;
+                                _ = force.cancelled() => {
+                                    tasks.abort_all();
+                                    while tasks.join_next().await.is_some() {}
+                                    return Ok(());
+                                }
+                                _ = user_token.cancelled() => {
+                                    tasks.abort_all();
+                                    while tasks.join_next().await.is_some() {}
+                                    return Ok(());
+                                }
+                                sent = tokio::time::timeout(stream_send_timeout, sender.send(payload)) => {
+                                    match sent {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(_)) => {
+                                            streams.remove(&id);
+                                        }
+                                        Err(_) => {
+                                            if let Some(handle) = streams.remove(&id) {
+                                                handle.peer_closed.cancel();
+                                            }
+                                            // 尽力通知客户端关闭卡死流；使用 try_send 避免 frames 队列满反向死锁。
+                                            let _ = frames.try_send(control(COMMAND_FIN, id, &[]));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1419,5 +1440,178 @@ mod tests {
         ] {
             assert!(parse_target(invalid).await.is_err());
         }
+    }
+
+    fn encode_socks_domain(domain: &str, port: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + domain.len());
+        out.push(3);
+        out.push(domain.len() as u8);
+        out.extend_from_slice(domain.as_bytes());
+        out.extend_from_slice(&port.to_be_bytes());
+        out
+    }
+
+    fn encode_socks_ipv4(addr: Ipv4Addr, port: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(7);
+        out.push(1);
+        out.extend_from_slice(&addr.octets());
+        out.extend_from_slice(&port.to_be_bytes());
+        out
+    }
+
+    async fn read_one_frame(rx: &mut mpsc::Receiver<Outgoing>) -> (u8, u32, Vec<u8>) {
+        let Some(Outgoing::Frame(bytes)) = rx.recv().await else {
+            panic!("预期收到 Outgoing::Frame");
+        };
+        let command = bytes[0];
+        let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let len = usize::from(u16::from_be_bytes([bytes[5], bytes[6]]));
+        (command, id, bytes[7..7 + len].to_vec())
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_does_not_head_of_line_block_session() {
+        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+        let (stalled_accepted_tx, stalled_accepted_rx) = oneshot::channel::<()>();
+        let stalled_server = tokio::spawn(async move {
+            let (sock, _) = stalled_listener.accept().await.unwrap();
+            let _ = stalled_accepted_tx.send(());
+            // 保持连接打开但不回复 SOCKS5 握手，使流 A 稳定停滞在 ctx.connect 阶段。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(sock);
+        });
+
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_server = tokio::spawn(async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let value = serde_json::json!({
+            "version": 2,
+            "inbounds": [{"type": "socks5", "tag": "anytls", "listen": "127.0.0.1:0"}],
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "socks5", "tag": "stalled", "endpoint": stalled_addr.to_string()}
+            ],
+            "route": {
+                "default": "direct",
+                "rules": [{"outbound": "stalled", "domains": ["stalled.test"]}]
+            },
+            "limits": {
+                "handshake_timeout_ms": 120,
+                "dial_timeout_ms": 2000
+            }
+        });
+        let ctx = Arc::new(
+            Context::new(&crate::config::Config::from_json(&value.to_string()).unwrap()).unwrap(),
+        );
+        let scheme = super::super::anytls_padding::Scheme::parse(DEFAULT_PADDING_SCHEME).unwrap();
+        let (mut client_write, server_read) = tokio::io::duplex(256 * 1024);
+        let mut server_read = BufReader::with_capacity(32 * 1024, server_read);
+        let (frames_tx, mut frames_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+        let force = CancellationToken::new();
+
+        let loop_ctx = ctx.clone();
+        let loop_stop = stop.clone();
+        let loop_force = force.clone();
+        let reader_task = tokio::spawn(async move {
+            read_loop(
+                &mut server_read,
+                frames_tx,
+                "anytls",
+                &loop_ctx,
+                &scheme,
+                "alice".into(),
+                None,
+                loop_stop,
+                loop_force,
+            )
+            .await
+        });
+
+        let settings = format!("v=2\npadding-md5={}\n", padding_scheme_md5(DEFAULT_PADDING_SCHEME));
+        client_write
+            .write_all(&encode(COMMAND_SETTINGS, 0, settings.as_bytes()))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&encode(COMMAND_SYN, 1, &[]))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&encode(COMMAND_PSH, 1, &encode_socks_domain("stalled.test", 443)))
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), stalled_accepted_rx)
+            .await
+            .expect("流 A 应已进入 stalled 上游拨号")
+            .unwrap();
+
+        // 连续写入 STREAM_BUFFER + 1 帧，前 STREAM_BUFFER 帧塞满通道，最后一帧触发超时清理。
+        for _ in 0..=STREAM_BUFFER {
+            client_write
+                .write_all(&encode(COMMAND_PSH, 1, b"stall"))
+                .await
+                .unwrap();
+        }
+        // 紧随其后发送心跳与健康流 B。
+        client_write
+            .write_all(&encode(COMMAND_HEART_REQUEST, 99, &[]))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&encode(COMMAND_SYN, 2, &[]))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&encode(
+                COMMAND_PSH,
+                2,
+                &encode_socks_ipv4(Ipv4Addr::LOCALHOST, echo_addr.port()),
+            ))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&encode(COMMAND_PSH, 2, b"ping"))
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut got_fin_a = false;
+        let mut got_heart = false;
+        let mut got_echo_b = false;
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while !(got_fin_a && got_heart && got_echo_b) {
+                let (cmd, id, payload) = read_one_frame(&mut frames_rx).await;
+                match (cmd, id) {
+                    (COMMAND_FIN, 1) => got_fin_a = true,
+                    (COMMAND_HEART_RESPONSE, 99) => got_heart = true,
+                    (COMMAND_PSH, 2) if payload == b"ping" => got_echo_b = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("慢消费流 A 不应阻塞心跳与健康流 B");
+
+        assert!(got_fin_a);
+        assert!(got_heart);
+        assert!(got_echo_b);
+
+        force.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), reader_task)
+            .await
+            .unwrap()
+            .unwrap();
+        stalled_server.abort();
+        echo_server.abort();
     }
 }
