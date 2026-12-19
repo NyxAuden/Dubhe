@@ -202,15 +202,14 @@ impl ClientPrepared {
 
     pub(crate) fn close(self: &Arc<Self>) {
         if let Ok(mut guard) = self.state.try_lock() {
-            if let Some(state) = guard.take() {
-                state.connection.close(quinn::VarInt::from_u32(0), b"");
-            }
+            let state = guard.take();
+            drop(guard);
+            drop(state);
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let me = Arc::clone(self);
             handle.spawn(async move {
-                if let Some(state) = me.state.lock().await.take() {
-                    state.connection.close(quinn::VarInt::from_u32(0), b"");
-                }
+                let state = me.state.lock().await.take();
+                drop(state);
             });
         }
     }
@@ -275,6 +274,15 @@ impl ClientPrepared {
     }
 
     async fn start(&self, context: &Context) -> io::Result<State> {
+        tokio::time::timeout(
+            Duration::from_millis(context.limits.dial_timeout_ms),
+            self.start_inner(context),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hysteria2 建连超时"))?
+    }
+
+    async fn start_inner(&self, context: &Context) -> io::Result<State> {
         let addresses = context.dns.resolve(&self.endpoint).await?;
         let peer = addresses.first().copied().ok_or_else(|| {
             io::Error::new(
@@ -495,5 +503,153 @@ mod reply_tests {
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    fn loopback_tls_pair() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut client = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        server.alpn_protocols = vec![b"h3".to_vec()];
+        (Arc::new(client), Arc::new(server))
+    }
+
+    async fn loopback_state(
+        client_tls: Arc<ClientConfig>,
+        server_tls: Arc<rustls::ServerConfig>,
+    ) -> (Arc<State>, quinn::Connection, Endpoint) {
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let client_crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+
+        let (client_conn, server_conn) = tokio::join!(
+            async { client_ep.connect(server_addr, "localhost").unwrap().await.unwrap() },
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+        );
+        let (h3, _send) = h3::client::builder()
+            .enable_datagram(true)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(client_conn.clone()))
+            .await
+            .unwrap();
+        let state = Arc::new(State {
+            connection: client_conn,
+            _h3: Mutex::new(h3),
+            _endpoint: client_ep,
+            udp: true,
+            _brutal: None,
+            udp_demux: UdpDemux::new(),
+        });
+        (state, server_conn, server_ep)
+    }
+
+    #[tokio::test]
+    async fn close_drains_active_state_and_closes_idle_state_immediately() {
+        let (client_tls, server_tls) = loopback_tls_pair();
+
+        // 1. 空闲状态：close() 摘除最后一个 Arc<State> 后立即触发 State::drop 关闭 QUIC 连接。
+        let (idle_state, idle_server_conn, _ep1) =
+            loopback_state(client_tls.clone(), server_tls.clone()).await;
+        let idle_conn = idle_state.connection.clone();
+        let prepared = Arc::new(ClientPrepared {
+            endpoint: Target::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
+            tls: client_tls.clone(),
+            server_name: "localhost".into(),
+            password: "pw".into(),
+            obfs: None,
+            bandwidth: Bandwidth::default(),
+            congestion_control: FallbackCongestion::Cubic,
+            disable_loss_compensation: false,
+            state: Mutex::new(Some(idle_state)),
+        });
+        prepared.close();
+        assert!(prepared.state.lock().await.is_none());
+        assert!(
+            idle_conn.close_reason().is_some(),
+            "空闲状态 close() 后必须立即关闭连接"
+        );
+        drop(idle_server_conn);
+
+        // 2. 存在活跃持有者：close() 仅摘除缓存，不强杀存量连接；释放最后一个 Arc 后自动关闭。
+        let (active_state, active_server_conn, _ep2) =
+            loopback_state(client_tls.clone(), server_tls).await;
+        let active_conn = active_state.connection.clone();
+        let active_holder = Arc::clone(&active_state);
+        *prepared.state.lock().await = Some(active_state);
+        prepared.close();
+        assert!(prepared.state.lock().await.is_none());
+        assert!(
+            active_conn.close_reason().is_none(),
+            "仍有活跃流/保活句柄时 close() 不得强杀连接"
+        );
+        drop(active_holder);
+        assert!(
+            active_conn.close_reason().is_some(),
+            "最后一个活跃句柄释放后必须自动关闭连接"
+        );
+        drop(active_server_conn);
+    }
+
+    #[tokio::test]
+    async fn start_respects_dial_timeout_ms() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let (client_tls, _server_tls) = loopback_tls_pair();
+        let prepared = ClientPrepared::new(
+            Target::from(silent_addr),
+            client_tls,
+            "localhost".into(),
+            "pw".into(),
+            None,
+            Bandwidth::default(),
+            FallbackCongestion::Cubic,
+            false,
+        );
+        let config = crate::config::Config::from_json(
+            &serde_json::json!({
+                "version": 2,
+                "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"default": "direct"},
+                "dns": {"servers": ["127.0.0.1:53"]},
+                "limits": {"dial_timeout_ms": 80}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = Context::new(&config).unwrap();
+        let started = std::time::Instant::now();
+        let err = match prepared.start(&ctx).await {
+            Ok(_) => panic!("无应答端点必须超时"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "start() 必须受 dial_timeout_ms 约束，实际耗时 {:?}",
+            started.elapsed()
+        );
+        drop(silent);
     }
 }

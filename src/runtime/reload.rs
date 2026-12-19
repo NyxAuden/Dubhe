@@ -64,6 +64,11 @@ impl HotReloadHandle {
         }
         let next = Arc::new(next);
         let prev_auth = previous.auth.replace(next_auth.clone());
+        previous.stats.set_timeouts(
+            config.limits.idle_timeout_ms,
+            config.limits.uplink_only_ms,
+            config.limits.downlink_only_ms,
+        );
         self.shared.replace(next.clone());
         let disconnected = prev_auth.diff_disconnected(&next_auth);
         for (inbound, user) in &disconnected {

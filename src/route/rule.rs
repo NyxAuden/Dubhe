@@ -152,9 +152,28 @@ impl CompiledRule {
         domain: Option<&str>,
         resolved: Option<&[IpAddr]>,
     ) -> RuleMatch {
+        let base_matched = self.matches_base_conditions(inbound, network, port, domain);
+        self.evaluate_after_base(base_matched, resolved)
+    }
+
+    pub(crate) fn matches_base_conditions(
+        &self,
+        inbound: &str,
+        network: Network,
+        port: u16,
+        domain: Option<&str>,
+    ) -> bool {
+        self.matches_base(inbound, network, port, domain)
+    }
+
+    pub(crate) fn evaluate_after_base(
+        &self,
+        base_matched: bool,
+        resolved: Option<&[IpAddr]>,
+    ) -> RuleMatch {
         // 基础条件不成立时，**取反仍然要生效**：端口不符已经足以确定
         // 「这条规则不匹配」，取反后就应当是命中，且不需要地址证据。
-        let result = if self.matches_base(inbound, network, port, domain) {
+        let result = if base_matched {
             match self.ip_outcome(resolved) {
                 IpOutcome::Always => RuleMatch::Hit,
                 IpOutcome::Never => RuleMatch::Miss,

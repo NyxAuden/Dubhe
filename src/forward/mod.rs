@@ -335,11 +335,6 @@ impl Context {
             user_sessions: previous.user_sessions.clone(),
             auth: previous.auth.clone(),
         };
-        previous.stats.set_timeouts(
-            config.limits.idle_timeout_ms,
-            config.limits.uplink_only_ms,
-            config.limits.downlink_only_ms,
-        );
         Ok((context, next_auth))
     }
 
@@ -348,6 +343,11 @@ impl Context {
     pub(crate) fn reloaded(config: &Config, previous: &Context) -> anyhow::Result<Self> {
         let (context, next_auth) = Self::reloaded_with_auth(config, previous)?;
         let _ = previous.auth.replace(next_auth);
+        previous.stats.set_timeouts(
+            config.limits.idle_timeout_ms,
+            config.limits.uplink_only_ms,
+            config.limits.downlink_only_ms,
+        );
         Ok(context)
     }
 
@@ -1385,3 +1385,37 @@ impl dubhe_tls::RealityDialer for Context {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reload_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn reloaded_with_auth_does_not_mutate_previous_stats_timeouts() {
+        let mut base = crate::config::Config::from_json(
+            &serde_json::json!({
+                "version": 2,
+                "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"default": "direct"},
+                "dns": {"servers": ["127.0.0.1:53"]},
+                "limits": {
+                    "idle_timeout_ms": 12_000,
+                    "uplink_only_ms": 3_000,
+                    "downlink_only_ms": 4_000
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous = Context::new(&base).unwrap();
+        base.limits.idle_timeout_ms = 25_000;
+        base.limits.uplink_only_ms = 6_000;
+        base.limits.downlink_only_ms = 7_000;
+
+        let (_next, _next_auth) = Context::reloaded_with_auth(&base, &previous).unwrap();
+        assert_eq!(previous.stats.idle_timeout(), Some(Duration::from_millis(12_000)));
+        assert_eq!(previous.stats.uplink_only_timeout(), Some(Duration::from_millis(3_000)));
+        assert_eq!(previous.stats.downlink_only_timeout(), Some(Duration::from_millis(4_000)));
+    }
+}

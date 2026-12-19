@@ -319,16 +319,22 @@ impl Router {
             Host::Domain(domain) => Some(normalize_domain(domain)),
             Host::Ip(_) => None,
         };
+        let multi_ip = ips.is_some_and(|ips| ips.len() > 1);
         let mut matched = None;
         let mut first_need_ip = None;
+        let mut base_cache = Vec::new();
         for (index, rule) in self.rules.iter().enumerate().skip(start_rule) {
+            let base_matched =
+                rule.matches_base_conditions(inbound, network, port, domain.as_deref());
             if first_need_ip.is_none()
-                && rule.evaluate(inbound, network, port, domain.as_deref(), None)
-                    == RuleMatch::NeedIp
+                && rule.evaluate_after_base(base_matched, None) == RuleMatch::NeedIp
             {
                 first_need_ip = Some(index);
             }
-            if rule.evaluate(inbound, network, port, domain.as_deref(), ips) == RuleMatch::Hit {
+            if multi_ip && first_need_ip.is_some() {
+                base_cache.push(base_matched);
+            }
+            if rule.evaluate_after_base(base_matched, ips) == RuleMatch::Hit {
                 matched = Some(index);
                 break;
             }
@@ -336,11 +342,12 @@ impl Router {
         let destination = matched.map_or(&self.default, |index| &self.rules[index].destination);
         let mut selected = resolved_select(destination, matched.is_some());
         // 保留整组地址的选路结果；仅当至少有一条已扫描规则依赖 IP 且存在多个地址时，
-        // 才从首个 NeedIp 规则开始逐地址复核，避免对纯域名规则做 N 遍无意义重扫。
+        // 才从首个 NeedIp 规则开始逐地址复核，并复用已计算的 base_matched 避免重复跑正则/Trie。
         if let Some(addresses) = ips.filter(|ips| ips.len() > 1)
             && let Some(check_from) = first_need_ip
         {
             let upper = matched.map_or(self.rules.len(), |idx| idx + 1);
+            debug_assert_eq!(base_cache.len(), upper - check_from);
             selected.permitted = Some(
                 addresses
                     .iter()
@@ -349,14 +356,10 @@ impl Router {
                         let single = std::slice::from_ref(ip);
                         let per_ip = self.rules[check_from..upper]
                             .iter()
-                            .position(|rule| {
-                                rule.evaluate(
-                                    inbound,
-                                    network,
-                                    port,
-                                    domain.as_deref(),
-                                    Some(single),
-                                ) == RuleMatch::Hit
+                            .zip(base_cache.iter().copied())
+                            .position(|(rule, base_matched)| {
+                                rule.evaluate_after_base(base_matched, Some(single))
+                                    == RuleMatch::Hit
                             })
                             .map(|offset| check_from + offset);
                         per_ip == matched
@@ -401,3 +404,95 @@ impl Router {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod base_cache_tests {
+    use super::*;
+
+    #[test]
+    fn multi_ip_need_ip_and_invert_reuse_base_conditions_accurately() {
+        let value = serde_json::json!({
+            "version": 2,
+            "inbounds": [{"type": "socks5", "tag": "s", "listen": "127.0.0.1:0"}],
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "reject", "tag": "reject"}
+            ],
+            "route": {
+                "default": "direct",
+                "rules": [
+                    {"domain_suffix": ["pure.test"], "outbound": "reject"},
+                    {"domain_regex": ["^mixed\\."], "ip_cidrs": ["192.0.2.0/24"], "outbound": "direct"},
+                    {"domain_suffix": ["inv.test"], "ip_cidrs": ["10.0.0.0/8"], "invert": true, "outbound": "reject"},
+                    {"domain_suffix": ["inv.test"], "ip_cidrs": ["198.51.100.0/24"], "outbound": "reject"}
+                ]
+            }
+        });
+        let config = crate::config::Config::from_json(&value.to_string()).unwrap();
+        let router = Router::new(&config).unwrap();
+
+        let listed: IpAddr = "192.0.2.7".parse().unwrap();
+        let unlisted: IpAddr = "198.51.100.9".parse().unwrap();
+        let priv_ip: IpAddr = "10.1.2.3".parse().unwrap();
+
+        // 命中带正则的 IP 规则：只允许满足条件的 listed 地址。
+        let mixed = Target {
+            host: Host::Domain("mixed.example".into()),
+            port: 443,
+        };
+        let sel = router.select_for_target("s", Network::Tcp, &mixed, 443, Some(&[listed, unlisted]));
+        assert!(sel.matched);
+        assert_eq!(sel.kind, OutboundKind::Direct);
+        assert_eq!(sel.permitted.as_deref(), Some(&[listed][..]));
+
+        // 纯域名规则在任何 NeedIp 之前命中：permitted 保持 None。
+        let pure = Target {
+            host: Host::Domain("a.pure.test".into()),
+            port: 443,
+        };
+        let sel_pure = router.select_for_target("s", Network::Tcp, &pure, 443, Some(&[listed, unlisted]));
+        assert!(sel_pure.matched);
+        assert_eq!(sel_pure.kind, OutboundKind::Reject);
+        assert!(sel_pure.permitted.is_none());
+
+        // invert + 多 IP（未命中任何规则，回落默认 direct）：
+        // priv_ip 单独求值也回落默认（保留），listed 单独求值会命中取反规则（剔除）。
+        let inv = Target {
+            host: Host::Domain("a.inv.test".into()),
+            port: 443,
+        };
+        let sel_inv = router.select_for_target("s", Network::Tcp, &inv, 443, Some(&[priv_ip, listed]));
+        assert!(!sel_inv.matched);
+        assert_eq!(sel_inv.kind, OutboundKind::Direct);
+        assert_eq!(sel_inv.permitted.as_deref(), Some(&[priv_ip][..]));
+
+        // invert + 后继 IP 规则：整组命中第 4 条（reject），但任一单 IP 都无法复现同一命中。
+        let sel_inv_hit = router.select_for_target(
+            "s",
+            Network::Tcp,
+            &inv,
+            443,
+            Some(&[priv_ip, listed, unlisted]),
+        );
+        assert!(sel_inv_hit.matched);
+        assert_eq!(sel_inv_hit.kind, OutboundKind::Reject);
+        assert_eq!(sel_inv_hit.permitted.as_deref(), Some(&[][..]));
+
+        // 交叉核对 evaluate_after_base 与 evaluate 的单条规则语义完全一致。
+        for target in [&mixed, &inv, &pure] {
+            let domain = match &target.host {
+                Host::Domain(d) => Some(normalize_domain(d)),
+                Host::Ip(_) => None,
+            };
+            for rule in &router.rules {
+                let base = rule.matches_base_conditions("s", Network::Tcp, 443, domain.as_deref());
+                for resolved in [None, Some(&[][..]), Some(&[priv_ip][..]), Some(&[listed, unlisted][..])] {
+                    assert_eq!(
+                        rule.evaluate_after_base(base, resolved),
+                        rule.evaluate("s", Network::Tcp, 443, domain.as_deref(), resolved)
+                    );
+                }
+            }
+        }
+    }
+}

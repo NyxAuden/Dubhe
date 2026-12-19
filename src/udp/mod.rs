@@ -840,38 +840,45 @@ impl Association {
         proxy: Arc<ProxyOutbound>,
         target: &Target,
     ) -> io::Result<()> {
-        if let Some(relay) = &self.relay {
-            if relay.proxy != proxy {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "同一 UDP 关联只能使用同一个上游代理",
-                ));
-            }
-        } else {
-            self.establish_relay(proxy).await?;
-        }
-        #[cfg(feature = "vless")]
-        if matches!(
-            self.relay.as_ref().map(|relay| &relay.uplink),
-            Some(Uplink::Vless(tunnels)) if !tunnels.contains_key(target)
-        ) {
-            self.ensure_target_capacity(target)?;
-            self.open_vless_tunnel(target).await?;
-        }
-        #[cfg(feature = "vmess")]
-        if matches!(
-            self.relay.as_ref().map(|relay| &relay.uplink),
-            Some(Uplink::Vmess(tunnels)) if !tunnels.contains_key(target)
-        ) {
-            self.ensure_target_capacity(target)?;
-            self.open_vmess_tunnel(target).await?;
-        }
-        if matches!(self.relay.as_ref().map(|relay| &relay.uplink),
-            Some(Uplink::Datagrams(targets)) if !targets.contains_key(target))
-        {
-            self.open_datagram_target(target).await?;
-        }
-        Ok(())
+        timeout(
+            Duration::from_millis(self.ctx.limits.dial_timeout_ms),
+            async {
+                if let Some(relay) = &self.relay {
+                    if relay.proxy != proxy {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "同一 UDP 关联只能使用同一个上游代理",
+                        ));
+                    }
+                } else {
+                    self.establish_relay(proxy).await?;
+                }
+                #[cfg(feature = "vless")]
+                if matches!(
+                    self.relay.as_ref().map(|relay| &relay.uplink),
+                    Some(Uplink::Vless(tunnels)) if !tunnels.contains_key(target)
+                ) {
+                    self.ensure_target_capacity(target)?;
+                    self.open_vless_tunnel(target).await?;
+                }
+                #[cfg(feature = "vmess")]
+                if matches!(
+                    self.relay.as_ref().map(|relay| &relay.uplink),
+                    Some(Uplink::Vmess(tunnels)) if !tunnels.contains_key(target)
+                ) {
+                    self.ensure_target_capacity(target)?;
+                    self.open_vmess_tunnel(target).await?;
+                }
+                if matches!(self.relay.as_ref().map(|relay| &relay.uplink),
+                    Some(Uplink::Datagrams(targets)) if !targets.contains_key(target))
+                {
+                    self.open_datagram_target(target).await?;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP 代理出站准备超时"))?
     }
 
     /// 记录一次成功的业务上行：全局计数 + 已认证用户的归因。
