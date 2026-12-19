@@ -610,7 +610,10 @@ mod tests {
         assert!(tight.feed(c1_too_big.packet_id, &c1_too_big).is_none());
         assert_eq!(tight.bytes, 4);
         assert!(tight.entries.contains_key(&3));
-        assert_eq!(tight.feed(c1_fits.packet_id, &c1_fits), Some(b"abcd12".to_vec()));
+        assert_eq!(
+            tight.feed(c1_fits.packet_id, &c1_fits),
+            Some(b"abcd12".to_vec())
+        );
         assert_eq!(tight.bytes, 0);
         assert!(tight.entries.is_empty());
     }

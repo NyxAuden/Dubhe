@@ -959,7 +959,10 @@ where
 fn base_transport_factory(
     proxy: &ProxyOutbound,
     dns: Dns,
-    #[cfg_attr(not(any(feature = "quic", feature = "transport-kcp")), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "quic", feature = "transport-kcp")),
+        allow(unused_variables)
+    )]
     attempt: Duration,
     #[cfg_attr(not(feature = "quic"), allow(unused_variables))] handshake: Duration,
     #[cfg_attr(
@@ -1493,9 +1496,18 @@ mod reload_timeout_tests {
         base.limits.downlink_only_ms = 7_000;
 
         let (_next, _next_auth) = Context::reloaded_with_auth(&base, &previous).unwrap();
-        assert_eq!(previous.stats.idle_timeout(), Some(Duration::from_millis(12_000)));
-        assert_eq!(previous.stats.uplink_only_timeout(), Some(Duration::from_millis(3_000)));
-        assert_eq!(previous.stats.downlink_only_timeout(), Some(Duration::from_millis(4_000)));
+        assert_eq!(
+            previous.stats.idle_timeout(),
+            Some(Duration::from_millis(12_000))
+        );
+        assert_eq!(
+            previous.stats.uplink_only_timeout(),
+            Some(Duration::from_millis(3_000))
+        );
+        assert_eq!(
+            previous.stats.downlink_only_timeout(),
+            Some(Duration::from_millis(4_000))
+        );
     }
 
     #[cfg(any(feature = "quic", feature = "transport-kcp"))]
@@ -1506,9 +1518,13 @@ mod reload_timeout_tests {
         let a3: SocketAddr = "127.0.0.1:3".parse().unwrap();
 
         // 空列表返回 AddrNotAvailable。
-        let empty = try_addresses(&[], Duration::from_millis(50), "empty", "timeout", |_| async {
-            Ok::<_, io::Error>(())
-        })
+        let empty = try_addresses(
+            &[],
+            Duration::from_millis(50),
+            "empty",
+            "timeout",
+            |_| async { Ok::<_, io::Error>(()) },
+        )
         .await
         .unwrap_err();
         assert_eq!(empty.kind(), io::ErrorKind::AddrNotAvailable);

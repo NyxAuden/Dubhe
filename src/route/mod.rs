@@ -440,7 +440,8 @@ mod base_cache_tests {
             host: Host::Domain("mixed.example".into()),
             port: 443,
         };
-        let sel = router.select_for_target("s", Network::Tcp, &mixed, 443, Some(&[listed, unlisted]));
+        let sel =
+            router.select_for_target("s", Network::Tcp, &mixed, 443, Some(&[listed, unlisted]));
         assert!(sel.matched);
         assert_eq!(sel.kind, OutboundKind::Direct);
         assert_eq!(sel.permitted.as_deref(), Some(&[listed][..]));
@@ -450,7 +451,8 @@ mod base_cache_tests {
             host: Host::Domain("a.pure.test".into()),
             port: 443,
         };
-        let sel_pure = router.select_for_target("s", Network::Tcp, &pure, 443, Some(&[listed, unlisted]));
+        let sel_pure =
+            router.select_for_target("s", Network::Tcp, &pure, 443, Some(&[listed, unlisted]));
         assert!(sel_pure.matched);
         assert_eq!(sel_pure.kind, OutboundKind::Reject);
         assert!(sel_pure.permitted.is_none());
@@ -461,7 +463,8 @@ mod base_cache_tests {
             host: Host::Domain("a.inv.test".into()),
             port: 443,
         };
-        let sel_inv = router.select_for_target("s", Network::Tcp, &inv, 443, Some(&[priv_ip, listed]));
+        let sel_inv =
+            router.select_for_target("s", Network::Tcp, &inv, 443, Some(&[priv_ip, listed]));
         assert!(!sel_inv.matched);
         assert_eq!(sel_inv.kind, OutboundKind::Direct);
         assert_eq!(sel_inv.permitted.as_deref(), Some(&[priv_ip][..]));
@@ -486,7 +489,12 @@ mod base_cache_tests {
             };
             for rule in &router.rules {
                 let base = rule.matches_base_conditions("s", Network::Tcp, 443, domain.as_deref());
-                for resolved in [None, Some(&[][..]), Some(&[priv_ip][..]), Some(&[listed, unlisted][..])] {
+                for resolved in [
+                    None,
+                    Some(&[][..]),
+                    Some(&[priv_ip][..]),
+                    Some(&[listed, unlisted][..]),
+                ] {
                     assert_eq!(
                         rule.evaluate_after_base(base, resolved),
                         rule.evaluate("s", Network::Tcp, 443, domain.as_deref(), resolved)

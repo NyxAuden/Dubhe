@@ -1190,9 +1190,12 @@ async fn forward_to(
             if mappings.len() >= ctx.limits.max_udp_targets {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP 目标上限"));
             }
-            let outlet =
-                crate::udp::RoutedUdp::new_child(ctx.clone(), tag.to_owned(), packet.target.clone())
-                    .await?;
+            let outlet = crate::udp::RoutedUdp::new_child(
+                ctx.clone(),
+                tag.to_owned(),
+                packet.target.clone(),
+            )
+            .await?;
             let mapping = spawn_proxied_mapping(
                 tasks,
                 connection,
@@ -1400,7 +1403,8 @@ mod tests {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert_der = rustls::pki_types::CertificateDer::from(cert.cert);
-        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
         let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -1409,9 +1413,11 @@ mod tests {
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap();
+        let server_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap();
         let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
-        let server_endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server_endpoint.local_addr().unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
@@ -1422,13 +1428,21 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+        let client_crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
         let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+        client_endpoint
+            .set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
 
         let (server_conn, client_conn) = tokio::join!(
             async { server_endpoint.accept().await.unwrap().await.unwrap() },
-            async { client_endpoint.connect(addr, "localhost").unwrap().await.unwrap() }
+            async {
+                client_endpoint
+                    .connect(addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
         );
         (server_endpoint, client_endpoint, server_conn, client_conn)
     }

@@ -379,7 +379,10 @@ mod tests {
         let v4_local: SocketAddr = "198.51.100.2:443".parse().unwrap();
 
         let v6 = proxy_v2(v6_peer, v6_local);
-        assert_eq!(&v6[..16], [V2_SIG, &[0x21, 0x21, 0, 36]].concat().as_slice());
+        assert_eq!(
+            &v6[..16],
+            [V2_SIG, &[0x21, 0x21, 0, 36]].concat().as_slice()
+        );
         assert_eq!(v6.len(), 52);
 
         let mixed = proxy_v2(v6_peer, v4_local);

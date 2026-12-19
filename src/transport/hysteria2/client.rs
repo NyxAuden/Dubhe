@@ -553,13 +553,18 @@ mod reply_tests {
         let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = server_ep.local_addr().unwrap();
 
-        let client_crypto =
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
         let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
 
         let (client_conn, server_conn) = tokio::join!(
-            async { client_ep.connect(server_addr, "localhost").unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
             async { server_ep.accept().await.unwrap().await.unwrap() },
         );
         let (h3, _send) = h3::client::builder()

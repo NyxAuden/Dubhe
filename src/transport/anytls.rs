@@ -1535,7 +1535,10 @@ mod tests {
             .await
         });
 
-        let settings = format!("v=2\npadding-md5={}\n", padding_scheme_md5(DEFAULT_PADDING_SCHEME));
+        let settings = format!(
+            "v=2\npadding-md5={}\n",
+            padding_scheme_md5(DEFAULT_PADDING_SCHEME)
+        );
         client_write
             .write_all(&encode(COMMAND_SETTINGS, 0, settings.as_bytes()))
             .await
@@ -1545,7 +1548,11 @@ mod tests {
             .await
             .unwrap();
         client_write
-            .write_all(&encode(COMMAND_PSH, 1, &encode_socks_domain("stalled.test", 443)))
+            .write_all(&encode(
+                COMMAND_PSH,
+                1,
+                &encode_socks_domain("stalled.test", 443),
+            ))
             .await
             .unwrap();
         client_write.flush().await.unwrap();

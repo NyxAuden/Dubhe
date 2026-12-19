@@ -52,7 +52,8 @@ enum Backend {
 
 const DOT_POOL_PER_SERVER: usize = 4;
 
-type DohPool = tokio::sync::Mutex<HashMap<SocketAddr, (u64, h2::client::SendRequest<bytes::Bytes>)>>;
+type DohPool =
+    tokio::sync::Mutex<HashMap<SocketAddr, (u64, h2::client::SendRequest<bytes::Bytes>)>>;
 
 #[derive(Clone)]
 struct Encrypted {
@@ -649,9 +650,9 @@ impl Dns {
                     let earliest = cache
                         .iter()
                         .flat_map(|(&bucket_group, bucket)| {
-                            bucket
-                                .iter()
-                                .map(move |(entry_key, entry)| (entry.expires, bucket_group, entry_key))
+                            bucket.iter().map(move |(entry_key, entry)| {
+                                (entry.expires, bucket_group, entry_key)
+                            })
                         })
                         .min_by_key(|(expires, _, _)| *expires)
                         .map(|(_, bucket_group, entry_key)| (bucket_group, entry_key.clone()));
@@ -1575,7 +1576,12 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), expected);
             assert_eq!(
-                encrypted.doh_pool.lock().await.get(&closed_addr).map(|e| e.0),
+                encrypted
+                    .doh_pool
+                    .lock()
+                    .await
+                    .get(&closed_addr)
+                    .map(|e| e.0),
                 Some(1),
                 "协议错误不得淘汰共享 H2 连接"
             );
@@ -1608,7 +1614,12 @@ mod tests {
         let _ = drop_tx.send(());
         assert!(query_task.await.unwrap().is_err());
         assert_eq!(
-            encrypted.doh_pool.lock().await.get(&closed_addr).map(|e| e.0),
+            encrypted
+                .doh_pool
+                .lock()
+                .await
+                .get(&closed_addr)
+                .map(|e| e.0),
             Some(2),
             "旧代次传输错误不得误删新代次连接"
         );
