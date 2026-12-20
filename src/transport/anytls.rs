@@ -244,7 +244,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let mut read = BufReader::with_capacity(32 * 1024, read);
-    let (frames, mut outgoing) = mpsc::channel(64);
+    let (frames, mut outgoing) = mpsc::channel(32);
     let writer = ctx.children.spawn(async move {
         let _ = write_frames(&mut write, &mut outgoing).await;
     });
@@ -279,8 +279,13 @@ where
 /// 不设上限时一个快消费者会把所有排队帧合成一次巨大的写；`MAX_BATCH` 保证
 /// 公平性，并让控制帧在有限个数据帧之后就能出队。
 const MAX_WRITE_BATCH: usize = 16;
-/// 上下行 `BytesMut` 分片池默认块大小（128 KiB），使每帧编码/解码免于逐帧堆分配。
-const FRAME_SLAB_SIZE: usize = 128 * 1024;
+/// 单条满载 PSH 帧的总字节数（7 字节帧头 + 65535 字节负载 = 65542）。
+const MAX_FRAME_LEN: usize = FRAME_OVERHEAD + MAX_PSH;
+/// 小帧/短连接惰性 slab 起步容量（16 KiB），避免空闲会话或 4 KiB 短连接白占大块内存。
+const SMALL_SLAB_SIZE: usize = 16 * 1024;
+/// 大流上下行 `BytesMut` 分片池容量：精确容纳 2 个满载 PSH 帧（131,084 字节）。
+/// 原 `128 * 1024 = 131,072` 比 2 个满帧少 12 字节，导致每发 1 帧 64 KiB 都触发重分配并钉住半块死空间。
+const FRAME_SLAB_SIZE: usize = 2 * MAX_FRAME_LEN;
 
 enum Outgoing {
     Frame(bytes::Bytes),
@@ -309,7 +314,7 @@ impl PshWriter {
             tx: PollSender::new(tx),
             ack: None,
             on_fin: Some(on_fin),
-            slab: bytes::BytesMut::with_capacity(FRAME_SLAB_SIZE),
+            slab: bytes::BytesMut::new(),
             fin: false,
             dirty: false,
         }
@@ -324,7 +329,12 @@ impl PshWriter {
         use bytes::BufMut as _;
         let total = FRAME_OVERHEAD + payload.len();
         if self.slab.capacity() < total {
-            self.slab = bytes::BytesMut::with_capacity(total.max(FRAME_SLAB_SIZE));
+            let alloc = if total <= SMALL_SLAB_SIZE / 2 {
+                SMALL_SLAB_SIZE
+            } else {
+                total.max(FRAME_SLAB_SIZE)
+            };
+            self.slab = bytes::BytesMut::with_capacity(alloc);
         }
         self.slab.put_u8(COMMAND_PSH);
         self.slab.put_u32(self.id);
@@ -470,7 +480,7 @@ where
 {
     let mut streams: HashMap<u32, StreamHandle> = HashMap::new();
     let mut tasks: JoinSet<()> = JoinSet::new();
-    let mut rx_slab = bytes::BytesMut::with_capacity(FRAME_SLAB_SIZE);
+    let mut rx_slab = bytes::BytesMut::new();
     let mut settings_received = false;
     let mut peer_version = 0u32;
     let frame_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
@@ -499,6 +509,9 @@ where
                 break;
             }
             let idle = streams.is_empty() && tasks.is_empty();
+            if idle && rx_slab.capacity() > SMALL_SLAB_SIZE {
+                rx_slab = bytes::BytesMut::new();
+            }
             tokio::select! {
                 biased;
                 _ = force.cancelled() => {
@@ -613,7 +626,12 @@ where
                     continue;
                 }
                 if rx_slab.capacity() < length {
-                    rx_slab = bytes::BytesMut::with_capacity(length.max(FRAME_SLAB_SIZE));
+                    let alloc = if length <= SMALL_SLAB_SIZE / 2 {
+                        SMALL_SLAB_SIZE
+                    } else {
+                        length.max(2 * MAX_PSH)
+                    };
+                    rx_slab = bytes::BytesMut::with_capacity(alloc);
                 }
                 rx_slab.resize(length, 0);
                 tokio::time::timeout(frame_timeout, read.read_exact(&mut rx_slab[..length]))
@@ -863,7 +881,9 @@ async fn serve_stream(
             // `Incoming` 直接实现 `AsyncRead`，省去每条流 64 KiB `simplex` 缓冲、
             // 额外 `copy_uplink` 任务派生以及一次上行内存拷贝。
             let relay = ctx.stats.count_user(&tag, Some(user.as_str()), tokio::io::join(incoming, &mut down));
-            let _ = forward::relay(relay, upstream, ctx.stats.clone()).await;
+            // 下行块对齐单帧负载上限 `MAX_PSH (65,535)` 而非 `RELAY_DOWNLINK (65,536)`：
+            // 避免每读满 64 KiB 多出 1 字节被迫拆成「65535B + 1B」双帧，消除帧数翻倍与 slab 错位。
+            let _ = forward::relay_sized(relay, upstream, ctx.stats.clone(), 32 * 1024, MAX_PSH).await;
             // relay 出错也关闭流；正常 EOF 已由 relay 的 shutdown 发过 FIN。
             let _ = down.shutdown().await;
         } => {}
@@ -1620,5 +1640,35 @@ mod tests {
             .unwrap();
         stalled_server.abort();
         echo_server.abort();
+    }
+
+    #[test]
+    fn psh_writer_slab_is_lazy_and_fits_two_full_frames_without_realloc() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut writer = PshWriter::new(1, tx, CancellationToken::new());
+        assert_eq!(writer.slab.capacity(), 0, "空闲流不应预分配大块 slab");
+
+        let small = writer.encode_psh(&[0x11; 1024]);
+        assert_eq!(small.len(), FRAME_OVERHEAD + 1024);
+        assert!(
+            writer.slab.capacity() <= SMALL_SLAB_SIZE,
+            "小帧应使用 16 KiB 级起步 slab"
+        );
+
+        let full = vec![0x22; MAX_PSH];
+        let first = writer.encode_psh(&full);
+        assert_eq!(first.len(), MAX_FRAME_LEN);
+        assert!(
+            writer.slab.capacity() >= MAX_FRAME_LEN,
+            "切出首帧后剩余容量必须还能完整装下第二帧，避免每帧重分配"
+        );
+        let second_ptr_before = writer.slab.as_ptr();
+        let second = writer.encode_psh(&full);
+        assert_eq!(second.len(), MAX_FRAME_LEN);
+        assert_eq!(
+            second.as_ptr(),
+            second_ptr_before,
+            "第二帧必须复用同一 slab 尾部，零额外分配"
+        );
     }
 }

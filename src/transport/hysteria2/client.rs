@@ -31,8 +31,8 @@ use super::wire;
 const AUTH_STATUS: u16 = 233;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const DATAGRAM_BUFFER: usize = 2 << 20;
-const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
 
 pub(crate) struct ClientPrepared {
     endpoint: Target,

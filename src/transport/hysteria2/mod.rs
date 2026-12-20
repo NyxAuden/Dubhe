@@ -108,9 +108,9 @@ const MAX_STREAMS: usize = 512;
 const MAX_UDP_SESSIONS: usize = 64;
 /// QUIC 每连接 DATAGRAM 接收/发送缓冲上限。
 const MAX_DATAGRAM_BUFFER: usize = 2 * 1024 * 1024;
-/// Hysteria2 QUIC 单流接收窗口（2 MiB）与整连接接收窗口（8 MiB）。
-const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+/// Hysteria2 QUIC 单流接收窗口（8 MiB）与整连接接收窗口（20 MiB），对齐上游默认配置。
+const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
 /// QUIC keep-alive；与上游默认值一致。
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
