@@ -24,6 +24,7 @@ use crate::{
 const UOT_HEADER_SIZE: usize = 4;
 const UOT_MAX_SESSIONS: usize = 256;
 const UOT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const UOT_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 将 UoT 数据报编码追加到复用缓冲：`[addr_len: u16 BE][payload_len: u16 BE][addr][payload]`。
 fn encode_uot_datagram_into(target: &Target, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
@@ -126,6 +127,19 @@ impl Drop for UotEntry {
     }
 }
 
+fn prune_sessions(sessions: &mut HashMap<Target, UotEntry>) {
+    let now = Instant::now();
+    sessions.retain(|_, entry| {
+        let idle = now.duration_since(
+            *entry
+                .last_used
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        !entry.is_finished() && idle < UOT_IDLE_TIMEOUT
+    });
+}
+
 /// 服务端 UoT UDP 会话服务（有界 256 会话表、120s 空闲清理、经 `RoutedUdp::new_child` 走路由 UDP）。
 pub(crate) async fn serve_uot<S>(
     stream: S,
@@ -173,25 +187,20 @@ where
 
     let mut sessions: HashMap<Target, UotEntry> = HashMap::new();
     let max_payload = ctx.limits.max_udp_payload.min(u16::MAX as usize);
-    let mut prune_tick = tokio::time::interval(Duration::from_secs(30));
+    let mut last_prune = Instant::now();
 
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = force.cancelled() => break,
-            _ = prune_tick.tick() => {
-                let now = Instant::now();
-                sessions.retain(|_, entry| {
-                    let idle = now.duration_since(
-                        *entry.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    );
-                    !entry.is_finished() && idle < UOT_IDLE_TIMEOUT
-                });
-            }
             res = read_uot_datagram(&mut reader, max_payload) => {
                 match res {
                     Ok(Some((target, payload))) => {
                         let _ = &user;
+                        if last_prune.elapsed() >= UOT_PRUNE_INTERVAL {
+                            last_prune = Instant::now();
+                            prune_sessions(&mut sessions);
+                        }
                         if let Some(entry) = sessions.get(&target)
                             && !entry.is_finished()
                         {
@@ -200,13 +209,7 @@ where
                             continue;
                         }
                         if sessions.len() >= UOT_MAX_SESSIONS {
-                            let now = Instant::now();
-                            sessions.retain(|_, entry| {
-                                let idle = now.duration_since(
-                                    *entry.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                                );
-                                !entry.is_finished() && idle < UOT_IDLE_TIMEOUT
-                            });
+                            prune_sessions(&mut sessions);
                             if sessions.len() >= UOT_MAX_SESSIONS {
                                 continue;
                             }

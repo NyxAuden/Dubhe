@@ -56,8 +56,9 @@ pub(crate) async fn serve(
         None => (Box::new(tcp), None, None),
     };
 
+    let mut handshake = Some(handshake);
     if let Some(tunnel_server) = &prepared.tunnel_server {
-        match tunnel_server.handle_conn(stream).await? {
+        match tunnel_server.handle_conn(stream, &mut handshake).await? {
             HandleOutcome::Done => return Ok(()),
             HandleOutcome::PassThrough {
                 stream,
@@ -67,7 +68,7 @@ pub(crate) async fn serve(
                 if rejected
                     || (!prepared.fallbacks.is_empty() && looks_like_http_request_start(&recorded))
                 {
-                    drop(handshake);
+                    drop(handshake.take());
                     return replay_fallback(
                         stream,
                         recorded,
@@ -93,7 +94,7 @@ pub(crate) async fn serve(
                     alpn,
                     prepared,
                     ctx,
-                    handshake,
+                    handshake.take(),
                     stop,
                     force,
                 )
@@ -103,7 +104,7 @@ pub(crate) async fn serve(
                 if let Some(early_state) = early {
                     let user_hash = early_state.user_hash;
                     let wrapped = early_state.wrap_stream(stream)?;
-                    drop(handshake);
+                    drop(handshake.take());
                     return dispatch_session(wrapped, user_hash, prepared, ctx, stop, force).await;
                 }
                 let tunneled_timeout = hs_timeout.max(Duration::from_secs(15));
@@ -118,7 +119,7 @@ pub(crate) async fn serve(
                     alpn,
                     prepared,
                     ctx,
-                    handshake,
+                    handshake.take(),
                     stop,
                     force,
                 )
@@ -158,8 +159,19 @@ pub(crate) async fn serve(
                     let buffered = br2.buffer().to_vec();
                     let raw = br2.into_inner().inner;
                     return finish_kip_and_dispatch(
-                        raw, buffered, consumed, hs_timeout, peer, local, sni, alpn, prepared, ctx,
-                        handshake, stop, force,
+                        raw,
+                        buffered,
+                        consumed,
+                        hs_timeout,
+                        peer,
+                        local,
+                        sni,
+                        alpn,
+                        prepared,
+                        ctx,
+                        handshake.take(),
+                        stop,
+                        force,
                     )
                     .await;
                 }
@@ -168,7 +180,7 @@ pub(crate) async fn serve(
                     let raw = br2.into_inner().inner;
                     let mut recorded = consumed;
                     recorded.extend_from_slice(&buffered);
-                    drop(handshake);
+                    drop(handshake.take());
                     return replay_fallback(
                         raw,
                         recorded,
@@ -198,7 +210,7 @@ pub(crate) async fn serve(
                 alpn,
                 prepared,
                 ctx,
-                handshake,
+                handshake.take(),
                 stop,
                 force,
             )
@@ -217,7 +229,7 @@ pub(crate) async fn serve(
         alpn,
         prepared,
         ctx,
-        handshake,
+        handshake.take(),
         stop,
         force,
     )
@@ -236,7 +248,7 @@ async fn finish_kip_and_dispatch(
     alpn: Option<String>,
     prepared: Arc<PreparedInbound>,
     ctx: Arc<Context>,
-    handshake: HandshakePermits,
+    mut handshake: Option<HandshakePermits>,
     stop: CancellationToken,
     force: CancellationToken,
 ) -> io::Result<()> {
@@ -261,7 +273,7 @@ async fn finish_kip_and_dispatch(
             recorded,
             overflow,
         })) => {
-            drop(handshake);
+            drop(handshake.take());
             if !overflow && !prepared.fallbacks.is_empty() {
                 return replay_fallback(
                     stream,
@@ -291,7 +303,7 @@ async fn finish_kip_and_dispatch(
         }
     };
 
-    drop(handshake);
+    drop(handshake.take());
     dispatch_session(out.stream, out.user_hash, prepared, ctx, stop, force).await
 }
 
@@ -393,7 +405,8 @@ where
             ctx.run_for_user(tag, user_name.as_deref(), async {
                 let upstream = ctx.connect(tag, &target).await?;
                 let counted = ctx.stats.count_user(tag, user_name.as_deref(), stream);
-                crate::forward::relay(counted, upstream, ctx.stats.clone()).await
+                crate::forward::relay_sized(counted, upstream, ctx.stats.clone(), 32 * 1024, 65_507)
+                    .await
             })
             .await
         }

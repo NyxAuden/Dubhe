@@ -301,6 +301,7 @@ impl TunnelServer {
     pub(crate) async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static>(
         &self,
         mut raw: S,
+        handshake: &mut Option<crate::admission::HandshakePermits>,
     ) -> io::Result<HandleOutcome<S>> {
         self.ensure_reaper();
         let mut first = [0u8; 4];
@@ -354,13 +355,15 @@ impl TunnelServer {
 
         match tunnel_hdr.as_str() {
             "stream" if matches!(self.mode, TunnelMode::Stream | TunnelMode::Auto) => {
-                self.handle_session(br, req, replay_prefix, false).await
+                self.handle_session(br, req, replay_prefix, false, handshake)
+                    .await
             }
             "poll" if matches!(self.mode, TunnelMode::Poll | TunnelMode::Auto) => {
-                self.handle_session(br, req, replay_prefix, true).await
+                self.handle_session(br, req, replay_prefix, true, handshake)
+                    .await
             }
             "ws" if matches!(self.mode, TunnelMode::Ws | TunnelMode::Auto) => {
-                self.handle_ws(br, req, replay_prefix).await
+                self.handle_ws(br, req, replay_prefix, handshake).await
             }
             _ => {
                 self.reject_or_respond(br, replay_prefix, 404, "not found")
@@ -390,6 +393,7 @@ impl TunnelServer {
         req: ParsedRequest,
         replay_prefix: Vec<u8>,
         poll: bool,
+        handshake: &mut Option<crate::admission::HandshakePermits>,
     ) -> io::Result<HandleOutcome<S>> {
         let (full_path, query) = parse_query_params(&req.target);
         let Some(path) = strip_path_root(&self.path_root, full_path) else {
@@ -428,10 +432,14 @@ impl TunnelServer {
                         .reject_or_respond(br, replay_prefix, 400, "bad request")
                         .await;
                 }
-                if self.pass_through_on_reject && !self.session_has(token).await {
+                let session_exists = self.session_has(token).await;
+                if self.pass_through_on_reject && !session_exists {
                     return self
                         .reject_or_respond(br, replay_prefix, 404, "not found")
                         .await;
+                }
+                if session_exists {
+                    drop(handshake.take());
                 }
                 let mut raw = br.into_inner().inner;
                 self.handle_pull(&mut raw, token, poll).await;
@@ -440,6 +448,15 @@ impl TunnelServer {
             }
             "POST" => {
                 if path == "/api/v1/upload" && !token.is_empty() {
+                    let session_exists = self.session_has(token).await;
+                    if self.pass_through_on_reject && !session_exists {
+                        return self
+                            .reject_or_respond(br, replay_prefix, 404, "not found")
+                            .await;
+                    }
+                    if session_exists {
+                        drop(handshake.take());
+                    }
                     if query_get(&query, "close") == Some("1") {
                         self.session_close(token).await;
                         return respond_and_close(br.into_inner().inner, 200, "").await;
@@ -447,11 +464,6 @@ impl TunnelServer {
                     if query_get(&query, "fin") == Some("1") {
                         self.session_half_close_uplink(token).await;
                         return respond_and_close(br.into_inner().inner, 200, "").await;
-                    }
-                    if self.pass_through_on_reject && !self.session_has(token).await {
-                        return self
-                            .reject_or_respond(br, replay_prefix, 404, "not found")
-                            .await;
                     }
                     let seq = match query_get(&query, TUNNEL_UPLOAD_SEQ_QUERY)
                         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -909,6 +921,7 @@ X-Accel-Buffering: no\r\n\r\n"
         br: BufReader<PreBufferedStream<S>>,
         req: ParsedRequest,
         replay_prefix: Vec<u8>,
+        handshake: &mut Option<crate::admission::HandshakePermits>,
     ) -> io::Result<HandleOutcome<S>> {
         let (full_path, query) = parse_query_params(&req.target);
         let Some(path) = strip_path_root(&self.path_root, full_path) else {
@@ -971,6 +984,7 @@ X-Accel-Buffering: no\r\n\r\n"
             .filter(|st| !st.response_payload.is_empty())
             .map(|st| B64_URL.encode(&st.response_payload));
 
+        drop(handshake.take());
         let raw = br.into_inner().inner;
         let ws_raw = PreBufferedStream::new(raw, replay_prefix);
         let ws = accept_hdr_async(
@@ -1037,7 +1051,7 @@ mod tests {
             c1.read_to_end(&mut out).await.unwrap();
             String::from_utf8_lossy(&out).into_owned()
         });
-        let outcome1 = srv.handle_conn(s1).await.unwrap();
+        let outcome1 = srv.handle_conn(s1, &mut None).await.unwrap();
         assert!(matches!(outcome1, HandleOutcome::StartTunnel { .. }));
         let resp1 = h1.await.unwrap();
         assert!(resp1.starts_with("HTTP/1.1 200 OK"), "got: {resp1}");
@@ -1050,7 +1064,7 @@ mod tests {
             c2.read_to_end(&mut out).await.unwrap();
             String::from_utf8_lossy(&out).into_owned()
         });
-        let outcome2 = srv.handle_conn(s2).await.unwrap();
+        let outcome2 = srv.handle_conn(s2, &mut None).await.unwrap();
         assert!(matches!(outcome2, HandleOutcome::Done));
         let resp2 = h2.await.unwrap();
         assert!(
@@ -1064,5 +1078,72 @@ mod tests {
         timeout(Duration::from_secs(2), tracker.wait())
             .await
             .expect("reaper task did not exit on cancellation");
+    }
+
+    #[tokio::test]
+    async fn stream_releases_handshake_before_handle_pull_blocks() {
+        let shutdown = CancellationToken::new();
+        let srv = TunnelServer::new_with_lifecycle(
+            TunnelMode::Stream,
+            String::new(),
+            "test-seed".to_owned(),
+            HandshakeParams {
+                seed: "test-seed".to_owned(),
+                method: crate::protocol::sudoku::record::AeadMethod::ChaCha20Poly1305,
+                padding_min: 0,
+                padding_max: 0,
+                pure_downlink: true,
+            },
+            Vec::new(),
+            ReplayCache::new(),
+            false,
+            shutdown,
+            None,
+            4,
+        );
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut handshake = Some(crate::admission::HandshakePermits::new(
+            sem.acquire_owned().await.unwrap(),
+            None,
+        ));
+
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let req = b"GET /session HTTP/1.1\r\nHost: localhost\r\nX-Sudoku-Tunnel: stream\r\n\r\n";
+        let client1 = tokio::spawn(async move {
+            c1.write_all(req).await.unwrap();
+            let mut out = Vec::new();
+            c1.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let outcome = srv.handle_conn(s1, &mut handshake).await.unwrap();
+        let HandleOutcome::StartTunnel { stream, .. } = outcome else {
+            panic!("expected StartTunnel");
+        };
+        assert!(handshake.is_some(), "session authorize must keep handshake");
+        let resp = client1.await.unwrap();
+        let token = resp
+            .lines()
+            .find_map(|line| line.strip_prefix("token="))
+            .expect("session token")
+            .to_owned();
+
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let stream_req = format!(
+            "GET /stream?token={token} HTTP/1.1\r\nHost: localhost\r\nX-Sudoku-Tunnel: stream\r\n\r\n"
+        );
+        c2.write_all(stream_req.as_bytes()).await.unwrap();
+        let res = timeout(
+            Duration::from_millis(100),
+            srv.handle_conn(s2, &mut handshake),
+        )
+        .await;
+        assert!(res.is_err(), "handle_pull should still be blocking");
+        assert!(
+            handshake.is_none(),
+            "handshake must be released before handle_pull"
+        );
+        drop(c2);
+        drop(stream);
     }
 }

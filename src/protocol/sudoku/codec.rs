@@ -15,7 +15,6 @@ use super::table::{SingleTable, Table};
 const PROB_ONE: u64 = 1u64 << 32;
 const PACKED_PROTECTED_PREFIX_BYTES: usize = 14;
 const MAX_RECORDED_BYTES: usize = 64 * 1024;
-const MAX_ENCODED_WRITE_SIZE: usize = 32 * 1024;
 const MAX_PLAIN_WRITE_CHUNK: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]
@@ -316,7 +315,7 @@ impl PackedCodec {
 
     #[cfg(test)]
     pub(crate) fn encode(&mut self, p: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity((p.len() * 3 + 64).min(MAX_ENCODED_WRITE_SIZE));
+        let mut out = Vec::new();
         self.encode_into(p, &mut out);
         out
     }
@@ -326,7 +325,13 @@ impl PackedCodec {
         if p.is_empty() {
             return;
         }
-        out.reserve((p.len() * 3 + 64).min(MAX_ENCODED_WRITE_SIZE));
+        let threshold = self.threshold;
+        if threshold == 0 {
+            out.reserve(p.len() * 4 / 3 + 64);
+        } else {
+            out.reserve(p.len() * 2 + 64);
+        }
+        let enc = self.table.layout.encode_group;
         let prefix_len = p.len().min(PACKED_PROTECTED_PREFIX_BYTES);
         let init_pads = 1 + self.rng.intn(2);
         for _ in 0..init_pads {
@@ -343,7 +348,38 @@ impl PackedCodec {
                 gap = 1 + self.rng.intn(2);
             }
         }
-        for &b in &p[prefix_len..] {
+        let mut idx = prefix_len;
+        while self.bit_count > 0 && idx < p.len() {
+            self.push_byte(out, p[idx]);
+            idx += 1;
+        }
+        let (chunks, remainder) = p[idx..].as_chunks::<3>();
+        if threshold == 0 {
+            for c in chunks {
+                let (b0, b1, b2) = (c[0], c[1], c[2]);
+                out.extend_from_slice(&[
+                    enc[(b0 >> 2) as usize],
+                    enc[(((b0 & 3) << 4) | (b1 >> 4)) as usize],
+                    enc[(((b1 & 15) << 2) | (b2 >> 6)) as usize],
+                    enc[(b2 & 63) as usize],
+                ]);
+            }
+        } else {
+            for c in chunks {
+                let (b0, b1, b2) = (c[0], c[1], c[2]);
+                let groups = [
+                    b0 >> 2,
+                    ((b0 & 3) << 4) | (b1 >> 4),
+                    ((b1 & 15) << 2) | (b2 >> 6),
+                    b2 & 63,
+                ];
+                for g in groups {
+                    self.maybe_pad(out);
+                    out.push(enc[g as usize]);
+                }
+            }
+        }
+        for &b in remainder {
             self.push_byte(out, b);
         }
         if self.bit_count > 0 {
@@ -351,7 +387,7 @@ impl PackedCodec {
             self.bit_buf = 0;
             self.bit_count = 0;
             self.maybe_pad(out);
-            out.push(self.table.layout.encode_group[group as usize]);
+            out.push(enc[group as usize]);
             out.push(self.pad_marker);
         }
         self.maybe_pad(out);
@@ -443,6 +479,13 @@ impl ObfsEncoder {
             Self::Packed(e) => e.encode_into(plain, out),
         }
     }
+
+    fn max_plain_write_chunk(&self) -> usize {
+        match self {
+            Self::Packed(_) => 65_537,
+            Self::Pure(_) => MAX_PLAIN_WRITE_CHUNK,
+        }
+    }
 }
 
 /// 方向组合混淆流：客户端上行 `Pure(uplink)`、下行 `Pure(downlink)` 或 `Packed(downlink)`；
@@ -458,7 +501,7 @@ pub(crate) struct ObfsStream<S> {
     // 读缓冲：未消费的原始线字节
     wire_buf: Vec<u8>,
     wire_pos: usize,
-    read_tmp: [u8; 4096],
+    read_tmp: Box<[u8; 32 * 1024]>,
 
     // 写缓冲：已编码但尚未写完底层流的字节
     write_buf: Vec<u8>,
@@ -502,7 +545,7 @@ impl<S> ObfsStream<S> {
             padding_max,
             wire_buf: Vec::new(),
             wire_pos: 0,
-            read_tmp: [0u8; 4096],
+            read_tmp: Box::new([0u8; 32 * 1024]),
             write_buf: Vec::new(),
             write_pos: 0,
             last_plain_len: 0,
@@ -543,7 +586,7 @@ impl<S> ObfsStream<S> {
             padding_max,
             wire_buf: Vec::new(),
             wire_pos: 0,
-            read_tmp: [0u8; 4096],
+            read_tmp: Box::new([0u8; 32 * 1024]),
             write_buf: Vec::new(),
             write_pos: 0,
             last_plain_len: 0,
@@ -662,7 +705,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ObfsStream<S> {
                 continue;
             }
 
-            let mut tmp_buf = ReadBuf::new(&mut this.read_tmp);
+            let mut tmp_buf = ReadBuf::new(&mut this.read_tmp[..]);
             std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf))?;
             let read = tmp_buf.filled();
             if read.is_empty() {
@@ -693,7 +736,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsStream<S> {
             this.last_plain_len = 0;
             return Poll::Ready(Ok(done));
         }
-        let chunk = &buf[..buf.len().min(MAX_PLAIN_WRITE_CHUNK)];
+        let chunk = &buf[..buf.len().min(this.encoder.max_plain_write_chunk())];
         this.encoder.encode_into(chunk, &mut this.write_buf);
         this.write_pos = 0;
         this.last_plain_len = chunk.len();
@@ -723,5 +766,101 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsStream<S> {
         let this = self.get_mut();
         std::task::ready!(this.flush_write_buf(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::sudoku::table::new_table_with_custom;
+
+    fn test_table() -> Arc<SingleTable> {
+        new_table_with_custom("test-key", "prefer_entropy", "")
+            .unwrap()
+            .downlink
+            .clone()
+    }
+
+    fn seeded_codec(table: Arc<SingleTable>, p_min: u8, p_max: u8, state: u64) -> PackedCodec {
+        let mut c = PackedCodec::new(table, p_min, p_max);
+        c.rng = WyRand { state };
+        c
+    }
+
+    fn encode_reference(c: &mut PackedCodec, p: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        if p.is_empty() {
+            return;
+        }
+        let prefix_len = p.len().min(PACKED_PROTECTED_PREFIX_BYTES);
+        let init_pads = 1 + c.rng.intn(2);
+        for _ in 0..init_pads {
+            c.forced_pad(out);
+        }
+        let mut gap = 1 + c.rng.intn(2);
+        let mut eff = 0usize;
+        for &b in &p[..prefix_len] {
+            c.push_byte(out, b);
+            eff += 1;
+            if eff >= gap {
+                c.forced_pad(out);
+                eff = 0;
+                gap = 1 + c.rng.intn(2);
+            }
+        }
+        for &b in &p[prefix_len..] {
+            c.push_byte(out, b);
+        }
+        if c.bit_count > 0 {
+            let group = ((c.bit_buf << (6 - c.bit_count)) & 0x3f) as u8;
+            c.bit_buf = 0;
+            c.bit_count = 0;
+            c.maybe_pad(out);
+            out.push(c.table.layout.encode_group[group as usize]);
+            out.push(c.pad_marker);
+        }
+        c.maybe_pad(out);
+    }
+
+    #[test]
+    fn packed_roundtrip_lengths_and_padding() {
+        let table = test_table();
+        let lengths = [0usize, 1, 2, 3, 13, 14, 15, 16, 17, 18, 1000, 65507, 65537];
+        for &(pmin, pmax) in &[(0u8, 0u8), (10, 30)] {
+            for &len in &lengths {
+                let input: Vec<u8> = (0..len).map(|i| (i * 131 + 17) as u8).collect();
+                let mut enc = PackedCodec::new(table.clone(), pmin, pmax);
+                let wire = enc.encode(&input);
+                let mut dec = PackedCodec::new(table.clone(), pmin, pmax);
+                let decoded = dec.decode_all(&wire);
+                assert_eq!(
+                    decoded, input,
+                    "roundtrip failed len={len} pad={pmin}/{pmax}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_wire_matches_reference_byte_for_byte() {
+        let table = test_table();
+        let lengths = [0usize, 1, 2, 3, 13, 14, 15, 16, 17, 18, 1000, 65507];
+        for &(pmin, pmax) in &[(0u8, 0u8), (10, 30)] {
+            for &len in &lengths {
+                let input: Vec<u8> = (0..len).map(|i| (i * 97 + 5) as u8).collect();
+                let mut fast = seeded_codec(table.clone(), pmin, pmax, 0x1234_5678_9abc_def0);
+                let threshold = fast.threshold;
+                let mut reference = seeded_codec(table.clone(), pmin, pmax, 0x1234_5678_9abc_def0);
+                reference.threshold = threshold;
+                let mut fast_out = Vec::new();
+                let mut ref_out = Vec::new();
+                fast.encode_into(&input, &mut fast_out);
+                encode_reference(&mut reference, &input, &mut ref_out);
+                assert_eq!(
+                    fast_out, ref_out,
+                    "wire mismatch len={len} pad={pmin}/{pmax}"
+                );
+            }
+        }
     }
 }

@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, PollSender};
 
-use super::{COALESCE_MAX_BYTES, decode_address, encode_address};
+use super::{decode_address, encode_address};
 use crate::{forward::Context, session::Target};
 
 pub(crate) const MUX_FRAME_OPEN: u8 = 0x01;
@@ -30,8 +30,12 @@ pub(crate) const MUX_FRAME_PING: u8 = 0x05;
 pub(crate) const MUX_FRAME_PONG: u8 = 0x06;
 const MUX_HEADER_SIZE: usize = 9;
 const MUX_MAX_FRAME_SIZE: usize = 256 * 1024;
-const MUX_MAX_DATA_PAYLOAD: usize = 128 * 1024;
+const MUX_MAX_DATA_PAYLOAD: usize = 32_744;
+const MUX_COALESCE_MAX_BYTES: usize = 65_507;
 const MUX_MAX_QUEUED_PER_STREAM: usize = 4 * 1024 * 1024;
+// 对端发送 CLOSE 后（可能是半关闭，也可能是 Mihomo 式的整条流关闭），
+// 允许继续回写的有界预算：正常半关闭响应可完成，已丢弃流不会再无限灌入共享会话。
+const MUX_POST_CLOSE_WRITE_LIMIT: usize = 8 * 1024 * 1024;
 
 type MuxOutFrame = (u8, u32, Vec<u8>);
 type MuxMap = Arc<Mutex<HashMap<u32, Arc<MuxStreamState>>>>;
@@ -78,6 +82,7 @@ impl Drop for MuxSession {
 struct MuxStreamState {
     buf: Mutex<MuxQueue>,
     read_waker: AtomicWaker,
+    write_waker: AtomicWaker,
 }
 
 #[derive(Default)]
@@ -88,6 +93,7 @@ struct MuxQueue {
     remote_closed: bool,
     local_closed: bool,
     reset: bool,
+    post_close_write_budget: Option<usize>,
 }
 
 impl MuxStreamState {
@@ -95,6 +101,7 @@ impl MuxStreamState {
         Self {
             buf: Mutex::new(MuxQueue::default()),
             read_waker: AtomicWaker::new(),
+            write_waker: AtomicWaker::new(),
         }
     }
 
@@ -122,10 +129,13 @@ impl MuxStreamState {
             let mut q = lock_unpoisoned(&self.buf);
             if reset {
                 q.reset = true;
+            } else if q.post_close_write_budget.is_none() {
+                q.post_close_write_budget = Some(MUX_POST_CLOSE_WRITE_LIMIT);
             }
             q.remote_closed = true;
         }
         self.read_waker.wake();
+        self.write_waker.wake();
     }
 }
 
@@ -215,6 +225,12 @@ impl AsyncWrite for MuxStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if lock_unpoisoned(&this.state.buf).reset {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "mux stream reset",
+            )));
+        }
         if this.local_write_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -224,13 +240,32 @@ impl AsyncWrite for MuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        this.state.write_waker.register(cx.waker());
+        let budget = {
+            let q = lock_unpoisoned(&this.state.buf);
+            if q.reset {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "mux stream reset",
+                )));
+            }
+            q.post_close_write_budget
+        };
+        if budget == Some(0) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "mux stream closed by peer",
+            )));
+        }
         if std::task::ready!(this.write_tx.poll_reserve(cx)).is_err() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mux session closed",
             )));
         }
-        let chunk = &buf[..buf.len().min(MUX_MAX_DATA_PAYLOAD)];
+        let max_chunk = buf.len().min(MUX_MAX_DATA_PAYLOAD);
+        let chunk_len = budget.map_or(max_chunk, |remaining| max_chunk.min(remaining));
+        let chunk = &buf[..chunk_len];
         if this
             .write_tx
             .send_item((MUX_FRAME_DATA, this.id, chunk.to_vec()))
@@ -241,7 +276,13 @@ impl AsyncWrite for MuxStream {
                 "mux session closed",
             )));
         }
-        Poll::Ready(Ok(chunk.len()))
+        if budget.is_some() {
+            let mut q = lock_unpoisoned(&this.state.buf);
+            if let Some(remaining) = q.post_close_write_budget.as_mut() {
+                *remaining = remaining.saturating_sub(chunk_len);
+            }
+        }
+        Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -268,12 +309,22 @@ impl AsyncWrite for MuxStream {
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        lock_unpoisoned(&self.state.buf).local_closed = true;
+        let remote_closed = {
+            let mut q = lock_unpoisoned(&self.state.buf);
+            q.local_closed = true;
+            q.remote_closed
+        };
         self.state.read_waker.wake();
         if !self.local_write_closed {
-            let _ = self
-                .close_tx
-                .try_send((MUX_FRAME_CLOSE, self.id, Vec::new()));
+            if !remote_closed {
+                let _ = self
+                    .close_tx
+                    .try_send((MUX_FRAME_RESET, self.id, Vec::new()));
+            } else {
+                let _ = self
+                    .close_tx
+                    .try_send((MUX_FRAME_CLOSE, self.id, Vec::new()));
+            }
         }
         lock_unpoisoned(&self.streams).remove(&self.id);
     }
@@ -320,7 +371,7 @@ impl MuxSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::spawn(stream, false, CancellationToken::new(), None, 512).0
+        Self::spawn(stream, false, CancellationToken::new(), None, 16).0
     }
 
     pub(crate) fn new_server_with_lifecycle<S>(
@@ -331,7 +382,7 @@ impl MuxSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (sess, accept_rx) = Self::spawn(stream, true, force, children, 512);
+        let (sess, accept_rx) = Self::spawn(stream, true, force, children, 16);
         (sess, accept_rx.expect("server mux has accept_rx"))
     }
 
@@ -366,23 +417,30 @@ impl MuxSession {
         );
         let writer_fut = async move {
             let mut frame_buf = Vec::with_capacity(MUX_HEADER_SIZE + 1024);
+            let mut carry: Option<MuxOutFrame> = None;
             loop {
-                let first = tokio::select! {
-                    _ = cancel_w.cancelled() => break,
-                    msg = write_rx.recv() => match msg { Some(m) => m, None => break },
+                let first = match carry.take() {
+                    Some(f) => f,
+                    None => tokio::select! {
+                        _ = cancel_w.cancelled() => break,
+                        msg = write_rx.recv() => match msg { Some(m) => m, None => break },
+                    },
                 };
                 frame_buf.clear();
                 if append_mux_frame(&mut frame_buf, first.0, first.1, &first.2).is_err() {
                     break;
                 }
-                while frame_buf.len() < COALESCE_MAX_BYTES {
-                    match write_rx.try_recv() {
-                        Ok((ft2, sid2, p2)) => {
-                            if append_mux_frame(&mut frame_buf, ft2, sid2, &p2).is_err() {
-                                break;
-                            }
-                        }
+                while frame_buf.len() < MUX_COALESCE_MAX_BYTES {
+                    let next = match write_rx.try_recv() {
+                        Ok(f) => f,
                         Err(_) => break,
+                    };
+                    if frame_buf.len() + MUX_HEADER_SIZE + next.2.len() > MUX_COALESCE_MAX_BYTES {
+                        carry = Some(next);
+                        break;
+                    }
+                    if append_mux_frame(&mut frame_buf, next.0, next.1, &next.2).is_err() {
+                        break;
                     }
                 }
                 if writer.write_all(&frame_buf).await.is_err() || writer.flush().await.is_err() {
@@ -405,6 +463,7 @@ impl MuxSession {
             cancel.clone(),
         );
         let reader_fut = async move {
+            let mut last_reset_sid: u32 = 0;
             loop {
                 let (ft, sid, payload) = tokio::select! {
                     _ = cancel_r.cancelled() => break,
@@ -455,6 +514,10 @@ impl MuxSession {
                             continue;
                         }
                         let Some(st) = lock_unpoisoned(&streams_r).get(&sid).cloned() else {
+                            if sid != last_reset_sid {
+                                last_reset_sid = sid;
+                                let _ = write_tx_r.try_send((MUX_FRAME_RESET, sid, Vec::new()));
+                            }
                             continue;
                         };
                         if st.enqueue(payload).is_err() {
@@ -586,7 +649,14 @@ where
                             let upstream = ctx_child.connect(&tag, &target).await?;
                             let counted =
                                 ctx_child.stats.count_user(&tag, user.as_deref(), sub_stream);
-                            crate::forward::relay(counted, upstream, ctx_child.stats.clone()).await
+                            crate::forward::relay_sized(
+                                counted,
+                                upstream,
+                                ctx_child.stats.clone(),
+                                32 * 1024,
+                                MUX_MAX_DATA_PAYLOAD,
+                            )
+                            .await
                         })
                         .await;
                 }));
@@ -686,5 +756,60 @@ mod tests {
             w <= frames + 2,
             "expected coalesced single-buffer writes, got {w}"
         );
+    }
+
+    #[tokio::test]
+    async fn mux_reset_wakes_blocked_writer_with_connection_reset() {
+        let (tx, _rx) = mpsc::channel::<MuxOutFrame>(1);
+        tx.try_send((MUX_FRAME_PING, 0, Vec::new())).unwrap();
+        let streams: MuxMap = Arc::new(Mutex::new(HashMap::new()));
+        let state = Arc::new(MuxStreamState::new());
+        lock_unpoisoned(&streams).insert(1, state.clone());
+        let mut stream = MuxStream::new(1, state.clone(), tx, streams);
+        let writer = tokio::spawn(async move { stream.write_all(&[7u8; 100]).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        state.mark_remote_closed(true);
+        let err = writer.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn mux_peer_close_bounds_unanswered_writes() {
+        let (tx, mut rx) = mpsc::channel::<MuxOutFrame>(16);
+        let streams: MuxMap = Arc::new(Mutex::new(HashMap::new()));
+        let state = Arc::new(MuxStreamState::new());
+        lock_unpoisoned(&streams).insert(3, state.clone());
+        let mut stream = MuxStream::new(3, state.clone(), tx, streams);
+        state.mark_remote_closed(false);
+        lock_unpoisoned(&state.buf).post_close_write_budget = Some(8);
+        let drainer = tokio::spawn(async move {
+            let mut received = 0usize;
+            while let Some((ft, sid, payload)) = rx.recv().await {
+                assert_eq!(ft, MUX_FRAME_DATA);
+                assert_eq!(sid, 3);
+                received += payload.len();
+                if received >= 8 {
+                    break;
+                }
+            }
+            received
+        });
+        let err = stream.write_all(&[1u8; 32]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(drainer.await.unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn mux_drop_with_remote_open_sends_reset() {
+        let (tx, mut rx) = mpsc::channel::<MuxOutFrame>(4);
+        let streams: MuxMap = Arc::new(Mutex::new(HashMap::new()));
+        let state = Arc::new(MuxStreamState::new());
+        lock_unpoisoned(&streams).insert(9, state.clone());
+        let stream = MuxStream::new(9, state, tx, streams);
+        drop(stream);
+        let (ft, sid, payload) = rx.recv().await.unwrap();
+        assert_eq!(ft, MUX_FRAME_RESET);
+        assert_eq!(sid, 9);
+        assert!(payload.is_empty());
     }
 }
