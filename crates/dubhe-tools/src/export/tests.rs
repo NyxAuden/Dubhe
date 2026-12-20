@@ -1705,6 +1705,52 @@ mod default_route_tests {
     }
 
     #[test]
+    fn sudoku_export_mihomo_and_skips_others() {
+        let node = one(serde_json::json!({
+            "type": "sudoku", "tag": "sdk-ws", "listen": "0.0.0.0:443",
+            "key": "efd0a1bc7ddd6cebfc50a536c66fa6df73eeaef958bb0fd64be2ad803f1055f6",
+            "aead_method": "aes-128-gcm",
+            "padding_min": 5,
+            "padding_max": 20,
+            "table_type": "prefer_entropy",
+            "custom_table": "xpxvvpvv",
+            "enable_pure_downlink": false,
+            "httpmask": {
+                "disable": false,
+                "mode": "ws",
+                "path_root": "cdn3",
+                "tls": true,
+                "host": "example.com"
+            },
+            "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"}
+        }));
+        let mh = export(
+            Target::Mihomo,
+            std::slice::from_ref(&node),
+            &mut ExportReport::default(),
+        )
+        .unwrap();
+        let proxy = &mh["proxies"][0];
+        assert_eq!(proxy["type"], "sudoku");
+        assert_eq!(proxy["aead-method"], "aes-128-gcm");
+        assert_eq!(proxy["padding-min"], 5);
+        assert_eq!(proxy["padding-max"], 20);
+        assert_eq!(proxy["table-type"], "prefer_entropy");
+        assert_eq!(proxy["custom-table"], "xpxvvpvv");
+        assert_eq!(proxy["enable-pure-downlink"], false);
+        assert_eq!(proxy["httpmask"]["mode"], "ws");
+        assert_eq!(proxy["httpmask"]["path-root"], "cdn3");
+        assert_eq!(proxy["httpmask"]["tls"], true);
+        assert_eq!(proxy["httpmask"]["host"], "example.com");
+
+        for target in [Target::SingBox, Target::Xray, Target::Anywhere] {
+            let mut rep = ExportReport::default();
+            assert!(export(target, std::slice::from_ref(&node), &mut rep).is_err());
+            assert!(rep.notes.iter().any(|n| n.contains("Sudoku")));
+        }
+    }
+
+    #[test]
     fn trusttunnel_deeplink_tlv_roundtrip() {
         let link = encode_trusttunnel_deeplink(&TrustTunnelDeepLink {
             hostname: "vpn.example.com",

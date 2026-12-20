@@ -82,6 +82,30 @@ impl TcpHandler for TrustTunnelTcpHandler {
     }
 }
 
+#[cfg(feature = "sudoku")]
+pub(in crate::runtime) struct SudokuTcpHandler {
+    pub(in crate::runtime) prepared: Arc<crate::protocol::sudoku::PreparedInbound>,
+    pub(in crate::runtime) tls: Option<tls::ServerTls>,
+}
+
+#[cfg(feature = "sudoku")]
+impl TcpHandler for SudokuTcpHandler {
+    fn handle<'a>(
+        &'a self,
+        stream: TcpStream,
+        conn: TcpConnectionContext,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(crate::protocol::sudoku::server::serve(
+            stream,
+            conn.peer,
+            self.prepared.clone(),
+            self.tls.clone(),
+            conn.ctx,
+            conn.handshake,
+        ))
+    }
+}
+
 #[cfg(feature = "anytls")]
 pub(in crate::runtime) struct AnyTlsTcpHandler {
     pub(in crate::runtime) prepared: Arc<crate::transport::anytls::Prepared>,

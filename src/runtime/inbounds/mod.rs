@@ -56,6 +56,8 @@ pub(super) use tcp_transport::DokodemoTcpHandler;
 pub(super) use tcp_transport::NaiveTcpHandler;
 #[cfg(feature = "shadowtls")]
 pub(super) use tcp_transport::ShadowTlsTcpHandler;
+#[cfg(feature = "sudoku")]
+pub(super) use tcp_transport::SudokuTcpHandler;
 #[cfg(feature = "trusttunnel")]
 pub(super) use tcp_transport::TrustTunnelTcpHandler;
 #[cfg(feature = "transport-http")]

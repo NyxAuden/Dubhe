@@ -124,6 +124,7 @@ pub(crate) use entry::vless_scoped;
     feature = "tuic",
     feature = "shadowsocks",
     feature = "trusttunnel",
+    feature = "sudoku",
     test
 ))]
 pub(crate) use routed::RoutedUdp;
@@ -279,6 +280,9 @@ enum Uplink {
     /// TrustTunnel `_udp2` 多路复用流。
     #[cfg(feature = "trusttunnel")]
     TrustTunnel(tokio::io::WriteHalf<crate::forward::Upstream>),
+    /// Sudoku UoT (`KIPTypeStartUoT = 0x12`) 多路复用流。
+    #[cfg(feature = "sudoku")]
+    SudokuUot(tokio::io::WriteHalf<Box<dyn crate::forward::AsyncStream>>),
 }
 struct DatagramRequest {
     payload: Vec<u8>,
@@ -304,7 +308,8 @@ struct VmessXudpReader {
     feature = "hysteria2",
     feature = "tuic",
     feature = "vmess",
-    feature = "trusttunnel"
+    feature = "trusttunnel",
+    feature = "sudoku"
 ))]
 enum UdpReader {
     #[cfg(feature = "hysteria2")]
@@ -320,13 +325,19 @@ enum UdpReader {
         read: tokio::io::ReadHalf<crate::forward::Upstream>,
         max_payload: usize,
     },
+    #[cfg(feature = "sudoku")]
+    SudokuUot {
+        read: tokio::io::ReadHalf<Box<dyn crate::forward::AsyncStream>>,
+        max_payload: usize,
+    },
 }
 
 #[cfg(any(
     feature = "hysteria2",
     feature = "tuic",
     feature = "vmess",
-    feature = "trusttunnel"
+    feature = "trusttunnel",
+    feature = "sudoku"
 ))]
 impl UdpReader {
     async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
@@ -350,6 +361,15 @@ impl UdpReader {
                 };
                 Ok((Target::from(packet.src), packet.payload))
             }
+            #[cfg(feature = "sudoku")]
+            Self::SudokuUot { read, max_payload } => loop {
+                match crate::protocol::sudoku::session::read_uot_datagram(read, *max_payload)
+                    .await?
+                {
+                    Some(pkt) => return Ok(pkt),
+                    None => continue,
+                }
+            },
             #[cfg(feature = "vmess")]
             Self::VmessPacketAddr(reader) => {
                 let Some(bytes) = reader.packet().await? else {
@@ -954,6 +974,7 @@ impl Association {
                 feature = "shadowsocks",
                 feature = "anytls",
                 feature = "trusttunnel",
+                feature = "sudoku",
             )),
             allow(unused_mut)
         )]
@@ -1168,6 +1189,16 @@ impl Association {
                     stream_written = true;
                 }
             }
+            #[cfg(feature = "sudoku")]
+            Uplink::SudokuUot(write) => {
+                let frame = crate::protocol::sudoku::session::encode_uot_datagram(target, payload)?;
+                write.write_all(&frame).await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
+            }
             Uplink::Datagrams(targets) => {
                 let mapping = targets
                     .get(target)
@@ -1247,6 +1278,8 @@ impl Association {
             Uplink::AnytlsUot(write) => write.flush().await?,
             #[cfg(feature = "trusttunnel")]
             Uplink::TrustTunnel(write) => write.flush().await?,
+            #[cfg(feature = "sudoku")]
+            Uplink::SudokuUot(write) => write.flush().await?,
             _ => {}
         }
         Ok(())

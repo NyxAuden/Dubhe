@@ -67,6 +67,7 @@ impl Config {
                                     | OutboundKind::Anytls
                                     | OutboundKind::Naive
                                     | OutboundKind::TrustTunnel
+                                    | OutboundKind::Sudoku
                                     | OutboundKind::ShadowTls
                                     | OutboundKind::Hysteria2
                                     | OutboundKind::Tuic
@@ -265,6 +266,25 @@ impl Config {
                         !s.quic || outbound.via.is_none(),
                         "TrustTunnel QUIC/H3 不能嵌入 TCP via 链"
                     );
+                }
+                OutboundSpec::Sudoku(s) => {
+                    crate::sudoku::validate_sudoku_common(
+                        &format!("outbounds[{index}]"),
+                        &s.key.0,
+                        &s.aead_method,
+                        s.padding_min,
+                        s.padding_max,
+                        &s.table_type,
+                        s.custom_table.as_deref(),
+                        &s.custom_tables,
+                        s.httpmask.as_ref(),
+                    )?;
+                    if let Some(mux) = &s.multiplex {
+                        crate::sudoku::validate_sudoku_multiplex(
+                            &format!("outbounds[{index}].multiplex"),
+                            mux,
+                        )?;
+                    }
                 }
                 OutboundSpec::ShadowTls(s) => {
                     ensure!(
@@ -604,6 +624,7 @@ impl Config {
                         | OutboundKind::Snell
                         | OutboundKind::Naive
                         | OutboundKind::TrustTunnel
+                        | OutboundKind::Sudoku
                         | OutboundKind::ShadowTls
                 ),
                 "outbounds[{index}].via 必须引用可建立 TCP 隧道的上游出站"
@@ -659,6 +680,7 @@ impl Config {
                         | OutboundKind::Snell
                         | OutboundKind::Naive
                         | OutboundKind::TrustTunnel
+                        | OutboundKind::Sudoku
                 ),
                 "outbounds[{index}] 的 via 仅支持 TCP 上游协议"
             );

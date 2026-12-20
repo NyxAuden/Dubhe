@@ -41,6 +41,7 @@ pub enum Protocol {
     Nw3,
     Naive,
     TrustTunnel,
+    Sudoku,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +120,17 @@ pub enum Credential {
         username: String,
         password: String,
         h3: bool,
+    },
+    Sudoku {
+        key: String,
+        aead_method: String,
+        padding_min: u8,
+        padding_max: u8,
+        table_type: String,
+        custom_table: Option<String>,
+        custom_tables: Vec<String>,
+        enable_pure_downlink: bool,
+        httpmask: Option<dubhe_config::SudokuHttpMask>,
     },
     Shadowsocks {
         method: String,
@@ -311,6 +323,7 @@ fn user_count(inbound: &Inbound) -> usize {
         dubhe_config::InboundSpec::AnyTls(v) => v.users.len(),
         dubhe_config::InboundSpec::Tuic(v) => v.users.len(),
         dubhe_config::InboundSpec::TrustTunnel(v) => v.users.len(),
+        dubhe_config::InboundSpec::Sudoku(v) => v.users.len(),
         _ => 0,
     }
 }
@@ -682,6 +695,23 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
                 None,
             )
         }
+        dubhe_config::InboundSpec::Sudoku(sudoku) => base(
+            Protocol::Sudoku,
+            export_security(inbound.security.as_ref())?,
+            Transport::Tcp,
+            Credential::Sudoku {
+                key: sudoku.key.0.clone(),
+                aead_method: sudoku.aead_method.clone(),
+                padding_min: sudoku.padding_min,
+                padding_max: sudoku.padding_max,
+                table_type: sudoku.table_type.clone(),
+                custom_table: sudoku.custom_table.clone(),
+                custom_tables: sudoku.custom_tables.clone(),
+                enable_pure_downlink: sudoku.enable_pure_downlink,
+                httpmask: sudoku.httpmask.clone(),
+            },
+            None,
+        ),
         dubhe_config::InboundSpec::Nw3(nw3) => base(
             Protocol::Nw3,
             if inbound.has_tls() {
@@ -879,6 +909,7 @@ fn protocol_name(protocol: &Protocol) -> &'static str {
         Protocol::Nw3 => "NW3",
         Protocol::Naive => "Naive",
         Protocol::TrustTunnel => "TrustTunnel",
+        Protocol::Sudoku => "Sudoku",
     }
 }
 

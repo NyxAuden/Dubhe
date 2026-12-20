@@ -20,6 +20,8 @@ use crate::config::InboundTransport;
 use crate::protocol::shadowsocks;
 #[cfg(feature = "snell")]
 use crate::protocol::snell;
+#[cfg(feature = "sudoku")]
+use crate::protocol::sudoku;
 #[cfg(feature = "trojan")]
 use crate::protocol::trojan;
 #[cfg(feature = "vless")]
@@ -92,6 +94,8 @@ pub(crate) struct InboundAuthRegistry {
     naive: HashMap<String, Arc<Vec<User>>>,
     #[cfg(feature = "trusttunnel")]
     trusttunnel: HashMap<String, Arc<Vec<User>>>,
+    #[cfg(feature = "sudoku")]
+    sudoku: HashMap<String, Arc<Vec<sudoku::PreparedUser>>>,
     #[cfg(feature = "shadowtls")]
     shadowtls: HashMap<String, Arc<Vec<shadowtls::User>>>,
     basic_users: HashMap<String, Arc<Vec<User>>>,
@@ -298,6 +302,12 @@ impl InboundAuthRegistry {
                         .insert(tag.to_owned(), Arc::new(tt.users.clone()));
                     record_basic_users(&mut registry.fingerprints, tag, b"trusttunnel", &tt.users);
                 }
+                #[cfg(feature = "sudoku")]
+                InboundSpec::Sudoku(s) => {
+                    let prepared = sudoku::prepare_users(&s.users);
+                    registry.sudoku.insert(tag.to_owned(), Arc::new(prepared));
+                    record_basic_users(&mut registry.fingerprints, tag, b"sudoku", &s.users);
+                }
                 #[cfg(feature = "shadowtls")]
                 InboundSpec::ShadowTls(s) => {
                     let users = shadowtls::prepare_users(&s.users)?;
@@ -375,6 +385,11 @@ impl InboundAuthRegistry {
     #[cfg(feature = "trusttunnel")]
     pub(crate) fn trusttunnel(&self, tag: &str) -> Option<&Arc<Vec<User>>> {
         self.trusttunnel.get(tag)
+    }
+
+    #[cfg(feature = "sudoku")]
+    pub(crate) fn sudoku(&self, tag: &str) -> Option<&Arc<Vec<sudoku::PreparedUser>>> {
+        self.sudoku.get(tag)
     }
 
     #[cfg(feature = "shadowtls")]

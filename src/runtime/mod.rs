@@ -258,6 +258,10 @@ fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
                 tt.users.clear();
                 None
             }
+            InboundSpec::Sudoku(s) => {
+                s.users.clear();
+                None
+            }
             InboundSpec::ShadowTls(s) => {
                 s.users.clear();
                 None

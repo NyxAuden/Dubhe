@@ -159,6 +159,7 @@ pub enum InboundSpec {
     Wireguard(WireguardInbound),
     Naive(NaiveInbound),
     TrustTunnel(TrustTunnelInbound),
+    Sudoku(SudokuInbound),
     AnyTls(AnyTlsInbound),
     Trojan(TrojanInbound),
     Shadowsocks(ShadowsocksInbound),
@@ -347,6 +348,61 @@ pub struct TrustTunnelInbound {
     /// `_udp2` UDP 会话空闲超时秒数（默认 120）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_idle_timeout_secs: Option<u64>,
+}
+
+/// Sudoku：4×4 数独低熵/ASCII 隐写代理 + KIP 密钥交换 + HTTPMask 隧道。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudokuInbound {
+    pub key: Secret,
+    /// 可选多用户白名单/归因映射：user.password 可填 128-hex split key、任意 PSK 或 16-hex user_hash；
+    /// 为空时允许任何持有匹配 ServerAEADSeed 的客户端连接（对齐上游单 key 语义）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<User>,
+    /// `"chacha20-poly1305"`（默认）| `"aes-128-gcm"` | `"none"`
+    #[serde(default = "crate::sudoku::default_sudoku_aead")]
+    pub aead_method: String,
+    /// 0..=100（默认 10）
+    #[serde(default = "crate::sudoku::default_sudoku_padding_min")]
+    pub padding_min: u8,
+    /// 0..=100（默认 30，需 >= padding_min）
+    #[serde(default = "crate::sudoku::default_sudoku_padding_max")]
+    pub padding_max: u8,
+    /// `"prefer_entropy"`（默认）| `"prefer_ascii"` | `"up_ascii_down_entropy"` | `"up_entropy_down_ascii"`
+    #[serde(default = "crate::sudoku::default_sudoku_table_type")]
+    pub table_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_tables: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enable_pure_downlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub httpmask: Option<SudokuHttpMask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+}
+
+impl fmt::Debug for SudokuInbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SudokuInbound")
+            .field("key", &"[REDACTED]")
+            .field("users", &self.users)
+            .field("aead_method", &self.aead_method)
+            .field("padding_min", &self.padding_min)
+            .field("padding_max", &self.padding_max)
+            .field("table_type", &self.table_type)
+            .field("custom_table", &self.custom_table)
+            .field("custom_tables", &self.custom_tables)
+            .field("enable_pure_downlink", &self.enable_pure_downlink)
+            .field("handshake_timeout_secs", &self.handshake_timeout_secs)
+            .field("httpmask", &self.httpmask)
+            .field("fallbacks", &self.fallbacks.len())
+            .finish()
+    }
 }
 
 /// AnyTLS：TLS 之上的密码哈希认证与多流复用。
@@ -578,6 +634,7 @@ const KNOWN_INBOUND_TYPES: &[&str] = &[
     "wireguard",
     "naive",
     "trusttunnel",
+    "sudoku",
     "anytls",
     "trojan",
     "shadowsocks",
@@ -765,6 +822,7 @@ impl<'de> Deserialize<'de> for Inbound {
             "wireguard" => InboundSpec::Wireguard(parse_spec(map)?),
             "naive" => InboundSpec::Naive(parse_spec(map)?),
             "trusttunnel" => InboundSpec::TrustTunnel(parse_spec(map)?),
+            "sudoku" => InboundSpec::Sudoku(parse_spec(map)?),
             "anytls" => InboundSpec::AnyTls(parse_spec(map)?),
             "trojan" => InboundSpec::Trojan(parse_spec(map)?),
             "shadowsocks" => InboundSpec::Shadowsocks(parse_spec(map)?),
@@ -809,6 +867,7 @@ impl Serialize for Inbound {
             InboundSpec::Wireguard(value) => serde_json::to_value(value),
             InboundSpec::Naive(value) => serde_json::to_value(value),
             InboundSpec::TrustTunnel(value) => serde_json::to_value(value),
+            InboundSpec::Sudoku(value) => serde_json::to_value(value),
             InboundSpec::AnyTls(value) => serde_json::to_value(value),
             InboundSpec::Trojan(value) => serde_json::to_value(value),
             InboundSpec::Shadowsocks(value) => serde_json::to_value(value),
@@ -930,6 +989,7 @@ impl Inbound {
             InboundSpec::Wireguard(_) => "wireguard",
             InboundSpec::Naive(_) => "naive",
             InboundSpec::TrustTunnel(_) => "trusttunnel",
+            InboundSpec::Sudoku(_) => "sudoku",
             InboundSpec::AnyTls(_) => "anytls",
             InboundSpec::Trojan(_) => "trojan",
             InboundSpec::Shadowsocks(_) => "shadowsocks",
@@ -960,6 +1020,7 @@ impl Inbound {
             InboundSpec::Shadowsocks(_) | InboundSpec::Nw3(_) => (true, true),
             InboundSpec::Naive(naive) => (true, naive.h3),
             InboundSpec::TrustTunnel(tt) => (true, tt.h3),
+            InboundSpec::Sudoku(_) => (true, false),
             InboundSpec::Hysteria2(_) | InboundSpec::Tuic(_) | InboundSpec::Wireguard(_) => {
                 (false, true)
             }
@@ -1060,6 +1121,9 @@ impl fmt::Debug for Inbound {
                     .field("users", &v.users)
                     .field("h3", &v.h3)
                     .field("udp_idle_timeout_secs", &v.udp_idle_timeout_secs);
+            }
+            InboundSpec::Sudoku(v) => {
+                debug.field("sudoku", v);
             }
             InboundSpec::AnyTls(v) => {
                 debug.field("users", &v.users);

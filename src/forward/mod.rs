@@ -634,6 +634,7 @@ impl Context {
                     | OutboundKind::Snell
                     | OutboundKind::Naive
                     | OutboundKind::TrustTunnel
+                    | OutboundKind::Sudoku
             ) {
                 // 普通 HTTP CONNECT 不承载 UDP，不能私自变为 CONNECT-UDP 或改走直连。
                 return Err(io::Error::new(

@@ -22,6 +22,7 @@ default = [
     "snell",
     "naive",
     "trusttunnel",
+    "sudoku",
     "shadowtls",
     "transport-http",
     "transport-quic",
@@ -53,6 +54,7 @@ anytls = ["dep:futures-util", "dep:md-5"]
 snell = ["dep:argon2", "dep:blake2"]
 naive = ["quic", "transport-http", "dep:futures-util"]
 trusttunnel = ["quic", "transport-http", "dep:futures-util"]
+sudoku = ["dep:tokio-tungstenite", "dep:tungstenite", "dep:futures-util"]
 shadowtls = []
 transport-http = ["quic", "vless", "vmess", "trojan", "dep:tokio-tungstenite", "dep:tungstenite", "dep:futures-util", "dep:prost"]
 transport-quic = ["quic"]
@@ -147,12 +149,16 @@ name = "trusttunnel_suite"
 required-features = ["trusttunnel"]
 
 [[test]]
+name = "sudoku_suite"
+required-features = ["sudoku"]
+
+[[test]]
 name = "geo_routing"
 required-features = ["geo"]
 
 [[test]]
 name = "reference_clients"
-required-features = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "snell", "naive", "trusttunnel", "shadowtls", "transport-http", "transport-quic", "transport-kcp", "geo"]
+required-features = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "snell", "naive", "trusttunnel", "sudoku", "shadowtls", "transport-http", "transport-quic", "transport-kcp", "geo"]
 
 [[bench]]
 name = "hot_paths"

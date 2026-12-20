@@ -563,6 +563,24 @@ pub(crate) fn build_proxy(
                 ));
             }
         }
+        OutboundSpec::Sudoku(s) => {
+            #[cfg(feature = "sudoku")]
+            {
+                Arc::new(
+                    crate::protocol::sudoku::SudokuDriver::from_config(s).map_err(|error| {
+                        anyhow!("出站 {} 的 Sudoku 配置无效: {error}", outbound.tag)
+                    })?,
+                )
+            }
+            #[cfg(not(feature = "sudoku"))]
+            {
+                let _ = s;
+                return Err(anyhow!(
+                    "出站 {} 需要 sudoku 功能（编译时需启用 --features sudoku）",
+                    outbound.tag
+                ));
+            }
+        }
         OutboundSpec::ShadowTls(s) => {
             #[cfg(feature = "shadowtls")]
             {

@@ -141,6 +141,57 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
             out.insert("alpn".into(), json!(if *h3 { ["h3"] } else { ["h2"] }));
         }
         (
+            Protocol::Sudoku,
+            Credential::Sudoku {
+                key,
+                aead_method,
+                padding_min,
+                padding_max,
+                table_type,
+                custom_table,
+                custom_tables,
+                enable_pure_downlink,
+                httpmask,
+            },
+        ) => {
+            out.insert("type".into(), json!("sudoku"));
+            out.insert("key".into(), json!(key));
+            out.insert("aead-method".into(), json!(aead_method));
+            out.insert("padding-min".into(), json!(padding_min));
+            out.insert("padding-max".into(), json!(padding_max));
+            out.insert("table-type".into(), json!(table_type));
+            if let Some(ct) = custom_table {
+                out.insert("custom-table".into(), json!(ct));
+            }
+            if !custom_tables.is_empty() {
+                out.insert("custom-tables".into(), json!(custom_tables));
+            }
+            out.insert("enable-pure-downlink".into(), json!(enable_pure_downlink));
+            let has_tls = !matches!(node.security, Security::None);
+            let mut hm = Map::new();
+            if let Some(cfg) = httpmask {
+                hm.insert("disable".into(), json!(cfg.disable));
+                hm.insert("mode".into(), json!(cfg.mode));
+                hm.insert("tls".into(), json!(cfg.tls || has_tls));
+                if let Some(host) = &cfg.host {
+                    hm.insert("host".into(), json!(host));
+                }
+                if let Some(path_root) = &cfg.path_root {
+                    hm.insert("path-root".into(), json!(path_root));
+                }
+                if let Some(mux) = &cfg.multiplex {
+                    hm.insert("multiplex".into(), json!(mux));
+                }
+            } else if has_tls {
+                hm.insert("disable".into(), json!(false));
+                hm.insert("mode".into(), json!("legacy"));
+                hm.insert("tls".into(), json!(true));
+            }
+            if !hm.is_empty() {
+                out.insert("httpmask".into(), Value::Object(hm));
+            }
+        }
+        (
             Protocol::Snell,
             Credential::Snell {
                 psk,
@@ -257,13 +308,13 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
             server_name,
             ech_config,
         } => {
-            if !matches!(node.protocol, Protocol::TrustTunnel) {
+            if !matches!(node.protocol, Protocol::TrustTunnel | Protocol::Sudoku) {
                 out.insert("tls".into(), json!(true));
             }
             if let Some(name) = server_name {
                 if matches!(node.protocol, Protocol::TrustTunnel) {
                     out.insert("sni".into(), json!(name));
-                } else {
+                } else if !matches!(node.protocol, Protocol::Sudoku) {
                     out.insert("servername".into(), json!(name));
                 }
             }

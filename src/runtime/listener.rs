@@ -210,6 +210,7 @@ pub(super) fn is_route_classified(config: &Inbound) -> bool {
             config.spec,
             InboundSpec::Naive(_)
                 | InboundSpec::TrustTunnel(_)
+                | InboundSpec::Sudoku(_)
                 | InboundSpec::AnyTls(_)
                 | InboundSpec::Snell(_)
                 | InboundSpec::ShadowTls(_)

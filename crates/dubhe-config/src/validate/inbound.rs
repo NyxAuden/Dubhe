@@ -78,6 +78,34 @@ impl Config {
                         "inbounds[{index}].udp_idle_timeout_secs 不得为 0"
                     );
                 }
+                InboundSpec::Sudoku(sudoku) => {
+                    reject_transport(inbound, index)?;
+                    reject_reality(inbound, index)?;
+                    crate::sudoku::validate_sudoku_common(
+                        &format!("inbounds[{index}]"),
+                        &sudoku.key.0,
+                        &sudoku.aead_method,
+                        sudoku.padding_min,
+                        sudoku.padding_max,
+                        &sudoku.table_type,
+                        sudoku.custom_table.as_deref(),
+                        &sudoku.custom_tables,
+                        sudoku.httpmask.as_ref(),
+                    )?;
+                    ensure!(
+                        sudoku.handshake_timeout_secs != Some(0),
+                        "inbounds[{index}].handshake_timeout_secs 不得为 0"
+                    );
+                    if !sudoku.users.is_empty() {
+                        validate_users(&sudoku.users, false, index)?;
+                    }
+                    fallback::validate(
+                        &sudoku.fallbacks,
+                        index,
+                        inbound.listen,
+                        self.api.as_ref().map(|api| api.listen),
+                    )?;
+                }
                 InboundSpec::AnyTls(anytls) => {
                     reject_transport(inbound, index)?;
                     require_tls(inbound, index)?;

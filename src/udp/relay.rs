@@ -390,6 +390,22 @@ impl Association {
                 });
                 return Ok(());
             }
+            #[cfg(feature = "sudoku")]
+            crate::config::OutboundKind::Sudoku => {
+                let driver = proxy
+                    .driver::<crate::protocol::sudoku::SudokuDriver>()
+                    .ok_or_else(|| io::Error::other("Sudoku 出站未初始化"))?;
+                let stream = driver.open_uot(&self.ctx, &proxy).await?;
+                let (read, write) = tokio::io::split(stream);
+                let max_payload = self.ctx.limits.max_udp_payload.min(65_535);
+                self.relay = Some(Relay {
+                    proxy,
+                    uplink: Uplink::SudokuUot(write),
+                    tasks: self.spawn_udp_reader(UdpReader::SudokuUot { read, max_payload }),
+                    last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
+                });
+                return Ok(());
+            }
             crate::config::OutboundKind::Wireguard
             | crate::config::OutboundKind::Nw3Vector
             | crate::config::OutboundKind::Snell
@@ -635,7 +651,8 @@ impl Association {
         feature = "hysteria2",
         feature = "tuic",
         feature = "vmess",
-        feature = "trusttunnel"
+        feature = "trusttunnel",
+        feature = "sudoku"
     ))]
     fn spawn_udp_reader(&self, mut receiver: UdpReader) -> JoinSet<()> {
         let (tx, session, native, ctx) = self.reader_params();

@@ -46,7 +46,8 @@ pub(super) async fn bind_tcp_inbound(
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let alpn = match (&inbound.spec, &inbound.transport) {
-            (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_))) => {
+            (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_)))
+            | (InboundSpec::Sudoku(_), _) => {
                 vec![b"http/1.1".to_vec()]
             }
             (_, Some(InboundTransport::Grpc(_))) | (InboundSpec::TrustTunnel(_), _) => {
@@ -408,6 +409,16 @@ pub(super) async fn bind_tcp_inbound(
         #[cfg(feature = "trusttunnel")]
         (InboundSpec::TrustTunnel(_), _) => Arc::new(TrustTunnelTcpHandler {
             config: inbound_arc.clone(),
+            tls,
+        }),
+        #[cfg(feature = "sudoku")]
+        (InboundSpec::Sudoku(sudoku_cfg), _) => Arc::new(SudokuTcpHandler {
+            prepared: Arc::new(
+                crate::protocol::sudoku::PreparedInbound::from_config(&inbound.tag, sudoku_cfg)
+                    .map_err(|error| {
+                        anyhow::anyhow!("Sudoku 入站 {} 初始化失败: {error}", inbound.tag())
+                    })?,
+            ),
             tls,
         }),
         #[cfg(feature = "anytls")]

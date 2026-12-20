@@ -7,6 +7,8 @@ pub(crate) mod snell;
 #[cfg(feature = "snell")]
 pub(crate) mod snell_v6;
 pub mod socks5;
+#[cfg(feature = "sudoku")]
+pub mod sudoku;
 #[cfg(feature = "trojan")]
 pub mod trojan;
 pub use dubhe_tls::vision_codec as vision;

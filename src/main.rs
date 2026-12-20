@@ -70,6 +70,13 @@ enum Command {
     },
     /// 生成一对 REALITY ML-DSA-65 后量子签名种子与客户端校验公钥（base64url 无填充）。
     Mldsa65Keygen,
+    /// 生成 Sudoku Ed25519 master / public / split 密钥对。
+    #[cfg(feature = "sudoku")]
+    SudokuKeygen {
+        /// 可选：从已有 64 位 hex master scalar 派生新的 split key 与 user_hash。
+        #[arg(long)]
+        split_from: Option<String>,
+    },
     Version,
 }
 
@@ -146,6 +153,11 @@ async fn execute(cli: Cli) -> Result<()> {
                     "mldsa65_verify": verify,
                 }))?
             );
+        }
+        #[cfg(feature = "sudoku")]
+        Command::SudokuKeygen { split_from } => {
+            let out = dubhe::protocol::sudoku::keygen(split_from.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Command::Check { config } => {
             let config = read_config(config)?;

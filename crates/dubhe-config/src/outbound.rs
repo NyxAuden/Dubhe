@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AnyTlsClientOptions, Hysteria2Obfs, Kcp, Mode, NaiveClientOptions, NaiveHttpVersion, Secret,
-    ShadowsocksMethod, SnellClientOptions, TuicClientOptions, TuicUdpRelayMode, V2rayQuic,
-    VlessFlow, XhttpPadding,
+    ShadowsocksMethod, SnellClientOptions, SudokuHttpMask, TuicClientOptions, TuicUdpRelayMode,
+    V2rayQuic, VlessFlow, XhttpPadding,
     inbound::{deserialize_unique_object, parse_spec, take_optional_non_null, take_required},
 };
 
@@ -540,6 +540,7 @@ pub enum OutboundSpec {
     Snell(SnellOutbound),
     Naive(NaiveOutbound),
     TrustTunnel(TrustTunnelOutbound),
+    Sudoku(SudokuOutbound),
     ShadowTls(ShadowTlsOutbound),
     Hysteria2(Hysteria2Outbound),
     Tuic(TuicOutbound),
@@ -882,6 +883,50 @@ impl fmt::Debug for TrustTunnelOutbound {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct SudokuOutbound {
+    pub endpoint: String,
+    pub key: Secret,
+    #[serde(default = "crate::sudoku::default_sudoku_aead")]
+    pub aead_method: String,
+    #[serde(default = "crate::sudoku::default_sudoku_padding_min")]
+    pub padding_min: u8,
+    #[serde(default = "crate::sudoku::default_sudoku_padding_max")]
+    pub padding_max: u8,
+    #[serde(default = "crate::sudoku::default_sudoku_table_type")]
+    pub table_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_tables: Vec<String>,
+    #[serde(default = "crate::default_true")]
+    pub enable_pure_downlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub httpmask: Option<SudokuHttpMask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplex: Option<String>,
+}
+
+impl fmt::Debug for SudokuOutbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SudokuOutbound")
+            .field("endpoint", &self.endpoint)
+            .field("key", &"[REDACTED]")
+            .field("aead_method", &self.aead_method)
+            .field("padding_min", &self.padding_min)
+            .field("padding_max", &self.padding_max)
+            .field("table_type", &self.table_type)
+            .field("custom_table", &self.custom_table)
+            .field("custom_tables", &self.custom_tables)
+            .field("enable_pure_downlink", &self.enable_pure_downlink)
+            .field("httpmask", &self.httpmask)
+            .field("multiplex", &self.multiplex)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowTlsOutbound {
     pub endpoint: String,
     pub password: String,
@@ -1110,6 +1155,7 @@ const KNOWN_OUTBOUND_TYPES: &[&str] = &[
     "snell",
     "naive",
     "trusttunnel",
+    "sudoku",
     "shadowtls",
     "hysteria2",
     "tuic",
@@ -1148,6 +1194,7 @@ impl<'de> Deserialize<'de> for Outbound {
             "snell" => OutboundSpec::Snell(parse_spec(map)?),
             "naive" => OutboundSpec::Naive(parse_spec(map)?),
             "trusttunnel" => OutboundSpec::TrustTunnel(parse_spec(map)?),
+            "sudoku" => OutboundSpec::Sudoku(parse_spec(map)?),
             "shadowtls" => OutboundSpec::ShadowTls(parse_spec(map)?),
             "hysteria2" => OutboundSpec::Hysteria2(parse_spec(map)?),
             "tuic" => OutboundSpec::Tuic(parse_spec(map)?),
@@ -1194,6 +1241,7 @@ impl Serialize for Outbound {
             OutboundSpec::Snell(value) => serde_json::to_value(value),
             OutboundSpec::Naive(value) => serde_json::to_value(value),
             OutboundSpec::TrustTunnel(value) => serde_json::to_value(value),
+            OutboundSpec::Sudoku(value) => serde_json::to_value(value),
             OutboundSpec::ShadowTls(value) => serde_json::to_value(value),
             OutboundSpec::Hysteria2(value) => serde_json::to_value(value),
             OutboundSpec::Tuic(value) => serde_json::to_value(value),
@@ -1272,6 +1320,8 @@ pub enum OutboundKind {
     Naive,
     /// TrustTunnel 上游（HTTP/2 over TLS 或 HTTP/3 over QUIC，TCP CONNECT 与 `_udp2` 多路复用 UDP）。
     TrustTunnel,
+    /// Sudoku 上游（4×4 数独隐写 + KIP + HTTPMask，TCP/Mux 与 UoT UDP）。
+    Sudoku,
     /// ShadowTLS v3 客户端；无目标，仅作为其他 TCP 代理出站的 via detour。
     ShadowTls,
     /// Hysteria2 上游（QUIC/HTTP3，TCP 与 UDP DATAGRAM）。
@@ -1306,6 +1356,7 @@ impl OutboundKind {
                 | Self::Snell
                 | Self::Naive
                 | Self::TrustTunnel
+                | Self::Sudoku
                 | Self::ShadowTls
                 | Self::Hysteria2
                 | Self::Tuic
@@ -1329,6 +1380,7 @@ impl OutboundKind {
             Self::Snell => "snell",
             Self::Naive => "naive",
             Self::TrustTunnel => "trusttunnel",
+            Self::Sudoku => "sudoku",
             Self::ShadowTls => "shadowtls",
             Self::Hysteria2 => "hysteria2",
             Self::Tuic => "tuic",
@@ -1356,6 +1408,7 @@ impl Outbound {
             OutboundSpec::Snell(_) => OutboundKind::Snell,
             OutboundSpec::Naive(_) => OutboundKind::Naive,
             OutboundSpec::TrustTunnel(_) => OutboundKind::TrustTunnel,
+            OutboundSpec::Sudoku(_) => OutboundKind::Sudoku,
             OutboundSpec::ShadowTls(_) => OutboundKind::ShadowTls,
             OutboundSpec::Hysteria2(_) => OutboundKind::Hysteria2,
             OutboundSpec::Tuic(_) => OutboundKind::Tuic,
@@ -1393,6 +1446,7 @@ impl Outbound {
             OutboundSpec::Snell(s) => Some(&s.endpoint),
             OutboundSpec::Naive(s) => Some(&s.endpoint),
             OutboundSpec::TrustTunnel(s) => Some(&s.endpoint),
+            OutboundSpec::Sudoku(s) => Some(&s.endpoint),
             OutboundSpec::ShadowTls(s) => Some(&s.endpoint),
             OutboundSpec::Hysteria2(s) => Some(&s.endpoint),
             OutboundSpec::Tuic(s) => Some(&s.endpoint),

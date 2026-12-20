@@ -24,6 +24,7 @@ mod reality;
 mod service;
 mod shadowsocks;
 pub mod snell_obfs;
+mod sudoku;
 mod v2ray_http;
 mod v2ray_quic;
 mod validate;
@@ -49,6 +50,7 @@ pub use service::*;
 pub use shadowsocks::{Secret, ShadowsocksMethod};
 #[cfg(feature = "shadowsocks")]
 pub use shadowsocks::{ShadowsocksKeys, prepare as prepare_shadowsocks};
+pub use sudoku::SudokuHttpMask;
 pub use v2ray_http::V2rayHttp;
 pub use v2ray_quic::V2rayQuic;
 pub use vmess::VmessUser;
