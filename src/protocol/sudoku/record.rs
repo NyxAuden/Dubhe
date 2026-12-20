@@ -97,11 +97,19 @@ fn random_non_zero_non_max_u64() -> io::Result<u64> {
     }
 }
 
+struct KeyBytes([u8; 32]);
+
+impl Drop for KeyBytes {
+    fn drop(&mut self) {
+        super::ed25519::zeroize_bytes(&mut self.0);
+    }
+}
+
 pub(crate) struct RecordStream<S> {
     inner: S,
     method: AeadMethod,
-    base_send: [u8; 32],
-    base_recv: [u8; 32],
+    base_send: KeyBytes,
+    base_recv: KeyBytes,
 
     send_key: Option<(u32, LessSafeKey)>,
     recv_key: Option<(u32, LessSafeKey)>,
@@ -115,15 +123,16 @@ pub(crate) struct RecordStream<S> {
     recv_seq: u64,
     recv_initialized: bool,
 
-    // 读状态机：先读 2B 长度，再读 body_len 字节
+    // 读状态机：先读 2B 长度，再直接读入 read_body_buf，就地解密后按切片区间消费
     read_len_buf: [u8; 2],
     read_len_pos: usize,
     read_body_buf: Vec<u8>,
+    read_body_filled: usize,
     read_body_target: usize,
-    read_plain: Vec<u8>,
     read_plain_pos: usize,
+    read_plain_end: usize,
 
-    // 写状态机：保存尚未完全写出的帧和已消耗的明文字节数
+    // 写状态机：保存尚未完全写出的帧和已消耗的明文字节数（复用 Vec 容量）
     write_buf: Vec<u8>,
     write_pos: usize,
     write_plain_len: usize,
@@ -141,8 +150,8 @@ impl<S> RecordStream<S> {
         Ok(Self {
             inner,
             method,
-            base_send,
-            base_recv,
+            base_send: KeyBytes(base_send),
+            base_recv: KeyBytes(base_recv),
             send_key: None,
             recv_key: None,
             send_epoch,
@@ -155,9 +164,10 @@ impl<S> RecordStream<S> {
             read_len_buf: [0; 2],
             read_len_pos: 0,
             read_body_buf: Vec::new(),
+            read_body_filled: 0,
             read_body_target: 0,
-            read_plain: Vec::new(),
             read_plain_pos: 0,
+            read_plain_end: 0,
             write_buf: Vec::new(),
             write_pos: 0,
             write_plain_len: 0,
@@ -165,8 +175,8 @@ impl<S> RecordStream<S> {
     }
 
     pub(crate) fn rekey(&mut self, base_send: [u8; 32], base_recv: [u8; 32]) -> io::Result<()> {
-        self.base_send = base_send;
-        self.base_recv = base_recv;
+        self.base_send = KeyBytes(base_send);
+        self.base_recv = KeyBytes(base_recv);
         self.send_epoch = random_non_zero_non_max_u32()?;
         self.send_seq = random_non_zero_non_max_u64()?;
         self.send_bytes = 0;
@@ -177,10 +187,10 @@ impl<S> RecordStream<S> {
         self.send_key = None;
         self.recv_key = None;
         self.read_len_pos = 0;
-        self.read_body_buf.clear();
+        self.read_body_filled = 0;
         self.read_body_target = 0;
-        self.read_plain.clear();
         self.read_plain_pos = 0;
+        self.read_plain_end = 0;
         Ok(())
     }
 
@@ -229,24 +239,30 @@ impl<S> RecordStream<S> {
             return Ok(());
         }
         self.send_bytes = self.send_bytes.saturating_add(added_plain as u64);
-        let threshold = KEY_UPDATE_AFTER_BYTES.saturating_mul((self.send_epoch_updates + 1) as u64);
+        let threshold =
+            KEY_UPDATE_AFTER_BYTES.saturating_mul(self.send_epoch_updates.saturating_add(1) as u64);
         if self.send_bytes >= threshold {
-            self.send_epoch = self.send_epoch.wrapping_add(1);
+            let next_epoch = self.send_epoch.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "record send epoch exhausted")
+            })?;
+            self.send_epoch = next_epoch;
             self.send_epoch_updates = self.send_epoch_updates.saturating_add(1);
             self.send_seq = random_non_zero_non_max_u64()?;
         }
         Ok(())
     }
 
-    fn seal_frame(&mut self, plain: &[u8]) -> io::Result<Vec<u8>> {
+    fn seal_frame_into(&mut self, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let max_plain = MAX_FRAME_BODY_SIZE - RECORD_HEADER_SIZE - AEAD_TAG_LEN;
         let chunk = &plain[..plain.len().min(max_plain)];
         let epoch = self.send_epoch;
         let seq = self.send_seq;
-        self.send_seq = self.send_seq.wrapping_add(1);
+        let next_seq = seq.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "record send seq exhausted")
+        })?;
 
         if self.send_key.as_ref().is_none_or(|(e, _)| *e != epoch) {
-            let key = build_aead_key(&self.base_send, epoch, self.method)?;
+            let key = build_aead_key(&self.base_send.0, epoch, self.method)?;
             self.send_key = Some((epoch, key));
         }
         let key = &self.send_key.as_ref().expect("send key set").1;
@@ -256,24 +272,33 @@ impl<S> RecordStream<S> {
         header[4..].copy_from_slice(&seq.to_be_bytes());
 
         let body_len = RECORD_HEADER_SIZE + chunk.len() + AEAD_TAG_LEN;
-        let mut frame = Vec::with_capacity(2 + body_len);
-        frame.extend_from_slice(&(body_len as u16).to_be_bytes());
-        frame.extend_from_slice(&header);
-        let start = frame.len();
-        frame.extend_from_slice(chunk);
+        out.clear();
+        out.reserve(2 + body_len);
+        out.extend_from_slice(&(body_len as u16).to_be_bytes());
+        out.extend_from_slice(&header);
+        let start = out.len();
+        out.extend_from_slice(chunk);
 
         let nonce = Nonce::assume_unique_for_key(header);
         let tag = key
-            .seal_in_place_separate_tag(nonce, Aad::from(header), &mut frame[start..])
+            .seal_in_place_separate_tag(nonce, Aad::from(header), &mut out[start..])
             .map_err(|_| io::Error::other("AEAD seal failed"))?;
-        frame.extend_from_slice(tag.as_ref());
+        out.extend_from_slice(tag.as_ref());
 
+        self.send_seq = next_seq;
         self.maybe_bump_send_epoch(chunk.len())?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn seal_frame(&mut self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        self.seal_frame_into(plain, &mut frame)?;
         Ok(frame)
     }
 
     fn open_body(&mut self) -> io::Result<()> {
-        if self.read_body_buf.len() < RECORD_HEADER_SIZE + AEAD_TAG_LEN {
+        if self.read_body_target < RECORD_HEADER_SIZE + AEAD_TAG_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "record body too short",
@@ -287,32 +312,36 @@ impl<S> RecordStream<S> {
             header[11],
         ]);
         self.validate_recv_position(epoch, seq)?;
+        let next_recv_seq = seq.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "record recv seq exhausted")
+        })?;
 
         if self.recv_key.as_ref().is_none_or(|(e, _)| *e != epoch) {
-            let key = build_aead_key(&self.base_recv, epoch, self.method)?;
+            let key = build_aead_key(&self.base_recv.0, epoch, self.method)?;
             self.recv_key = Some((epoch, key));
         }
         let key = &self.recv_key.as_ref().expect("recv key set").1;
         let nonce = Nonce::assume_unique_for_key(header);
-        let plaintext = key
+        let body_target = self.read_body_target;
+        let plain_len = key
             .open_in_place(
                 nonce,
                 Aad::from(header),
-                &mut self.read_body_buf[RECORD_HEADER_SIZE..],
+                &mut self.read_body_buf[RECORD_HEADER_SIZE..body_target],
             )
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("decryption failed: epoch={epoch} seq={seq}"),
                 )
-            })?;
+            })?
+            .len();
         self.recv_epoch = epoch;
-        self.recv_seq = seq.wrapping_add(1);
+        self.recv_seq = next_recv_seq;
         self.recv_initialized = true;
-        self.read_plain.clear();
-        self.read_plain.extend_from_slice(plaintext);
-        self.read_plain_pos = 0;
-        self.read_body_buf.clear();
+        self.read_plain_pos = RECORD_HEADER_SIZE;
+        self.read_plain_end = RECORD_HEADER_SIZE + plain_len;
+        self.read_body_filled = 0;
         self.read_body_target = 0;
         self.read_len_pos = 0;
         Ok(())
@@ -351,15 +380,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
         loop {
-            if this.read_plain_pos < this.read_plain.len() {
+            if this.read_plain_pos < this.read_plain_end {
                 let take = buf
                     .remaining()
-                    .min(this.read_plain.len() - this.read_plain_pos);
-                buf.put_slice(&this.read_plain[this.read_plain_pos..this.read_plain_pos + take]);
+                    .min(this.read_plain_end - this.read_plain_pos);
+                buf.put_slice(&this.read_body_buf[this.read_plain_pos..this.read_plain_pos + take]);
                 this.read_plain_pos += take;
-                if this.read_plain_pos >= this.read_plain.len() {
-                    this.read_plain.clear();
+                if this.read_plain_pos >= this.read_plain_end {
                     this.read_plain_pos = 0;
+                    this.read_plain_end = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -382,31 +411,33 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
                     continue;
                 }
                 let body_len = u16::from_be_bytes(this.read_len_buf) as usize;
-                if body_len < RECORD_HEADER_SIZE {
+                if body_len < RECORD_HEADER_SIZE + AEAD_TAG_LEN {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "frame too short",
                     )));
                 }
                 this.read_body_target = body_len;
-                this.read_body_buf.clear();
-                this.read_body_buf.reserve(body_len);
+                this.read_body_filled = 0;
+                if this.read_body_buf.len() < body_len {
+                    this.read_body_buf.resize(body_len, 0);
+                }
             }
 
-            let remaining = this.read_body_target - this.read_body_buf.len();
-            if remaining > 0 {
-                let mut tmp = vec![0u8; remaining.min(16 * 1024)];
-                let mut rb = ReadBuf::new(&mut tmp);
+            if this.read_body_filled < this.read_body_target {
+                let mut rb = ReadBuf::new(
+                    &mut this.read_body_buf[this.read_body_filled..this.read_body_target],
+                );
                 std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                let filled = rb.filled();
-                if filled.is_empty() {
+                let got = rb.filled().len();
+                if got == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "record body truncated",
                     )));
                 }
-                this.read_body_buf.extend_from_slice(filled);
-                if this.read_body_buf.len() < this.read_body_target {
+                this.read_body_filled += got;
+                if this.read_body_filled < this.read_body_target {
                     continue;
                 }
             }
@@ -437,7 +468,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordStream<S> {
         }
         let max_plain = MAX_FRAME_BODY_SIZE - RECORD_HEADER_SIZE - AEAD_TAG_LEN;
         let plain_len = buf.len().min(max_plain);
-        this.write_buf = this.seal_frame(&buf[..plain_len])?;
+        let mut out = std::mem::take(&mut this.write_buf);
+        let res = this.seal_frame_into(&buf[..plain_len], &mut out);
+        this.write_buf = out;
+        res?;
         this.write_pos = 0;
         this.write_plain_len = plain_len;
         match this.flush_write_buf(cx) {
@@ -532,5 +566,68 @@ mod tests {
         let n = recv2.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"secret");
         assert!(recv2.read(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn epoch_and_seq_exhaustion_refuse_wraparound() {
+        let (a, _b) = tokio::io::duplex(4096);
+        let mut rs =
+            RecordStream::new(a, AeadMethod::ChaCha20Poly1305, [0x77; 32], [0x88; 32]).unwrap();
+        rs.send_epoch = u32::MAX;
+        rs.send_bytes = KEY_UPDATE_AFTER_BYTES;
+        let err = rs.seal_frame(b"bump").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(rs.send_epoch, u32::MAX);
+
+        rs.send_epoch = 1;
+        rs.send_bytes = 0;
+        rs.send_seq = u64::MAX;
+        let err = rs.seal_frame(b"seq-wrap").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(rs.send_seq, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn reused_buffers_preserve_multi_frame_and_partial_reads() {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let mut client =
+            RecordStream::new(c, AeadMethod::Aes128Gcm, [0x12; 32], [0x34; 32]).unwrap();
+        let mut server =
+            RecordStream::new(s, AeadMethod::Aes128Gcm, [0x34; 32], [0x12; 32]).unwrap();
+
+        let frames: Vec<Vec<u8>> = (0..16)
+            .map(|i| vec![(i * 13 + 7) as u8; 10 + i * 317])
+            .collect();
+        let expected: Vec<u8> = frames.iter().flatten().copied().collect();
+
+        let writer = tokio::spawn(async move {
+            for frame in frames {
+                client.write_all(&frame).await.unwrap();
+            }
+            client.flush().await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        let mut tiny = [0u8; 73];
+        loop {
+            let n = server.read(&mut tiny).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&tiny[..n]);
+        }
+        writer.await.unwrap();
+        assert_eq!(received, expected);
+
+        // Short body (< header + tag) rejected immediately
+        let (mut bad_tx, bad_rx) = tokio::io::duplex(64);
+        bad_tx.write_all(&(12u16).to_be_bytes()).await.unwrap();
+        drop(bad_tx);
+        let mut bad_rs =
+            RecordStream::new(bad_rx, AeadMethod::ChaCha20Poly1305, [0x34; 32], [0x12; 32])
+                .unwrap();
+        let mut buf = [0u8; 16];
+        assert!(bad_rs.read(&mut buf).await.is_err());
     }
 }

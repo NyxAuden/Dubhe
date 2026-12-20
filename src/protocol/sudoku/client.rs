@@ -206,14 +206,25 @@ impl SudokuDriver {
         ctx: &Context,
         proxy: &ProxyOutbound,
     ) -> io::Result<Arc<MuxSession>> {
+        let mux_timeout = std::time::Duration::from_millis(
+            ctx.limits
+                .dial_timeout_ms
+                .saturating_add(ctx.limits.handshake_timeout_ms)
+                .max(10_000),
+        );
         let mut guard = self.mux_session.lock().await;
         if let Some(sess) = guard.as_ref()
             && !sess.is_closed()
         {
             return Ok(sess.clone());
         }
-        let mut stream = self.dial_and_handshake(ctx, proxy).await?;
-        write_kip_message(&mut stream, KIP_TYPE_START_MUX, &[]).await?;
+        let stream = tokio::time::timeout(mux_timeout, async {
+            let mut s = self.dial_and_handshake(ctx, proxy).await?;
+            write_kip_message(&mut s, KIP_TYPE_START_MUX, &[]).await?;
+            Ok::<_, io::Error>(s)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sudoku mux handshake timeout"))??;
         let sess = MuxSession::new_client(stream);
         *guard = Some(sess.clone());
         Ok(sess)

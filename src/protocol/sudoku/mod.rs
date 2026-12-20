@@ -111,7 +111,12 @@ pub(crate) struct PreparedInbound {
 }
 
 impl PreparedInbound {
-    pub(crate) fn from_config(tag: &str, cfg: &SudokuInbound) -> Result<Self> {
+    pub(crate) fn from_config_with_lifecycle(
+        tag: &str,
+        cfg: &SudokuInbound,
+        shutdown: tokio_util::sync::CancellationToken,
+        children: Option<crate::forward::TaskTracker>,
+    ) -> Result<Self> {
         let seed = canonical_aead_seed(&cfg.key.0);
         let method = AeadMethod::parse(&cfg.aead_method)?;
         let tables = build_server_tables(
@@ -140,7 +145,7 @@ impl PreparedInbound {
         };
         let legacy_httpmask = !disable && mode == TunnelMode::Legacy;
         let tunnel_server = if !disable && mode.uses_http_tunnel() {
-            Some(Arc::new(TunnelServer::new(
+            Some(Arc::new(TunnelServer::new_with_lifecycle(
                 mode,
                 path_root,
                 seed,
@@ -148,6 +153,9 @@ impl PreparedInbound {
                 tables.clone(),
                 replay.clone(),
                 !cfg.fallbacks.is_empty(),
+                shutdown,
+                children,
+                httpmask::DEFAULT_MAX_SESSIONS,
             )))
         } else {
             None

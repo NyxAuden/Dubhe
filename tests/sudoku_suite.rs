@@ -369,6 +369,86 @@ async fn active_probe_fallback_replays_raw_http() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn kip_handshake_failure_replays_to_fallback() -> Result<()> {
+    // 1. 非 HTTP 随机/错密钥字节在禁用 HTTPMask 的 Sudoku 入站触发 KIP 失败 → 完整回放至诱饵站
+    let decoy_raw = TcpListener::bind("127.0.0.1:0").await?;
+    let decoy_raw_addr = decoy_raw.local_addr()?;
+    let raw_payload = b"\x00\x9f\xde\xad\xbe\xefRANDOM-PROBE-BYTES!".to_vec();
+    let expected_raw = raw_payload.clone();
+    let decoy_raw_task = tokio::spawn(async move {
+        let (mut sock, _) = decoy_raw.accept().await?;
+        let mut buf = vec![0u8; expected_raw.len()];
+        sock.read_exact(&mut buf).await?;
+        sock.write_all(b"RAW-FALLBACK-OK").await?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    });
+
+    let srv_raw = Running::start(sudoku_server_config(json!({
+        "type": "sudoku",
+        "tag": "sdk-raw-fb",
+        "listen": "127.0.0.1:0",
+        "key": PSK,
+        "httpmask": {"disable": true},
+        "fallbacks": [{"dest": decoy_raw_addr.to_string()}],
+    })))
+    .await;
+
+    let mut probe = TcpStream::connect(srv_raw.address).await?;
+    probe.write_all(&raw_payload).await?;
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(3), probe.read_to_end(&mut resp)).await??;
+    assert_eq!(resp, b"RAW-FALLBACK-OK");
+    let received_raw = timeout(Duration::from_secs(3), decoy_raw_task).await???;
+    assert_eq!(received_raw, raw_payload);
+    srv_raw.shutdown().await;
+
+    // 2. 普通无 X-Sudoku-Tunnel 头部的 HTTP 请求在 stream 模式入站直接回放至诱饵站
+    let decoy_http = TcpListener::bind("127.0.0.1:0").await?;
+    let decoy_http_addr = decoy_http.local_addr()?;
+    let decoy_http_task = tokio::spawn(async move {
+        let (mut sock, _) = decoy_http.accept().await?;
+        let mut buf = [0u8; 1024];
+        let n = sock.read(&mut buf).await?;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nplain-http",
+        )
+        .await?;
+        Ok::<String, std::io::Error>(String::from_utf8_lossy(&buf[..n]).into_owned())
+    });
+
+    let srv_http = Running::start(sudoku_server_config(json!({
+        "type": "sudoku",
+        "tag": "sdk-stream-fb",
+        "listen": "127.0.0.1:0",
+        "key": PSK,
+        "httpmask": {"mode": "stream", "path_root": "cdn1"},
+        "fallbacks": [{"dest": decoy_http_addr.to_string()}],
+    })))
+    .await;
+
+    let mut http_probe = TcpStream::connect(srv_http.address).await?;
+    http_probe
+        .write_all(b"GET /index.html HTTP/1.1\r\nHost: decoy.example\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut http_resp = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        http_probe.read_to_end(&mut http_resp),
+    )
+    .await??;
+    assert!(
+        String::from_utf8_lossy(&http_resp).contains("plain-http"),
+        "got: {}",
+        String::from_utf8_lossy(&http_resp)
+    );
+    let got_req = timeout(Duration::from_secs(3), decoy_http_task).await???;
+    assert!(got_req.starts_with("GET /index.html HTTP/1.1\r\n"));
+    srv_http.shutdown().await;
+
+    Ok(())
+}
+
 async fn spawn_mihomo(
     yaml: &str,
     dir: &tempfile::TempDir,

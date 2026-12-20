@@ -316,9 +316,29 @@ const L: [u64; 4] = [
     0x1000_0000_0000_0000,
 ];
 
+/// 使用 volatile 写入 + 编译器屏障清零敏感内存，防止被优化消除。
+#[inline]
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: b 是有效可写引用，write_volatile 保证清零写入不被 DCE 移除。
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Edwards25519 标量（模 `L`），小端 4×u64。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Scalar([u64; 4]);
+
+impl Drop for Scalar {
+    fn drop(&mut self) {
+        for limb in &mut self.0 {
+            // SAFETY: limb 是有效可写引用，write_volatile 保证私钥标量在释放时被清零。
+            unsafe { std::ptr::write_volatile(limb, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl fmt::Debug for Scalar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -396,12 +416,12 @@ impl Scalar {
         Self(acc)
     }
 
-    pub(crate) fn add(self, other: Self) -> Self {
+    pub(crate) fn add(&self, other: &Self) -> Self {
         let (sum, ov) = limbs_add(&self.0, &other.0);
         Self(reduce_once(sum, ov))
     }
 
-    pub(crate) fn sub(self, other: Self) -> Self {
+    pub(crate) fn sub(&self, other: &Self) -> Self {
         let (diff, borrow) = limbs_sub(&self.0, &other.0);
         if borrow {
             Self(limbs_add(&diff, &L).0)
@@ -410,7 +430,7 @@ impl Scalar {
         }
     }
 
-    pub(crate) fn to_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for i in 0..4 {
             out[i * 8..(i + 1) * 8].copy_from_slice(&self.0[i].to_le_bytes());
@@ -418,10 +438,11 @@ impl Scalar {
         out
     }
 
-    fn bit(&self, idx: usize) -> bool {
+    #[inline]
+    fn bit_u64(&self, idx: usize) -> u64 {
         let limb = idx / 64;
         let bit = idx % 64;
-        (self.0[limb] >> bit) & 1 == 1
+        (self.0[limb] >> bit) & 1
     }
 }
 
@@ -487,14 +508,33 @@ impl ExtPoint {
         }
     }
 
+    #[inline]
+    fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        let mask = 0u64.wrapping_sub(choice & 1);
+        let select_fe = |x: Fe, y: Fe| -> Fe {
+            Fe([
+                (x.0[0] & !mask) | (y.0[0] & mask),
+                (x.0[1] & !mask) | (y.0[1] & mask),
+                (x.0[2] & !mask) | (y.0[2] & mask),
+                (x.0[3] & !mask) | (y.0[3] & mask),
+                (x.0[4] & !mask) | (y.0[4] & mask),
+            ])
+        };
+        Self {
+            x: select_fe(a.x, b.x),
+            y: select_fe(a.y, b.y),
+            z: select_fe(a.z, b.z),
+            t: select_fe(a.t, b.t),
+        }
+    }
+
     pub(crate) fn scalar_base_mult(s: &Scalar) -> Self {
         let base = Self::base_point();
         let mut acc = Self::IDENTITY;
         let mut cur = base;
         for i in 0..256 {
-            if s.bit(i) {
-                acc = acc.add(cur);
-            }
+            let added = acc.add(cur);
+            acc = Self::ct_select(acc, added, s.bit_u64(i));
             cur = cur.double();
         }
         acc
@@ -547,6 +587,7 @@ pub(crate) fn generate_master_key() -> anyhow::Result<KeyPair> {
     let mut seed = [0u8; 64];
     aws_rand::fill(&mut seed).map_err(|_| anyhow::anyhow!("系统随机源不可用"))?;
     let private = Scalar::from_bytes_mod_order_wide(&seed);
+    zeroize_bytes(&mut seed);
     let public = ExtPoint::scalar_base_mult(&private);
     Ok(KeyPair { private, public })
 }
@@ -555,38 +596,53 @@ pub(crate) fn split_private_key(master: &Scalar) -> anyhow::Result<String> {
     let mut seed = [0u8; 64];
     aws_rand::fill(&mut seed).map_err(|_| anyhow::anyhow!("系统随机源不可用"))?;
     let r = Scalar::from_bytes_mod_order_wide(&seed);
-    let k = master.sub(r);
+    zeroize_bytes(&mut seed);
+    let k = master.sub(&r);
     let mut full = [0u8; 64];
-    full[..32].copy_from_slice(&r.to_bytes());
-    full[32..].copy_from_slice(&k.to_bytes());
-    Ok(hex_encode(&full))
+    let mut r_bytes = r.to_bytes();
+    let mut k_bytes = k.to_bytes();
+    full[..32].copy_from_slice(&r_bytes);
+    full[32..].copy_from_slice(&k_bytes);
+    zeroize_bytes(&mut r_bytes);
+    zeroize_bytes(&mut k_bytes);
+    let encoded = hex_encode(&full);
+    zeroize_bytes(&mut full);
+    Ok(encoded)
 }
 
 pub(crate) fn recover_public_key(key_hex: &str) -> anyhow::Result<ExtPoint> {
-    let raw = hex_decode(key_hex).ok_or_else(|| anyhow::anyhow!("invalid hex"))?;
-    if raw.len() == 32 {
-        let bytes: [u8; 32] = raw
+    let mut raw = hex_decode(key_hex).ok_or_else(|| anyhow::anyhow!("invalid hex"))?;
+    let res = if raw.len() == 32 {
+        let mut bytes: [u8; 32] = raw
+            .as_slice()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid scalar length"))?;
-        let x = Scalar::from_canonical_bytes(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid scalar"))?;
+        let x = Scalar::from_canonical_bytes(&bytes);
+        zeroize_bytes(&mut bytes);
+        let x = x.ok_or_else(|| anyhow::anyhow!("invalid scalar"))?;
         Ok(ExtPoint::scalar_base_mult(&x))
     } else if raw.len() == 64 {
-        let r_bytes: [u8; 32] = raw[..32]
+        let mut r_bytes: [u8; 32] = raw[..32]
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid scalar r"))?;
-        let k_bytes: [u8; 32] = raw[32..]
+        let mut k_bytes: [u8; 32] = raw[32..]
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid scalar k"))?;
-        let r = Scalar::from_canonical_bytes(&r_bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid scalar r"))?;
-        let k = Scalar::from_canonical_bytes(&k_bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid scalar k"))?;
-        let sum = r.add(k);
+        let r_opt = Scalar::from_canonical_bytes(&r_bytes);
+        let k_opt = Scalar::from_canonical_bytes(&k_bytes);
+        zeroize_bytes(&mut r_bytes);
+        zeroize_bytes(&mut k_bytes);
+        let r = r_opt.ok_or_else(|| anyhow::anyhow!("invalid scalar r"))?;
+        let k = k_opt.ok_or_else(|| anyhow::anyhow!("invalid scalar k"))?;
+        let sum = r.add(&k);
         Ok(ExtPoint::scalar_base_mult(&sum))
     } else {
-        anyhow::bail!("invalid key length: must be 32 bytes (Master) or 64 bytes (Split)")
-    }
+        Err(anyhow::anyhow!(
+            "invalid key length: must be 32 bytes (Master) or 64 bytes (Split)"
+        ))
+    };
+    zeroize_bytes(&mut raw);
+    res
 }
 
 /// 规范化 AEAD seed：32B hex **先尝试点解压**再尝试标量恢复；64B hex 恢复公钥；非 hex 原样返回。
@@ -669,13 +725,16 @@ pub(crate) fn derive_session_directional_bases(
     shared: &[u8],
     nonce: &[u8; 16],
 ) -> ([u8; 32], [u8; 32]) {
-    let sum: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
+    let mut sum: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
     let mut ikm = Vec::with_capacity(shared.len() + nonce.len());
     ikm.extend_from_slice(shared);
     ikm.extend_from_slice(nonce);
-    let prk = hkdf_extract(&sum, &ikm);
+    let mut prk = hkdf_extract(&sum, &ikm);
+    zeroize_bytes(&mut sum);
+    zeroize_bytes(&mut ikm);
     let c2s = hkdf_expand_32(&prk, b"sudoku-session-c2s");
     let s2c = hkdf_expand_32(&prk, b"sudoku-session-s2c");
+    zeroize_bytes(&mut prk);
     (c2s, s2c)
 }
 

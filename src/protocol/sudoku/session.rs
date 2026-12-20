@@ -13,10 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::task::AtomicWaker;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Notify, mpsc},
+    task::{AbortHandle, JoinSet},
 };
+use tokio_util::sync::{CancellationToken, PollSender};
 
 use crate::{
     forward::Context,
@@ -43,6 +46,9 @@ const MUX_HEADER_SIZE: usize = 9;
 const MUX_MAX_FRAME_SIZE: usize = 256 * 1024;
 const MUX_MAX_DATA_PAYLOAD: usize = 128 * 1024;
 const MUX_MAX_QUEUED_PER_STREAM: usize = 4 * 1024 * 1024;
+const COALESCE_MAX_BYTES: usize = 64 * 1024;
+
+type MuxOutFrame = (u8, u32, Vec<u8>);
 
 /// 将 `Target` 编码为 SOCKS5 地址字节（IPv4-mapped IPv6 自动规范化为 IPv4）。
 pub(crate) fn encode_address(target: &Target) -> io::Result<Vec<u8>> {
@@ -158,8 +164,8 @@ pub(crate) fn decode_address(buf: &[u8]) -> io::Result<Target> {
     }
 }
 
-/// 编码 UoT 数据报：`[addr_len: u16 BE][payload_len: u16 BE][addr][payload]`。
-pub(crate) fn encode_uot_datagram(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+/// 将 UoT 数据报编码追加到复用缓冲：`[addr_len: u16 BE][payload_len: u16 BE][addr][payload]`。
+fn encode_uot_datagram_into(target: &Target, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     if payload.len() > u16::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -167,11 +173,18 @@ pub(crate) fn encode_uot_datagram(target: &Target, payload: &[u8]) -> io::Result
         ));
     }
     let addr = encode_address(target)?;
-    let mut out = Vec::with_capacity(UOT_HEADER_SIZE + addr.len() + payload.len());
+    out.reserve(UOT_HEADER_SIZE + addr.len() + payload.len());
     out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(&addr);
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// 编码 UoT 数据报：`[addr_len: u16 BE][payload_len: u16 BE][addr][payload]`。
+pub(crate) fn encode_uot_datagram(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(UOT_HEADER_SIZE + 32 + payload.len());
+    encode_uot_datagram_into(target, payload, &mut out)?;
     Ok(out)
 }
 
@@ -226,10 +239,30 @@ pub(crate) async fn read_uot_datagram<R: AsyncRead + Unpin>(
     Ok(Some((ip_target, payload)))
 }
 
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct UotEntry {
     tx: mpsc::Sender<Vec<u8>>,
     last_used: Arc<std::sync::Mutex<Instant>>,
-    task: tokio::task::JoinHandle<()>,
+    abort: AbortHandle,
+}
+
+impl UotEntry {
+    fn is_finished(&self) -> bool {
+        self.abort.is_finished()
+    }
+}
+
+impl Drop for UotEntry {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
 /// 服务端 UoT UDP 会话服务（有界 256 会话表、120s 空闲清理、经 `RoutedUdp::new_child` 走路由 UDP）。
@@ -238,6 +271,8 @@ pub(crate) async fn serve_uot<S>(
     ctx: Arc<Context>,
     inbound_tag: String,
     user: Option<String>,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -252,17 +287,28 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = mpsc::channel::<(Target, Vec<u8>)>(ctx.limits.udp_queue_packets);
 
-    let write_task = tokio::spawn(async move {
+    let write_task = tokio::spawn(ctx.children.track_future(async move {
+        let mut out_buf = Vec::with_capacity(4096);
         while let Some((target, payload)) = reply_rx.recv().await {
-            let Ok(frame) = encode_uot_datagram(&target, &payload) else {
+            out_buf.clear();
+            if encode_uot_datagram_into(&target, &payload, &mut out_buf).is_err() {
                 continue;
-            };
-            if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+            }
+            while out_buf.len() < COALESCE_MAX_BYTES {
+                match reply_rx.try_recv() {
+                    Ok((t2, p2)) => {
+                        let _ = encode_uot_datagram_into(&t2, &p2, &mut out_buf);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if writer.write_all(&out_buf).await.is_err() || writer.flush().await.is_err() {
                 break;
             }
         }
         let _ = writer.shutdown().await;
-    });
+    }));
+    let _write_guard = AbortOnDrop(write_task.abort_handle());
 
     let mut sessions: HashMap<Target, UotEntry> = HashMap::new();
     let max_payload = ctx.limits.max_udp_payload.min(u16::MAX as usize);
@@ -270,18 +316,15 @@ where
 
     loop {
         tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = force.cancelled() => break,
             _ = prune_tick.tick() => {
                 let now = Instant::now();
                 sessions.retain(|_, entry| {
                     let idle = now.duration_since(
                         *entry.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     );
-                    if entry.task.is_finished() || idle >= UOT_IDLE_TIMEOUT {
-                        entry.task.abort();
-                        false
-                    } else {
-                        true
-                    }
+                    !entry.is_finished() && idle < UOT_IDLE_TIMEOUT
                 });
             }
             res = read_uot_datagram(&mut reader, max_payload) => {
@@ -289,7 +332,7 @@ where
                     Ok(Some((target, payload))) => {
                         let _ = &user;
                         if let Some(entry) = sessions.get(&target)
-                            && !entry.task.is_finished()
+                            && !entry.is_finished()
                         {
                             *entry.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
                             let _ = entry.tx.try_send(payload);
@@ -301,12 +344,7 @@ where
                                 let idle = now.duration_since(
                                     *entry.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                                 );
-                                if entry.task.is_finished() || idle >= UOT_IDLE_TIMEOUT {
-                                    entry.task.abort();
-                                    false
-                                } else {
-                                    true
-                                }
+                                !entry.is_finished() && idle < UOT_IDLE_TIMEOUT
                             });
                             if sessions.len() >= UOT_MAX_SESSIONS {
                                 continue;
@@ -327,10 +365,13 @@ where
                         let last_used_task = last_used.clone();
                         let reply_tx = reply_tx.clone();
                         let target_clone = target.clone();
+                        let stats = ctx.stats.clone();
+                        let force_task = force.clone();
                         let _ = tx.try_send(payload);
-                        let task = tokio::spawn(async move {
+                        let task = tokio::spawn(ctx.children.track_future(async move {
                             loop {
                                 tokio::select! {
+                                    _ = force_task.cancelled() => break,
                                     pkt = rx.recv() => {
                                         let Some(data) = pkt else { break };
                                         if routed.send(&data).await.is_err() {
@@ -341,7 +382,9 @@ where
                                     rep = routed.recv() => {
                                         let Ok(dgram) = rep else { break };
                                         *last_used_task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                                        if reply_tx.send((target_clone.clone(), dgram.payload.to_vec())).await.is_err() {
+                                        let payload = dgram.payload.to_vec();
+                                        stats.downlink.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                        if reply_tx.send((target_clone.clone(), payload)).await.is_err() {
                                             break;
                                         }
                                     }
@@ -352,8 +395,15 @@ where
                                     }
                                 }
                             }
-                        });
-                        sessions.insert(target, UotEntry { tx, last_used, task });
+                        }));
+                        sessions.insert(
+                            target,
+                            UotEntry {
+                                tx,
+                                last_used,
+                                abort: task.abort_handle(),
+                            },
+                        );
                     }
                     Ok(None) => continue,
                     Err(_) => break,
@@ -362,11 +412,8 @@ where
         }
     }
 
-    for (_, entry) in sessions {
-        entry.task.abort();
-    }
+    sessions.clear();
     drop(reply_tx);
-    write_task.abort();
     Ok(())
 }
 
@@ -375,16 +422,27 @@ where
 // -----------------------------------------------------------------------------
 
 pub(crate) struct MuxSession {
-    write_tx: mpsc::Sender<(u8, u32, Vec<u8>)>,
+    write_tx: mpsc::Sender<MuxOutFrame>,
     streams: Arc<std::sync::Mutex<HashMap<u32, Arc<MuxStreamState>>>>,
     next_id: AtomicU32,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
+    cancel: CancellationToken,
+    reader_abort: AbortHandle,
+    writer_abort: AbortHandle,
+}
+
+impl Drop for MuxSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.reader_abort.abort();
+        self.writer_abort.abort();
+    }
 }
 
 struct MuxStreamState {
     buf: std::sync::Mutex<MuxQueue>,
-    notify: Notify,
+    read_waker: AtomicWaker,
 }
 
 #[derive(Default)]
@@ -401,70 +459,106 @@ impl MuxStreamState {
     fn new() -> Self {
         Self {
             buf: std::sync::Mutex::new(MuxQueue::default()),
-            notify: Notify::new(),
+            read_waker: AtomicWaker::new(),
         }
     }
 
     fn enqueue(&self, data: Vec<u8>) -> Result<(), ()> {
-        let mut q = self
-            .buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.local_closed || q.remote_closed || q.reset {
-            return Ok(());
-        }
-        if q.queued_bytes.saturating_add(data.len()) > MUX_MAX_QUEUED_PER_STREAM {
-            q.reset = true;
-            self.notify.notify_waiters();
-            return Err(());
-        }
-        q.queued_bytes += data.len();
-        q.chunks.push_back(data);
-        self.notify.notify_waiters();
-        Ok(())
+        let res = {
+            let mut q = self
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.local_closed || q.remote_closed || q.reset {
+                return Ok(());
+            }
+            if q.queued_bytes.saturating_add(data.len()) > MUX_MAX_QUEUED_PER_STREAM {
+                q.reset = true;
+                Err(())
+            } else {
+                q.queued_bytes += data.len();
+                q.chunks.push_back(data);
+                Ok(())
+            }
+        };
+        self.read_waker.wake();
+        res
     }
 
     fn mark_remote_closed(&self, reset: bool) {
-        let mut q = self
-            .buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reset {
-            q.reset = true;
+        {
+            let mut q = self
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reset {
+                q.reset = true;
+            }
+            q.remote_closed = true;
         }
-        q.remote_closed = true;
-        self.notify.notify_waiters();
+        self.read_waker.wake();
     }
 }
 
 pub(crate) struct MuxStream {
     id: u32,
     state: Arc<MuxStreamState>,
-    write_tx: mpsc::Sender<(u8, u32, Vec<u8>)>,
+    write_tx: PollSender<MuxOutFrame>,
+    close_tx: mpsc::Sender<MuxOutFrame>,
     streams: Arc<std::sync::Mutex<HashMap<u32, Arc<MuxStreamState>>>>,
-    write_buf: Vec<u8>,
-    write_pos: usize,
     local_write_closed: bool,
-    notify_fut: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 impl MuxStream {
     fn new(
         id: u32,
         state: Arc<MuxStreamState>,
-        write_tx: mpsc::Sender<(u8, u32, Vec<u8>)>,
+        write_tx: mpsc::Sender<MuxOutFrame>,
         streams: Arc<std::sync::Mutex<HashMap<u32, Arc<MuxStreamState>>>>,
     ) -> Self {
         Self {
             id,
             state,
-            write_tx,
+            write_tx: PollSender::new(write_tx.clone()),
+            close_tx: write_tx,
             streams,
-            write_buf: Vec::new(),
-            write_pos: 0,
             local_write_closed: false,
-            notify_fut: None,
         }
+    }
+
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn poll_drain_queue(&self, buf: &mut ReadBuf<'_>) -> Option<io::Result<()>> {
+        let mut q = self
+            .state
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(front) = q.chunks.front() {
+            let avail = &front[q.offset..];
+            let take = buf.remaining().min(avail.len());
+            buf.put_slice(&avail[..take]);
+            let front_len = front.len();
+            q.offset += take;
+            q.queued_bytes = q.queued_bytes.saturating_sub(take);
+            if q.offset >= front_len {
+                q.chunks.pop_front();
+                q.offset = 0;
+            }
+            return Some(Ok(()));
+        }
+        if q.reset {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "mux stream reset",
+            )));
+        }
+        if q.remote_closed || q.local_closed {
+            return Some(Ok(()));
+        }
+        None
     }
 }
 
@@ -478,60 +572,21 @@ impl AsyncRead for MuxStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        loop {
-            {
-                let mut q = this
-                    .state
-                    .buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(front) = q.chunks.front() {
-                    let avail = &front[q.offset..];
-                    let take = buf.remaining().min(avail.len());
-                    buf.put_slice(&avail[..take]);
-                    let front_len = front.len();
-                    q.offset += take;
-                    q.queued_bytes = q.queued_bytes.saturating_sub(take);
-                    if q.offset >= front_len {
-                        q.chunks.pop_front();
-                        q.offset = 0;
-                    }
-                    this.notify_fut = None;
-                    return Poll::Ready(Ok(()));
-                }
-                if q.reset {
-                    this.notify_fut = None;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "mux stream reset",
-                    )));
-                }
-                if q.remote_closed || q.local_closed {
-                    this.notify_fut = None;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            if this.notify_fut.is_none() {
-                let st = this.state.clone();
-                this.notify_fut = Some(Box::pin(async move {
-                    st.notify.notified().await;
-                }));
-            }
-            let fut = this.notify_fut.as_mut().expect("notify_fut set");
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.notify_fut = None;
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+        if let Some(res) = this.poll_drain_queue(buf) {
+            return Poll::Ready(res);
         }
+        this.state.read_waker.register(cx.waker());
+        if let Some(res) = this.poll_drain_queue(buf) {
+            return Poll::Ready(res);
+        }
+        Poll::Pending
     }
 }
 
 impl AsyncWrite for MuxStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
@@ -544,36 +599,45 @@ impl AsyncWrite for MuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk = &buf[..buf.len().min(MUX_MAX_DATA_PAYLOAD)];
-        match this
-            .write_tx
-            .try_send((MUX_FRAME_DATA, this.id, chunk.to_vec()))
-        {
-            Ok(()) => Poll::Ready(Ok(chunk.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // 队列满时异步退避重试：用 waker 唤醒
-                let _ = (&mut this.write_buf, &mut this.write_pos);
-                _cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+        if std::task::ready!(this.write_tx.poll_reserve(cx)).is_err() {
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mux session closed",
-            ))),
+            )));
         }
+        let chunk = &buf[..buf.len().min(MUX_MAX_DATA_PAYLOAD)];
+        if this
+            .write_tx
+            .send_item((MUX_FRAME_DATA, this.id, chunk.to_vec()))
+            .is_err()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux session closed",
+            )));
+        }
+        Poll::Ready(Ok(chunk.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.local_write_closed {
-            this.local_write_closed = true;
-            let _ = this
-                .write_tx
-                .try_send((MUX_FRAME_CLOSE, this.id, Vec::new()));
+            match this.write_tx.poll_reserve(cx) {
+                Poll::Ready(Ok(())) => {
+                    this.local_write_closed = true;
+                    let _ = this
+                        .write_tx
+                        .send_item((MUX_FRAME_CLOSE, this.id, Vec::new()));
+                }
+                Poll::Ready(Err(_)) => {
+                    this.local_write_closed = true;
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -588,9 +652,10 @@ impl Drop for MuxStream {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         q.local_closed = true;
         drop(q);
-        if !this_already_closed(self.local_write_closed) {
+        self.state.read_waker.wake();
+        if !self.local_write_closed {
             let _ = self
-                .write_tx
+                .close_tx
                 .try_send((MUX_FRAME_CLOSE, self.id, Vec::new()));
         }
         self.streams
@@ -600,12 +665,8 @@ impl Drop for MuxStream {
     }
 }
 
-fn this_already_closed(closed: bool) -> bool {
-    closed
-}
-
-async fn write_mux_frame<W: AsyncWrite + Unpin>(
-    w: &mut W,
+fn append_mux_frame(
+    buf: &mut Vec<u8>,
     frame_type: u8,
     stream_id: u32,
     payload: &[u8],
@@ -616,15 +677,14 @@ async fn write_mux_frame<W: AsyncWrite + Unpin>(
             "mux payload too large",
         ));
     }
-    let mut hdr = [0u8; MUX_HEADER_SIZE];
-    hdr[0] = frame_type;
-    hdr[1..5].copy_from_slice(&stream_id.to_be_bytes());
-    hdr[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    w.write_all(&hdr).await?;
+    buf.reserve(MUX_HEADER_SIZE + payload.len());
+    buf.push(frame_type);
+    buf.extend_from_slice(&stream_id.to_be_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     if !payload.is_empty() {
-        w.write_all(payload).await?;
+        buf.extend_from_slice(payload);
     }
-    w.flush().await
+    Ok(())
 }
 
 async fn read_mux_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, u32, Vec<u8>)> {
@@ -653,24 +713,34 @@ impl MuxSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (sess, _) = Self::spawn(stream, false);
+        let (sess, _) = Self::spawn(stream, false, CancellationToken::new(), None, 512);
         sess
     }
 
-    pub(crate) fn new_server<S>(stream: S) -> (Arc<Self>, MuxAcceptRx)
+    pub(crate) fn new_server_with_lifecycle<S>(
+        stream: S,
+        force: CancellationToken,
+        children: Option<crate::forward::TaskTracker>,
+    ) -> (Arc<Self>, MuxAcceptRx)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (sess, accept_rx) = Self::spawn(stream, true);
+        let (sess, accept_rx) = Self::spawn(stream, true, force, children, 512);
         (sess, accept_rx.expect("server mux has accept_rx"))
     }
 
-    fn spawn<S>(stream: S, is_server: bool) -> (Arc<Self>, Option<MuxAcceptRx>)
+    fn spawn<S>(
+        stream: S,
+        is_server: bool,
+        force: CancellationToken,
+        children: Option<crate::forward::TaskTracker>,
+        write_cap: usize,
+    ) -> (Arc<Self>, Option<MuxAcceptRx>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let (write_tx, mut write_rx) = mpsc::channel::<(u8, u32, Vec<u8>)>(512);
+        let (write_tx, mut write_rx) = mpsc::channel::<MuxOutFrame>(write_cap);
         let (accept_tx, accept_rx) = if is_server {
             let (tx, rx) = mpsc::channel::<(MuxStream, Vec<u8>)>(256);
             (Some(tx), Some(rx))
@@ -681,16 +751,37 @@ impl MuxSession {
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
+        let cancel = force.child_token();
 
         let closed_w = closed.clone();
         let notify_w = close_notify.clone();
         let streams_w = streams.clone();
-        tokio::spawn(async move {
-            while let Some((ft, sid, payload)) = write_rx.recv().await {
-                if write_mux_frame(&mut writer, ft, sid, &payload)
-                    .await
-                    .is_err()
-                {
+        let cancel_w = cancel.clone();
+        let writer_fut = async move {
+            let mut frame_buf = Vec::with_capacity(MUX_HEADER_SIZE + 1024);
+            loop {
+                let first = tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    msg = write_rx.recv() => match msg {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
+                frame_buf.clear();
+                if append_mux_frame(&mut frame_buf, first.0, first.1, &first.2).is_err() {
+                    break;
+                }
+                while frame_buf.len() < COALESCE_MAX_BYTES {
+                    match write_rx.try_recv() {
+                        Ok((ft2, sid2, payload2)) => {
+                            if append_mux_frame(&mut frame_buf, ft2, sid2, &payload2).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if writer.write_all(&frame_buf).await.is_err() || writer.flush().await.is_err() {
                     break;
                 }
             }
@@ -706,16 +797,25 @@ impl MuxSession {
                 st.mark_remote_closed(true);
             }
             notify_w.notify_waiters();
-        });
+        };
+        let writer_handle = match &children {
+            Some(tracker) => tokio::spawn(tracker.track_future(writer_fut)),
+            None => tokio::spawn(writer_fut),
+        };
 
         let streams_r = streams.clone();
         let write_tx_r = write_tx.clone();
         let closed_r = closed.clone();
         let notify_r = close_notify.clone();
-        tokio::spawn(async move {
+        let cancel_r = cancel.clone();
+        let reader_fut = async move {
             loop {
-                let Ok((ft, sid, payload)) = read_mux_frame(&mut reader).await else {
-                    break;
+                let (ft, sid, payload) = tokio::select! {
+                    _ = cancel_r.cancelled() => break,
+                    res = read_mux_frame(&mut reader) => match res {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    },
                 };
                 match ft {
                     MUX_FRAME_PING => {
@@ -840,7 +940,11 @@ impl MuxSession {
                 st.mark_remote_closed(true);
             }
             notify_r.notify_waiters();
-        });
+        };
+        let reader_handle = match &children {
+            Some(tracker) => tokio::spawn(tracker.track_future(reader_fut)),
+            None => tokio::spawn(reader_fut),
+        };
 
         let sess = Arc::new(Self {
             write_tx,
@@ -848,8 +952,24 @@ impl MuxSession {
             next_id: AtomicU32::new(1),
             closed,
             close_notify,
+            cancel,
+            reader_abort: reader_handle.abort_handle(),
+            writer_abort: writer_handle.abort_handle(),
         });
         (sess, accept_rx)
+    }
+
+    fn reset_stream(&self, stream_id: u32, reason: &[u8]) {
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
+        let _ = self
+            .write_tx
+            .try_send((MUX_FRAME_RESET, stream_id, reason.to_vec()));
+        let _ = self
+            .write_tx
+            .try_send((MUX_FRAME_CLOSE, stream_id, Vec::new()));
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -907,28 +1027,151 @@ pub(crate) async fn serve_mux<S>(
     ctx: Arc<Context>,
     inbound_tag: String,
     user: Option<String>,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (_sess, mut accept_rx) = MuxSession::new_server(stream);
-    while let Some((sub_stream, open_payload)) = accept_rx.recv().await {
-        let Ok(target) = decode_address(&open_payload) else {
-            continue;
-        };
-        let ctx = ctx.clone();
-        let tag = inbound_tag.clone();
-        let user = user.clone();
-        tokio::spawn(async move {
-            let result = ctx
-                .run_for_user(&tag, user.as_deref(), async {
-                    let upstream = ctx.connect(&tag, &target).await?;
-                    let counted = ctx.stats.count_user(&tag, user.as_deref(), sub_stream);
-                    crate::forward::relay(counted, upstream, ctx.stats.clone()).await
-                })
-                .await;
-            let _ = result;
-        });
+    let (sess, mut accept_rx) =
+        MuxSession::new_server_with_lifecycle(stream, force.clone(), Some(ctx.children.clone()));
+    let mut sub_tasks = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = force.cancelled() => {
+                sub_tasks.abort_all();
+                break;
+            }
+            _ = stop.cancelled() => {
+                break;
+            }
+            Some(_) = sub_tasks.join_next(), if !sub_tasks.is_empty() => {}
+            maybe = accept_rx.recv() => {
+                let Some((sub_stream, open_payload)) = maybe else {
+                    break;
+                };
+                let Ok(target) = decode_address(&open_payload) else {
+                    sess.reset_stream(sub_stream.id(), b"bad target");
+                    continue;
+                };
+                if !ctx.stats.admit_user(&inbound_tag, user.as_deref()) {
+                    sess.reset_stream(sub_stream.id(), b"user limit exceeded");
+                    continue;
+                }
+                let ctx_child = ctx.clone();
+                let tag = inbound_tag.clone();
+                let user = user.clone();
+                sub_tasks.spawn(ctx.children.track_future(async move {
+                    let result = ctx_child
+                        .run_for_user(&tag, user.as_deref(), async {
+                            let upstream = ctx_child.connect(&tag, &target).await?;
+                            let counted =
+                                ctx_child
+                                    .stats
+                                    .count_user(&tag, user.as_deref(), sub_stream);
+                            crate::forward::relay(counted, upstream, ctx_child.stats.clone()).await
+                        })
+                        .await;
+                    let _ = result;
+                }));
+            }
+        }
+    }
+
+    if !force.is_cancelled() && !sub_tasks.is_empty() {
+        tokio::select! {
+            _ = force.cancelled() => {
+                sub_tasks.abort_all();
+            }
+            _ = async {
+                while sub_tasks.join_next().await.is_some() {}
+            } => {}
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingWriter<W> {
+        inner: W,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl<W: AsyncRead + Unpin> AsyncRead for CountingWriter<W> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_stream_backpressure_uses_poll_sender_and_coalesces_writes() {
+        // 用极小的写通道（cap=2）测试背压，确认无自旋且单帧 header+payload 合并写出
+        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+        let client_writes = Arc::new(AtomicUsize::new(0));
+        let counted_c = CountingWriter {
+            inner: c_io,
+            writes: client_writes.clone(),
+        };
+        let (cli, _) = MuxSession::spawn(counted_c, false, CancellationToken::new(), None, 2);
+        let (_srv, accept_rx) = MuxSession::spawn(s_io, true, CancellationToken::new(), None, 16);
+        let mut accept_rx = accept_rx.expect("server mux has accept_rx");
+
+        let target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            port: 8080,
+        };
+        let mut s_cli = cli.open_stream(&target).await.unwrap();
+        let (mut s_srv, _) = accept_rx.recv().await.unwrap();
+
+        let frames = 20usize;
+        let payload = vec![0x5a; 1024];
+        let payload_w = payload.clone();
+        let writer = tokio::spawn(async move {
+            for _ in 0..frames {
+                s_cli.write_all(&payload_w).await.unwrap();
+            }
+            s_cli.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        s_srv.read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap();
+
+        assert_eq!(received.len(), frames * payload.len());
+        assert!(received.iter().all(|&b| b == 0x5a));
+        // 至少每次 write_all 包含完整 9B header + payload，不可能超过 OPEN + frames + CLOSE
+        let w = client_writes.load(Ordering::Relaxed);
+        assert!(
+            w <= frames + 2,
+            "expected coalesced single-buffer writes, got {w}"
+        );
+    }
 }

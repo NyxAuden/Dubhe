@@ -102,6 +102,8 @@ impl TcpHandler for SudokuTcpHandler {
             self.tls.clone(),
             conn.ctx,
             conn.handshake,
+            conn.stop,
+            conn.force,
         ))
     }
 }

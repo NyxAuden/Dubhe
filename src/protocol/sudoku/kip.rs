@@ -41,6 +41,7 @@ pub(crate) const KIP_FEAT_ALL: u32 =
 pub(crate) const KIP_HANDSHAKE_SKEW_SECS: i64 = 60;
 const REPLAY_TTL: Duration = Duration::from_secs(60);
 const REPLAY_MAX_ENTRIES_PER_USER: usize = 4096;
+const REPLAY_MAX_USERS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
 fn now_unix_secs() -> i64 {
@@ -199,6 +200,7 @@ impl ServerHello {
 struct NonceSet {
     entries: HashMap<[u8; 16], Instant>,
     last_prune: Instant,
+    last_seen: Instant,
 }
 
 impl NonceSet {
@@ -206,10 +208,18 @@ impl NonceSet {
         Self {
             entries: HashMap::new(),
             last_prune: now,
+            last_seen: now,
         }
     }
 
+    fn prune_and_is_empty(&mut self, now: Instant) -> bool {
+        self.entries.retain(|_, exp| now < *exp);
+        self.last_prune = now;
+        self.entries.is_empty()
+    }
+
     fn allow(&mut self, nonce: [u8; 16], now: Instant) -> bool {
+        self.last_seen = now;
         if now.duration_since(self.last_prune) > REPLAY_TTL / 2
             || self.entries.len() > REPLAY_MAX_ENTRIES_PER_USER
         {
@@ -233,10 +243,24 @@ impl NonceSet {
     }
 }
 
-/// 按 `user_hash` 隔离的重放保护缓存（±60s 窗口，60s TTL，每用户上限 4096）。
+struct ReplayMap {
+    users: HashMap<[u8; 8], NonceSet>,
+    last_prune: Instant,
+}
+
+impl Default for ReplayMap {
+    fn default() -> Self {
+        Self {
+            users: HashMap::new(),
+            last_prune: Instant::now(),
+        }
+    }
+}
+
+/// 按 `user_hash` 隔离的重放保护缓存（±60s 窗口，60s TTL，每用户上限 4096，最多 4096 用户）。
 #[derive(Clone, Default)]
 pub(crate) struct ReplayCache {
-    users: Arc<Mutex<HashMap<[u8; 8], NonceSet>>>,
+    inner: Arc<Mutex<ReplayMap>>,
 }
 
 impl ReplayCache {
@@ -247,10 +271,27 @@ impl ReplayCache {
     pub(crate) fn allow(&self, user_hash: [u8; 8], nonce: [u8; 16]) -> bool {
         let now = Instant::now();
         let mut guard = self
-            .users
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let set = guard.entry(user_hash).or_insert_with(|| NonceSet::new(now));
+        if now.duration_since(guard.last_prune) > REPLAY_TTL / 2 {
+            guard.users.retain(|_, set| !set.prune_and_is_empty(now));
+            guard.last_prune = now;
+        }
+        if !guard.users.contains_key(&user_hash) && guard.users.len() >= REPLAY_MAX_USERS {
+            guard.users.retain(|_, set| !set.prune_and_is_empty(now));
+            guard.last_prune = now;
+            if guard.users.len() >= REPLAY_MAX_USERS
+                && let Some((&oldest_key, _)) =
+                    guard.users.iter().min_by_key(|(_, set)| set.last_seen)
+            {
+                guard.users.remove(&oldest_key);
+            }
+        }
+        let set = guard
+            .users
+            .entry(user_hash)
+            .or_insert_with(|| NonceSet::new(now));
         set.allow(nonce, now)
     }
 }
@@ -508,9 +549,10 @@ pub(crate) struct ServerHandshakeOutput<S> {
     pub(crate) user_hash: [u8; 8],
 }
 
-pub(crate) enum ServerHandshakeError {
+pub(crate) enum ServerHandshakeError<S> {
     Failed {
         err: io::Error,
+        stream: S,
         recorded: Vec<u8>,
         overflow: bool,
     },
@@ -534,7 +576,7 @@ pub(crate) async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     tables: &[Arc<Table>],
     params: &HandshakeParams,
     replay: &ReplayCache,
-) -> Result<ServerHandshakeOutput<S>, ServerHandshakeError> {
+) -> Result<ServerHandshakeOutput<S>, ServerHandshakeError<S>> {
     let selected =
         match select_table_by_probe(&mut raw, &mut pre_read, tables, params.method, &params.seed)
             .await
@@ -548,6 +590,7 @@ pub(crate) async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 return Err(ServerHandshakeError::Failed {
                     err,
+                    stream: raw,
                     recorded,
                     overflow,
                 });
@@ -575,8 +618,10 @@ pub(crate) async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         if !overflow {
             combined.extend_from_slice(&rec);
         }
+        let stream = rc.into_inner().into_inner();
         ServerHandshakeError::Failed {
             err,
+            stream,
             recorded: combined,
             overflow,
         }
@@ -602,16 +647,16 @@ pub(crate) async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             io::Error::new(io::ErrorKind::PermissionDenied, "handshake time skew"),
         ));
     }
+    let resolved = match resolve_client_hello_table(&selected, tables, &ch) {
+        Ok(t) => t,
+        Err(e) => return Err(fail_with_record(rc, e)),
+    };
     if !replay.allow(ch.user_hash, ch.nonce) {
         return Err(fail_with_record(
             rc,
             io::Error::new(io::ErrorKind::PermissionDenied, "handshake replay"),
         ));
     }
-    let resolved = match resolve_client_hello_table(&selected, tables, &ch) {
-        Ok(t) => t,
-        Err(e) => return Err(fail_with_record(rc, e)),
-    };
     if !resolved.same_pointer(&selected) {
         rc.inner_mut().replace_downlink(&resolved);
     }
@@ -910,13 +955,13 @@ async fn process_early_for_table(
             "time skew/replay",
         ));
     }
+    let resolved = resolve_client_hello_table(table, tables, &ch)?;
     if !replay.allow(ch.user_hash, ch.nonce) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "replay detected",
         ));
     }
-    let resolved = resolve_client_hello_table(table, tables, &ch)?;
     let (srv_priv, srv_pub) = generate_x25519()?;
     let shared = x25519_agree(srv_priv, &ch.client_pub)?;
     let (sess_c2s, sess_s2c) = derive_session_directional_bases(&params.seed, &shared, &ch.nonce);
@@ -946,4 +991,83 @@ async fn process_early_for_table(
         session_c2s: sess_c2s,
         session_s2c: sess_s2c,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::sudoku::table::build_server_tables;
+
+    #[test]
+    fn replay_cache_bounds_outer_users_and_evicts_oldest() {
+        let cache = ReplayCache::new();
+        let nonce = [0xaa; 16];
+        for i in 0..REPLAY_MAX_USERS {
+            let user = (i as u64).to_be_bytes();
+            assert!(cache.allow(user, nonce));
+        }
+        // 触发淘汰最久未活跃的用户 0
+        let overflow_user = (REPLAY_MAX_USERS as u64).to_be_bytes();
+        assert!(cache.allow(overflow_user, nonce));
+
+        let len = cache.inner.lock().unwrap().users.len();
+        assert!(len <= REPLAY_MAX_USERS);
+        // 用户 0 已被淘汰，其 nonce 不再被拦截；最新用户仍被防重放拦截
+        assert!(!cache.allow(overflow_user, nonce));
+        assert!(cache.allow(0u64.to_be_bytes(), nonce));
+    }
+
+    #[tokio::test]
+    async fn early_multi_table_does_not_poison_replay_on_hint_mismatch() {
+        let seed = "multi-table-replay-seed";
+        let tables = build_server_tables(
+            seed,
+            "prefer_entropy",
+            None,
+            &["xpxvvpvv".to_owned(), "pxvxvpvv".to_owned()],
+        )
+        .unwrap();
+        assert!(tables.len() >= 2);
+        let params = HandshakeParams {
+            seed: seed.to_owned(),
+            method: AeadMethod::ChaCha20Poly1305,
+            padding_min: 0,
+            padding_max: 0,
+            pure_downlink: true,
+        };
+        let replay = ReplayCache::new();
+        let user_hash = [1, 2, 3, 4, 5, 6, 7, 8];
+        // 选择末尾自定义表（非首位），即使 table 0 探测失败也不得提前污染 replay cache
+        let target_table = tables.last().unwrap().clone();
+        let early = EarlyClientState::new(
+            params.clone(),
+            target_table.clone(),
+            Some(target_table.hint()),
+            user_hash,
+        )
+        .await
+        .unwrap();
+
+        let err = process_early_for_table(
+            &params,
+            &tables,
+            &tables[0],
+            &early.request_payload,
+            &replay,
+        )
+        .await;
+        assert!(err.is_err());
+
+        // 同一 payload 通过完整多表入口仍应成功（未被 table 0 误记为 replay）
+        let state = process_early_client_payload(&params, &tables, &early.request_payload, &replay)
+            .await
+            .unwrap();
+        assert_eq!(state.user_hash, user_hash);
+        // 第二次重放则应被拒绝
+        assert!(
+            process_early_client_payload(&params, &tables, &early.request_payload, &replay)
+                .await
+                .is_err()
+        );
+    }
 }

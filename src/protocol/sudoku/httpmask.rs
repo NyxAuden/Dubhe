@@ -23,6 +23,7 @@ use tokio::{
         BufReader, ReadBuf,
     },
     sync::{Mutex, Notify, watch},
+    task::AbortHandle,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -36,6 +37,7 @@ use tokio_tungstenite::{
         http::HeaderValue,
     },
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ed25519::hex_decode,
@@ -56,6 +58,10 @@ const TUNNEL_AUTH_BEARER_PREFIX: &str = "Bearer ";
 const TUNNEL_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_UPLOAD_BYTES: usize = 1 << 20;
+const MAX_AUTHORIZE_RESP_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_BYTES: usize = 1 << 20;
+pub(crate) const DEFAULT_MAX_SESSIONS: usize = 1024;
+const SPLIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PULL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(120);
 const AUTH_SKEW_SECS: i64 = 60;
@@ -626,8 +632,17 @@ pub(crate) struct TunnelServer {
     pass_through_on_reject: bool,
     pull_read_timeout: Duration,
     session_ttl: Duration,
+    max_sessions: usize,
     sessions: Arc<Mutex<HashMap<String, Arc<TunnelSession>>>>,
     reaper_started: std::sync::atomic::AtomicBool,
+    reaper_shutdown: CancellationToken,
+    children: Option<crate::forward::TaskTracker>,
+}
+
+impl Drop for TunnelServer {
+    fn drop(&mut self) {
+        self.reaper_shutdown.cancel();
+    }
 }
 
 struct TunnelSession {
@@ -855,6 +870,7 @@ fn status_text(code: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -1172,7 +1188,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ChunkedBodyStream<S> {
 }
 
 impl TunnelServer {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_lifecycle(
         mode: TunnelMode,
         path_root: String,
         seed: String,
@@ -1180,6 +1197,9 @@ impl TunnelServer {
         tables: Vec<Arc<Table>>,
         replay: ReplayCache,
         pass_through_on_reject: bool,
+        shutdown: CancellationToken,
+        children: Option<crate::forward::TaskTracker>,
+        max_sessions: usize,
     ) -> Self {
         let auth = TunnelAuth::new(&seed);
         Self {
@@ -1192,8 +1212,11 @@ impl TunnelServer {
             pass_through_on_reject,
             pull_read_timeout: DEFAULT_PULL_TIMEOUT,
             session_ttl: DEFAULT_SESSION_TTL,
+            max_sessions: max_sessions.max(1),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             reaper_started: std::sync::atomic::AtomicBool::new(false),
+            reaper_shutdown: shutdown.child_token(),
+            children,
         }
     }
 
@@ -1206,31 +1229,41 @@ impl TunnelServer {
         }
         let sessions = self.sessions.clone();
         let ttl = self.session_ttl;
-        tokio::spawn(async move {
+        let cancel = self.reaper_shutdown.clone();
+        let reaper = async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {
-                interval.tick().await;
-                let now = Instant::now();
-                let mut to_close = Vec::new();
-                {
-                    let mut guard = sessions.lock().await;
-                    let keys: Vec<String> = guard.keys().cloned().collect();
-                    for k in keys {
-                        let expired = guard.get(&k).is_some_and(|sess| {
-                            sess.meta.try_lock().is_ok_and(|meta| {
-                                !meta.active_pull && now.duration_since(meta.last_active) >= ttl
-                            })
-                        });
-                        if expired && let Some(removed) = guard.remove(&k) {
-                            to_close.push(removed);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let now = Instant::now();
+                        let mut to_close = Vec::new();
+                        {
+                            let mut guard = sessions.lock().await;
+                            guard.retain(|_, sess| {
+                                let expired = sess.meta.try_lock().is_ok_and(|meta| {
+                                    !meta.active_pull && now.duration_since(meta.last_active) >= ttl
+                                });
+                                if expired {
+                                    to_close.push(sess.clone());
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        for sess in to_close {
+                            Self::shutdown_session(sess).await;
                         }
                     }
                 }
-                for sess in to_close {
-                    Self::shutdown_session(sess).await;
-                }
             }
-        });
+        };
+        if let Some(children) = &self.children {
+            children.spawn(reaper);
+        } else {
+            tokio::spawn(reaper);
+        }
     }
 
     async fn shutdown_session(sess: Arc<TunnelSession>) {
@@ -1500,7 +1533,7 @@ impl TunnelServer {
                     let body = if chunked {
                         read_chunked_body_bounded(&mut br, MAX_UPLOAD_BYTES + 1).await
                     } else if let Some(cl) = req.content_length {
-                        if cl as usize > MAX_UPLOAD_BYTES {
+                        if cl > MAX_UPLOAD_BYTES as u64 {
                             let mut raw = br.into_inner().inner;
                             let _ = write_simple_http_response(&mut raw, 413, "too large").await;
                             let _ = raw.shutdown().await;
@@ -1585,12 +1618,49 @@ X-Accel-Buffering: no\r\n\r\n";
         }
     }
 
+    async fn ensure_session_capacity(&self) -> bool {
+        let mut expired = Vec::new();
+        let has_capacity = {
+            let mut guard = self.sessions.lock().await;
+            if guard.len() < self.max_sessions {
+                true
+            } else {
+                let now = Instant::now();
+                guard.retain(|_, s| {
+                    let is_expired = s.meta.try_lock().is_ok_and(|m| {
+                        m.closed
+                            || (!m.active_pull
+                                && now.duration_since(m.last_active) >= self.session_ttl)
+                    });
+                    if is_expired {
+                        expired.push(s.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                guard.len() < self.max_sessions
+            }
+        };
+        for s in expired {
+            Self::shutdown_session(s).await;
+        }
+        has_capacity
+    }
+
     async fn session_authorize<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         br: BufReader<PreBufferedStream<S>>,
         replay_prefix: Vec<u8>,
         early_payload: Option<Vec<u8>>,
     ) -> io::Result<HandleOutcome<S>> {
+        if !self.ensure_session_capacity().await {
+            let mut raw = br.into_inner().inner;
+            let _ = write_simple_http_response(&mut raw, 503, "service unavailable").await;
+            let _ = raw.shutdown().await;
+            return Ok(HandleOutcome::Done);
+        }
+
         let mut early_state = None;
         if let Some(payload) = early_payload
             && !payload.is_empty()
@@ -1638,6 +1708,13 @@ X-Accel-Buffering: no\r\n\r\n";
         });
         {
             let mut guard = self.sessions.lock().await;
+            if guard.len() >= self.max_sessions {
+                drop(guard);
+                let mut raw = br.into_inner().inner;
+                let _ = write_simple_http_response(&mut raw, 503, "service unavailable").await;
+                let _ = raw.shutdown().await;
+                return Ok(HandleOutcome::Done);
+            }
             guard.insert(token.clone(), sess);
         }
 
@@ -2193,6 +2270,49 @@ where
     Ok(Box::new(WsByteStream::new(ws)))
 }
 
+struct SplitTunnelStream {
+    inner: tokio::io::DuplexStream,
+    cancel: CancellationToken,
+    pull_abort: AbortHandle,
+    push_abort: AbortHandle,
+}
+
+impl Drop for SplitTunnelStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.pull_abort.abort();
+        self.push_abort.abort();
+    }
+}
+
+impl AsyncRead for SplitTunnelStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SplitTunnelStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 async fn dial_split_tunnel<F, Fut>(
     opts: ClientTunnelOptions,
     dial: Arc<F>,
@@ -2233,7 +2353,20 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
     conn.write_all(req.as_bytes()).await?;
     conn.flush().await?;
     let mut resp_bytes = Vec::new();
-    conn.read_to_end(&mut resp_bytes).await?;
+    timeout(SPLIT_IO_TIMEOUT, async {
+        (&mut conn)
+            .take((MAX_AUTHORIZE_RESP_BYTES + 1) as u64)
+            .read_to_end(&mut resp_bytes)
+            .await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "authorize response timeout"))??;
+    if resp_bytes.len() > MAX_AUTHORIZE_RESP_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authorize response too large",
+        ));
+    }
     let resp_str = String::from_utf8_lossy(&resp_bytes);
     let Some((hdr, body)) = resp_str.split_once("\r\n\r\n") else {
         return Err(io::Error::new(
@@ -2278,6 +2411,8 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
 
     let (client_io, pipe_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
     let (mut pipe_rx, mut pipe_tx) = tokio::io::split(pipe_io);
+    let cancel = CancellationToken::new();
+    let pull_cancel = cancel.clone();
     let pull_opts = opts.clone();
     let pull_dial = dial.clone();
     let pull_host = header_host.clone();
@@ -2285,11 +2420,20 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
     let pull_path = join_path_root(&opts.path_root, &format!("/stream?token={pull_token}"));
 
     // Pull task
-    tokio::spawn(async move {
+    let pull_handle = tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(10);
         'outer: loop {
-            let Ok(mut conn) = connect_raw_http(pull_dial.as_ref(), &pull_opts).await else {
+            if pull_cancel.is_cancelled() {
                 break;
+            }
+            let conn = tokio::select! {
+                _ = pull_cancel.cancelled() => break 'outer,
+                res = connect_raw_http(pull_dial.as_ref(), &pull_opts) => match res {
+                    Ok(c) => c,
+                    Err(_) => break 'outer,
+                },
             };
+            let mut conn = conn;
             let req = format!(
                 "GET {pull_path} HTTP/1.1\r\n\
 Host: {pull_host}\r\n\
@@ -2309,9 +2453,14 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
             let mut first_line = true;
             loop {
                 hdr_line.clear();
-                match read_bounded_line(&mut br, &mut hdr_line, MAX_HTTP_HEADER_BYTES).await {
-                    Ok(0) => break 'outer,
-                    Ok(_) => {
+                match timeout(
+                    SPLIT_IO_TIMEOUT,
+                    read_bounded_line(&mut br, &mut hdr_line, MAX_HTTP_HEADER_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(0)) => break 'outer,
+                    Ok(Ok(_)) => {
                         if first_line {
                             first_line = false;
                             let s = String::from_utf8_lossy(&hdr_line);
@@ -2322,18 +2471,23 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
                             break;
                         }
                     }
-                    Err(_) => break 'outer,
+                    _ => break 'outer,
                 }
             }
             if !status_ok {
                 break;
             }
             let mut saw_eof_trailer = false;
+            let mut got_data = false;
             loop {
                 hdr_line.clear();
-                match read_bounded_line(&mut br, &mut hdr_line, 256).await {
-                    Ok(0) => break,
-                    Ok(_) => {
+                let line_res = tokio::select! {
+                    _ = pull_cancel.cancelled() => break 'outer,
+                    res = timeout(SPLIT_IO_TIMEOUT, read_bounded_line(&mut br, &mut hdr_line, 256)) => res,
+                };
+                match line_res {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(_)) => {
                         let s = String::from_utf8_lossy(&hdr_line);
                         let sz = s.trim().split(';').next().unwrap_or("").trim();
                         let Ok(len) = usize::from_str_radix(sz, 16) else {
@@ -2342,9 +2496,14 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
                         if len == 0 {
                             loop {
                                 hdr_line.clear();
-                                match read_bounded_line(&mut br, &mut hdr_line, 4096).await {
-                                    Ok(0) => break,
-                                    Ok(_) => {
+                                match timeout(
+                                    SPLIT_IO_TIMEOUT,
+                                    read_bounded_line(&mut br, &mut hdr_line, 4096),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) => break,
+                                    Ok(Ok(_)) => {
                                         let t = String::from_utf8_lossy(&hdr_line);
                                         if t.to_ascii_lowercase().starts_with(
                                             &TUNNEL_STREAM_EOF_HEADER.to_ascii_lowercase(),
@@ -2355,17 +2514,24 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
                                             break;
                                         }
                                     }
-                                    Err(_) => break,
+                                    _ => break,
                                 }
                             }
                             break;
                         }
-                        let mut data = vec![0u8; len];
-                        if br.read_exact(&mut data).await.is_err() {
+                        if len > MAX_CHUNK_BYTES {
                             break 'outer;
                         }
-                        let mut crlf = [0u8; 2];
-                        if br.read_exact(&mut crlf).await.is_err() {
+                        let mut data = vec![0u8; len];
+                        let body_res = tokio::select! {
+                            _ = pull_cancel.cancelled() => break 'outer,
+                            res = timeout(SPLIT_IO_TIMEOUT, async {
+                                br.read_exact(&mut data).await?;
+                                let mut crlf = [0u8; 2];
+                                br.read_exact(&mut crlf).await
+                            }) => res,
+                        };
+                        if !matches!(body_res, Ok(Ok(_))) {
                             break 'outer;
                         }
                         let decoded = if poll {
@@ -2376,30 +2542,46 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
                         } else {
                             data
                         };
-                        if !decoded.is_empty()
-                            && (pipe_tx.write_all(&decoded).await.is_err()
-                                || pipe_tx.flush().await.is_err())
-                        {
-                            break 'outer;
+                        if !decoded.is_empty() {
+                            got_data = true;
+                            if pipe_tx.write_all(&decoded).await.is_err()
+                                || pipe_tx.flush().await.is_err()
+                            {
+                                break 'outer;
+                            }
                         }
                     }
-                    Err(_) => break 'outer,
+                    _ => break 'outer,
                 }
             }
             if saw_eof_trailer {
                 break;
+            }
+            if got_data {
+                backoff = Duration::from_millis(10);
+            } else {
+                tokio::select! {
+                    _ = pull_cancel.cancelled() => break 'outer,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_millis(250));
             }
         }
         let _ = pipe_tx.shutdown().await;
     });
 
     // Push task
+    let push_cancel = cancel.clone();
     let push_path_base = join_path_root(&opts.path_root, "/api/v1/upload");
-    tokio::spawn(async move {
+    let push_handle = tokio::spawn(async move {
         let mut seq = 1u64;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            match pipe_rx.read(&mut buf).await {
+            let read_res = tokio::select! {
+                _ = push_cancel.cancelled() => break,
+                res = pipe_rx.read(&mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => {
                     if let Ok(mut conn) = connect_raw_http(dial.as_ref(), &opts).await {
                         let req = format!(
@@ -2443,8 +2625,8 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
                         break;
                     }
                     let mut resp = [0u8; 512];
-                    match conn.read(&mut resp).await {
-                        Ok(m) if m > 0 => {
+                    match timeout(SPLIT_IO_TIMEOUT, conn.read(&mut resp)).await {
+                        Ok(Ok(m)) if m > 0 => {
                             let s = String::from_utf8_lossy(&resp[..m]);
                             if !s.starts_with("HTTP/1.1 200") && !s.starts_with("HTTP/1.0 200") {
                                 break;
@@ -2459,7 +2641,12 @@ X-Sudoku-Tunnel: {mode_str}\r\n\r\n",
         }
     });
 
-    Ok(Box::new(client_io))
+    Ok(Box::new(SplitTunnelStream {
+        inner: client_io,
+        cancel,
+        pull_abort: pull_handle.abort_handle(),
+        push_abort: push_handle.abort_handle(),
+    }))
 }
 
 #[cfg(test)]
@@ -2493,5 +2680,67 @@ mod tests {
         assert_eq!(join_path_root("cdn1", "/session"), "/cdn1/session");
         assert_eq!(strip_path_root("cdn1", "/cdn1/ws"), Some("/ws"));
         assert_eq!(strip_path_root("cdn1", "/other/ws"), None);
+    }
+
+    #[tokio::test]
+    async fn tunnel_server_enforces_max_sessions_503_and_stops_reaper_on_cancel() {
+        let shutdown = CancellationToken::new();
+        let tracker = crate::forward::TaskTracker::new();
+        let srv = TunnelServer::new_with_lifecycle(
+            TunnelMode::Stream,
+            String::new(),
+            "test-seed".to_owned(),
+            HandshakeParams {
+                seed: "test-seed".to_owned(),
+                method: super::super::record::AeadMethod::ChaCha20Poly1305,
+                padding_min: 0,
+                padding_max: 0,
+                pure_downlink: true,
+            },
+            Vec::new(),
+            ReplayCache::new(),
+            false,
+            shutdown.clone(),
+            Some(tracker.clone()),
+            1,
+        );
+
+        let req = b"GET /session HTTP/1.1\r\nHost: localhost\r\nX-Sudoku-Tunnel: stream\r\n\r\n";
+
+        // 第 1 个会话允许创建
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let h1 = tokio::spawn(async move {
+            c1.write_all(req).await.unwrap();
+            let mut out = Vec::new();
+            c1.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let outcome1 = srv.handle_conn(s1).await.unwrap();
+        assert!(matches!(outcome1, HandleOutcome::StartTunnel { .. }));
+        let resp1 = h1.await.unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "got: {resp1}");
+
+        // 第 2 个会话超出 max_sessions=1，应返回 503 Service Unavailable
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let h2 = tokio::spawn(async move {
+            c2.write_all(req).await.unwrap();
+            let mut out = Vec::new();
+            c2.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let outcome2 = srv.handle_conn(s2).await.unwrap();
+        assert!(matches!(outcome2, HandleOutcome::Done));
+        let resp2 = h2.await.unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "got: {resp2}"
+        );
+
+        // 取消 shutdown 后 reaper 任务应立即退出
+        tracker.close();
+        shutdown.cancel();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("reaper task did not exit on cancellation");
     }
 }

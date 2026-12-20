@@ -8,6 +8,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     admission::HandshakePermits,
@@ -34,6 +35,8 @@ pub(crate) async fn serve(
     tls: Option<crate::tls::ServerTls>,
     ctx: Arc<Context>,
     handshake: HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()> {
     let local = tcp.local_addr()?;
     let hs_timeout = prepared.handshake_timeout;
@@ -61,7 +64,9 @@ pub(crate) async fn serve(
                 recorded,
                 rejected,
             } => {
-                if rejected {
+                if rejected
+                    || (!prepared.fallbacks.is_empty() && looks_like_http_request_start(&recorded))
+                {
                     drop(handshake);
                     return replay_fallback(
                         stream,
@@ -75,7 +80,7 @@ pub(crate) async fn serve(
                     )
                     .await;
                 }
-                // 非 HTTP 隧道请求：若配置了 fallbacks 且看起来像普通 HTTP 请求，直接回放；否则尝试裸 KIP 握手
+                // 非 HTTP 隧道请求：尝试裸 KIP 握手（失败后若配置了 fallbacks 会通过归还的底层流完整回放）
                 let tunneled_timeout = hs_timeout.max(Duration::from_secs(15));
                 return finish_kip_and_dispatch(
                     Box::new(stream),
@@ -89,6 +94,8 @@ pub(crate) async fn serve(
                     prepared,
                     ctx,
                     handshake,
+                    stop,
+                    force,
                 )
                 .await;
             }
@@ -97,7 +104,7 @@ pub(crate) async fn serve(
                     let user_hash = early_state.user_hash;
                     let wrapped = early_state.wrap_stream(stream)?;
                     drop(handshake);
-                    return dispatch_session(wrapped, user_hash, prepared, ctx).await;
+                    return dispatch_session(wrapped, user_hash, prepared, ctx, stop, force).await;
                 }
                 let tunneled_timeout = hs_timeout.max(Duration::from_secs(15));
                 return finish_kip_and_dispatch(
@@ -112,6 +119,8 @@ pub(crate) async fn serve(
                     prepared,
                     ctx,
                     handshake,
+                    stop,
+                    force,
                 )
                 .await;
             }
@@ -150,7 +159,7 @@ pub(crate) async fn serve(
                     let raw = br2.into_inner().inner;
                     return finish_kip_and_dispatch(
                         raw, buffered, consumed, hs_timeout, peer, local, sni, alpn, prepared, ctx,
-                        handshake,
+                        handshake, stop, force,
                     )
                     .await;
                 }
@@ -190,6 +199,8 @@ pub(crate) async fn serve(
                 prepared,
                 ctx,
                 handshake,
+                stop,
+                force,
             )
             .await;
         }
@@ -207,6 +218,8 @@ pub(crate) async fn serve(
         prepared,
         ctx,
         handshake,
+        stop,
+        force,
     )
     .await
 }
@@ -224,6 +237,8 @@ async fn finish_kip_and_dispatch(
     prepared: Arc<PreparedInbound>,
     ctx: Arc<Context>,
     handshake: HandshakePermits,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()> {
     let res = timeout(
         hs_timeout,
@@ -242,14 +257,23 @@ async fn finish_kip_and_dispatch(
         Ok(Ok(out)) => out,
         Ok(Err(ServerHandshakeError::Failed {
             err,
+            stream,
             recorded,
             overflow,
         })) => {
             drop(handshake);
             if !overflow && !prepared.fallbacks.is_empty() {
-                // 此处底层 stream 已被 server_handshake 消费；无法再回放原连接，
-                // 返回拒绝错误（注意：当 HTTPMask reject / legacy header 失败时已完整回放！）
-                let _ = (recorded, peer, local, sni, alpn);
+                return replay_fallback(
+                    stream,
+                    recorded,
+                    &prepared,
+                    peer,
+                    local,
+                    &ctx,
+                    sni.as_deref(),
+                    alpn.as_deref(),
+                )
+                .await;
             }
             ctx.stats.reject();
             return Err(err);
@@ -268,7 +292,7 @@ async fn finish_kip_and_dispatch(
     };
 
     drop(handshake);
-    dispatch_session(out.stream, out.user_hash, prepared, ctx).await
+    dispatch_session(out.stream, out.user_hash, prepared, ctx, stop, force).await
 }
 
 fn match_user<'a>(users: &'a [PreparedUser], hash: &[u8; 8]) -> Option<&'a str> {
@@ -287,6 +311,8 @@ async fn dispatch_session<S>(
     user_hash: [u8; 8],
     prepared: Arc<PreparedInbound>,
     ctx: Arc<Context>,
+    stop: CancellationToken,
+    force: CancellationToken,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -336,13 +362,29 @@ where
         KIP_TYPE_START_UOT => {
             ctx.run_for_user(tag, user_name.as_deref(), async {
                 let counted = ctx.stats.count_user(tag, user_name.as_deref(), stream);
-                serve_uot(counted, ctx.clone(), tag.to_owned(), user_name.clone()).await
+                serve_uot(
+                    counted,
+                    ctx.clone(),
+                    tag.to_owned(),
+                    user_name.clone(),
+                    stop,
+                    force,
+                )
+                .await
             })
             .await
         }
         KIP_TYPE_START_MUX => {
             ctx.run_for_user(tag, user_name.as_deref(), async {
-                serve_mux(stream, ctx.clone(), tag.to_owned(), user_name.clone()).await
+                serve_mux(
+                    stream,
+                    ctx.clone(),
+                    tag.to_owned(),
+                    user_name.clone(),
+                    stop,
+                    force,
+                )
+                .await
             })
             .await
         }

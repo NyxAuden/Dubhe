@@ -16,6 +16,7 @@ const PROB_ONE: u64 = 1u64 << 32;
 const PACKED_PROTECTED_PREFIX_BYTES: usize = 14;
 const MAX_RECORDED_BYTES: usize = 64 * 1024;
 const MAX_ENCODED_WRITE_SIZE: usize = 32 * 1024;
+const MAX_PLAIN_WRITE_CHUNK: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WyRand {
@@ -121,32 +122,39 @@ impl PureEncoder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len() * 9 + 1);
+        self.encode_into(input, &mut out);
+        out
+    }
+
+    pub(crate) fn encode_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
         if input.is_empty() {
-            return out;
+            return;
         }
+        out.reserve(input.len() * 9 + 1);
         for &b in input {
             let draw = self.rng.next_u64();
             let hints = pick_puzzle(&self.table, b, draw);
             if self.threshold != 0 {
-                self.maybe_pad(&mut out);
-                self.maybe_pad(&mut out);
+                self.maybe_pad(out);
+                self.maybe_pad(out);
                 out.push(hints[0]);
-                self.maybe_pad(&mut out);
+                self.maybe_pad(out);
                 out.push(hints[1]);
-                self.maybe_pad(&mut out);
+                self.maybe_pad(out);
                 out.push(hints[2]);
-                self.maybe_pad(&mut out);
+                self.maybe_pad(out);
                 out.push(hints[3]);
             } else {
                 out.extend_from_slice(&hints);
             }
         }
         if self.threshold != 0 {
-            self.maybe_pad(&mut out);
+            self.maybe_pad(out);
         }
-        out
     }
 
     #[inline]
@@ -306,40 +314,47 @@ impl PackedCodec {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(&mut self, p: &[u8]) -> Vec<u8> {
-        if p.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::with_capacity((p.len() * 3 + 64).min(MAX_ENCODED_WRITE_SIZE));
+        self.encode_into(p, &mut out);
+        out
+    }
+
+    pub(crate) fn encode_into(&mut self, p: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        if p.is_empty() {
+            return;
+        }
+        out.reserve((p.len() * 3 + 64).min(MAX_ENCODED_WRITE_SIZE));
         let prefix_len = p.len().min(PACKED_PROTECTED_PREFIX_BYTES);
         let init_pads = 1 + self.rng.intn(2);
         for _ in 0..init_pads {
-            self.forced_pad(&mut out);
+            self.forced_pad(out);
         }
         let mut gap = 1 + self.rng.intn(2);
         let mut eff = 0usize;
         for &b in &p[..prefix_len] {
-            self.push_byte(&mut out, b);
+            self.push_byte(out, b);
             eff += 1;
             if eff >= gap {
-                self.forced_pad(&mut out);
+                self.forced_pad(out);
                 eff = 0;
                 gap = 1 + self.rng.intn(2);
             }
         }
         for &b in &p[prefix_len..] {
-            self.push_byte(&mut out, b);
+            self.push_byte(out, b);
         }
         if self.bit_count > 0 {
             let group = ((self.bit_buf << (6 - self.bit_count)) & 0x3f) as u8;
             self.bit_buf = 0;
             self.bit_count = 0;
-            self.maybe_pad(&mut out);
+            self.maybe_pad(out);
             out.push(self.table.layout.encode_group[group as usize]);
             out.push(self.pad_marker);
         }
-        self.maybe_pad(&mut out);
-        out
+        self.maybe_pad(out);
     }
 
     pub(crate) fn decode_into(&mut self, chunk: &[u8], out: &mut [u8]) -> (usize, usize) {
@@ -422,10 +437,10 @@ pub(crate) enum ObfsEncoder {
 }
 
 impl ObfsEncoder {
-    fn encode(&mut self, plain: &[u8]) -> Vec<u8> {
+    fn encode_into(&mut self, plain: &[u8], out: &mut Vec<u8>) {
         match self {
-            Self::Pure(e) => e.encode(plain),
-            Self::Packed(e) => e.encode(plain),
+            Self::Pure(e) => e.encode_into(plain, out),
+            Self::Packed(e) => e.encode_into(plain, out),
         }
     }
 }
@@ -678,10 +693,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsStream<S> {
             this.last_plain_len = 0;
             return Poll::Ready(Ok(done));
         }
-        let encoded = this.encoder.encode(buf);
-        this.write_buf = encoded;
+        let chunk = &buf[..buf.len().min(MAX_PLAIN_WRITE_CHUNK)];
+        this.encoder.encode_into(chunk, &mut this.write_buf);
         this.write_pos = 0;
-        this.last_plain_len = buf.len();
+        this.last_plain_len = chunk.len();
         match this.flush_write_buf(cx) {
             Poll::Ready(Ok(())) => {
                 let done = this.last_plain_len;

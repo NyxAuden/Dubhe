@@ -414,10 +414,15 @@ pub(super) async fn bind_tcp_inbound(
         #[cfg(feature = "sudoku")]
         (InboundSpec::Sudoku(sudoku_cfg), _) => Arc::new(SudokuTcpHandler {
             prepared: Arc::new(
-                crate::protocol::sudoku::PreparedInbound::from_config(&inbound.tag, sudoku_cfg)
-                    .map_err(|error| {
-                        anyhow::anyhow!("Sudoku 入站 {} 初始化失败: {error}", inbound.tag())
-                    })?,
+                crate::protocol::sudoku::PreparedInbound::from_config_with_lifecycle(
+                    &inbound.tag,
+                    sudoku_cfg,
+                    state.context.shutdown.clone(),
+                    Some(state.context.children.clone()),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("Sudoku 入站 {} 初始化失败: {error}", inbound.tag())
+                })?,
             ),
             tls,
         }),
