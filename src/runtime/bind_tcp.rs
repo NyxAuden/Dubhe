@@ -42,7 +42,11 @@ pub(super) async fn bind_tcp_inbound(
         UdpSocket,
     >,
 ) -> Result<()> {
-    let tls = if let Some(tls_cfg) = inbound.tls_server() {
+    #[cfg_attr(
+        not(any(feature = "naive", feature = "trusttunnel")),
+        allow(unused_variables)
+    )]
+    let (tls, tcp_ech) = if let Some(tls_cfg) = inbound.tls_server() {
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let alpn = match (&inbound.spec, &inbound.transport) {
@@ -64,16 +68,20 @@ pub(super) async fn bind_tcp_inbound(
             kernel_rx: tls_cfg.kernel_rx,
         };
         let ech = load_and_register_ech(state, tls_cfg, inbound.tag())?;
-        let server_tls =
-            tls::ServerTls::new_with_options(tls::load(certificate, private_key)?, alpn, ktls, ech);
+        let server_tls = tls::ServerTls::new_with_options(
+            tls::load(certificate, private_key)?,
+            alpn,
+            ktls,
+            ech.clone(),
+        );
         state.cert_reloads.push((
             certificate.to_path_buf(),
             private_key.to_path_buf(),
             server_tls.clone(),
         ));
-        Some(server_tls)
+        (Some(server_tls), ech)
     } else {
-        None
+        (None, None)
     };
     let paired_udp = matches!(inbound.spec, InboundSpec::Shadowsocks(_))
         || matches!(&inbound.spec, InboundSpec::Naive(naive) if naive.h3)
@@ -116,7 +124,7 @@ pub(super) async fn bind_tcp_inbound(
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = load_and_register_ech(state, tls_cfg, &inbound.tag)? {
+        if let Some(ech) = tcp_ech.clone() {
             Arc::make_mut(&mut loaded_h3).ech = Some(ech);
         }
         state
@@ -144,7 +152,7 @@ pub(super) async fn bind_tcp_inbound(
         let (certificate, private_key) =
             (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
         let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = load_and_register_ech(state, tls_cfg, &inbound.tag)? {
+        if let Some(ech) = tcp_ech.clone() {
             Arc::make_mut(&mut loaded_h3).ech = Some(ech);
         }
         state

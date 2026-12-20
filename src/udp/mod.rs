@@ -117,6 +117,8 @@ pub(crate) use entry::trojan_scoped;
 pub use entry::vless;
 #[cfg(feature = "vless")]
 pub(crate) use entry::vless_scoped;
+#[cfg(feature = "trusttunnel")]
+pub(crate) use routed::RoutedDatagram;
 #[cfg(any(
     feature = "snell",
     feature = "wireguard",
@@ -469,6 +471,9 @@ struct Association {
     /// 单目标短周期路由缓存（1 秒），附带生成时的 `Context` 指针，
     /// 避免高包率 UDP 逐包重跑全表选路，同时在上下文替换或 TTL 到期时立即失效。
     route_cache: HashMap<Target, (Selected, Instant, usize)>,
+    /// TrustTunnel `_udp2` 域名解析缓存（TTL 30s，上限 64 条），避免每包 DNS 解析。
+    #[cfg(feature = "trusttunnel")]
+    tt_dns_cache: HashMap<String, (IpAddr, Instant)>,
     last_expire: Instant,
     /// 流式 UDP 上行存在尚未冲刷的合批写入。
     dirty_uplink: bool,
@@ -522,6 +527,8 @@ impl Association {
             fixed: None,
             traffic: None,
             route_cache: HashMap::new(),
+            #[cfg(feature = "trusttunnel")]
+            tt_dns_cache: HashMap::new(),
             last_expire: Instant::now(),
             dirty_uplink: false,
         }
@@ -1143,6 +1150,8 @@ impl Association {
             Uplink::Tuic { sender, .. } => sender.send(target, payload).await?,
             #[cfg(feature = "trusttunnel")]
             Uplink::TrustTunnel(write) => {
+                const TT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+                const TT_DNS_CACHE_MAX: usize = 64;
                 let dst_addr = match &target.host {
                     Host::Ip(ip) => {
                         if !selected.allows_direct_ip(*ip) {
@@ -1153,20 +1162,49 @@ impl Association {
                         }
                         SocketAddr::new(*ip, target.port)
                     }
-                    Host::Domain(_) => if let Some(addresses) = selected.dial_addresses() {
-                        addresses.into_iter().next()
-                    } else {
-                        dns.resolve(target)
-                            .await?
-                            .into_iter()
-                            .find(|address| selected.allows_direct_ip(address.ip()))
+                    Host::Domain(domain) => {
+                        let now = Instant::now();
+                        let cached = self.tt_dns_cache.get(domain).and_then(|(ip, at)| {
+                            (now.duration_since(*at) < TT_DNS_CACHE_TTL
+                                && selected.allows_direct_ip(*ip))
+                            .then_some(*ip)
+                        });
+                        if let Some(ip) = cached {
+                            SocketAddr::new(ip, target.port)
+                        } else {
+                            let resolved = if let Some(addresses) = selected.dial_addresses() {
+                                addresses.into_iter().next()
+                            } else {
+                                dns.resolve(target)
+                                    .await?
+                                    .into_iter()
+                                    .find(|address| selected.allows_direct_ip(address.ip()))
+                            }
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::AddrNotAvailable,
+                                    "TrustTunnel _udp2 目标域名无可用 IP",
+                                )
+                            })?;
+                            if self.tt_dns_cache.len() >= TT_DNS_CACHE_MAX {
+                                self.tt_dns_cache.retain(|_, (_, at)| {
+                                    now.duration_since(*at) < TT_DNS_CACHE_TTL
+                                });
+                            }
+                            if self.tt_dns_cache.len() >= TT_DNS_CACHE_MAX
+                                && let Some(oldest) = self
+                                    .tt_dns_cache
+                                    .iter()
+                                    .min_by_key(|(_, (_, at))| *at)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                self.tt_dns_cache.remove(&oldest);
+                            }
+                            self.tt_dns_cache
+                                .insert(domain.clone(), (resolved.ip(), now));
+                            SocketAddr::new(resolved.ip(), target.port)
+                        }
                     }
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            "TrustTunnel _udp2 目标域名无可用 IP",
-                        )
-                    })?,
                 };
                 let src_addr = SocketAddr::new(
                     if dst_addr.is_ipv6() {
@@ -1177,10 +1215,7 @@ impl Association {
                     0,
                 );
                 let frame = crate::transport::trusttunnel::protocol::encode_client_udp_packet(
-                    src_addr,
-                    dst_addr,
-                    crate::transport::trusttunnel::protocol::DEFAULT_APP_NAME.as_bytes(),
-                    payload,
+                    src_addr, dst_addr, b"", payload,
                 )?;
                 write.write_all(&frame).await?;
                 if flush {

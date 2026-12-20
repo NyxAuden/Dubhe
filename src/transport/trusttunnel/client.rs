@@ -103,6 +103,16 @@ fn build_request(
         .header(http::header::PROXY_AUTHORIZATION, authorization)
         .body(())
         .map_err(io_err)?;
+    let head_len = (":method".len() + Method::CONNECT.as_str().len() + 32)
+        + (":authority".len() + authority.len() + 32)
+        + request
+            .headers()
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 32)
+            .sum::<usize>();
+    if head_len > MAX_HEAD {
+        return Err(invalid("TrustTunnel 请求头总长度超过上限"));
+    }
     Ok(request)
 }
 
@@ -286,15 +296,19 @@ async fn connect_h2(
         inner: wire,
         progress: progress.clone(),
     };
-    let (mut sender, driver) = h2::client::Builder::new()
-        .initial_window_size(STREAM_WINDOW)
-        .initial_connection_window_size(1024 * 1024)
-        .max_header_list_size(MAX_HEAD as u32)
-        .max_frame_size(MAX_BLOCK as u32)
-        .max_concurrent_streams(1)
-        .handshake::<_, H2Data>(io)
-        .await
-        .map_err(io_err)?;
+    let (mut sender, driver) = timeout(
+        wait,
+        h2::client::Builder::new()
+            .initial_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(1024 * 1024)
+            .max_header_list_size(MAX_HEAD as u32)
+            .max_frame_size(MAX_BLOCK as u32)
+            .max_concurrent_streams(1)
+            .handshake::<_, H2Data>(io),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel H2 握手超时"))?
+    .map_err(io_err)?;
     let driver_progress = progress.clone();
     spawn_io(&tracker, &shared, stop.clone(), async move {
         tokio::pin!(driver);
@@ -305,7 +319,10 @@ async fn connect_h2(
         .await
         .map_err(io_err)
     });
-    poll_fn(|cx| sender.poll_ready(cx)).await.map_err(io_err)?;
+    timeout(wait, poll_fn(|cx| sender.poll_ready(cx)))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel H2 就绪超时"))?
+        .map_err(io_err)?;
     let (response, send) = sender.send_request(request, false).map_err(io_err)?;
     let response = timeout(wait, response)
         .await
@@ -428,8 +445,15 @@ async fn connect_h3(
         connection.close(0u32.into(), b"trusttunnel driver stopped");
         endpoint.close(0u32.into(), b"trusttunnel driver stopped");
     });
-    let mut request_stream = sender.send_request(request).await.map_err(io_err)?;
-    let response = request_stream.recv_response().await.map_err(io_err)?;
+    let wait = Duration::from_millis(ctx.limits.dial_timeout_ms);
+    let mut request_stream = timeout(wait, sender.send_request(request))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel H3 请求发送超时"))?
+        .map_err(io_err)?;
+    let response = timeout(wait, request_stream.recv_response())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel H3 响应超时"))?
+        .map_err(io_err)?;
     check_status(response.status())?;
     let (send, recv) = request_stream.split();
     let (tx, rx) = mpsc::channel(WRITE_QUEUE);
@@ -437,7 +461,7 @@ async fn connect_h3(
         &ctx.children,
         &shared,
         ctx.outbound_stop.clone(),
-        h3_pump(send, rx, Duration::from_millis(ctx.limits.dial_timeout_ms)),
+        h3_pump(send, rx, wait),
     );
     let stream = Stream {
         reader: Reader::H3(Box::new(H3ClientReader {

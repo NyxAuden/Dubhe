@@ -94,6 +94,7 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut streams = JoinSet::new();
     let slots = Arc::new(Semaphore::new(ctx.limits.max_grpc_streams_per_connection));
     let mut draining = false;
+    let mut accept_closed = false;
     let mut shutdown_deadline = Instant::now();
 
     loop {
@@ -109,9 +110,19 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 connection.graceful_shutdown();
             }
             _ = tokio::time::sleep_until(shutdown_deadline), if draining => break,
+            _ = auth_rx.changed(), if handshake.is_some() => {
+                handshake.take();
+            }
             _ = tokio::time::sleep_until(authenticate_by), if handshake.is_some() => break,
-            accepted = connection.accept() => {
-                let Some(request) = accepted else { break };
+            accepted = connection.accept(), if !accept_closed => {
+                let Some(request) = accepted else {
+                    accept_closed = true;
+                    if !draining {
+                        draining = true;
+                        shutdown_deadline = Instant::now() + Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+                    }
+                    continue;
+                };
                 let (request, mut respond) = request.map_err(io::Error::other)?;
                 if draining {
                     respond.send_reset(h2::Reason::REFUSED_STREAM);
@@ -137,13 +148,10 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     handle_stream(request, respond, &config, &ctx, &auth, stop, force).await
                 }));
             }
-            result = streams.join_next(), if !streams.is_empty() => {
-                if result.is_some_and(|res| res.is_err()) {
-                    return Err(io::Error::other("TrustTunnel H2 流任务异常"));
+            Some(result) = streams.join_next(), if !streams.is_empty() => {
+                if let Err(error) = result {
+                    tracing::warn!(?error, "TrustTunnel H2 流任务异常");
                 }
-            }
-            _ = auth_rx.changed(), if handshake.is_some() => {
-                handshake.take();
             }
         }
     }
@@ -169,13 +177,14 @@ async fn handle_stream(
     }
 
     let tag = config.tag.as_str();
-    let users_arc = ctx.auth.snapshot().trusttunnel(tag).cloned();
-    let users = users_arc
-        .as_deref()
-        .map(Vec::as_slice)
-        .unwrap_or(tt.users.as_slice());
+    let users_arc = ctx
+        .auth
+        .snapshot()
+        .trusttunnel(tag)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(crate::forward::auth::prepare_basic_users(&tt.users)));
 
-    let Some(user) = authenticate_request(&request, users) else {
+    let Some(user) = authenticate_request(&request, &users_arc) else {
         ctx.stats.reject();
         return respond
             .send_response(

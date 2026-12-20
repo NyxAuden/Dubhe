@@ -67,6 +67,26 @@ fn record_basic_users(
 #[cfg(feature = "anytls")]
 pub(crate) type AnyTlsUsers = Vec<([u8; 32], String)>;
 
+#[cfg(feature = "trusttunnel")]
+#[derive(Clone)]
+pub(crate) struct PreparedBasicUser {
+    pub(crate) name: String,
+    pub(crate) name_hash: [u8; 32],
+    pub(crate) pass_hash: [u8; 32],
+}
+
+#[cfg(feature = "trusttunnel")]
+pub(crate) fn prepare_basic_users(users: &[User]) -> Vec<PreparedBasicUser> {
+    users
+        .iter()
+        .map(|user| PreparedBasicUser {
+            name: user.name.clone(),
+            name_hash: Sha256::digest(user.name.as_bytes()).into(),
+            pass_hash: Sha256::digest(user.password.as_bytes()).into(),
+        })
+        .collect()
+}
+
 /// 所有入站当前生效的预计算用户认证表与凭据指纹快照。
 #[derive(Default)]
 pub(crate) struct InboundAuthRegistry {
@@ -93,7 +113,7 @@ pub(crate) struct InboundAuthRegistry {
     #[cfg(feature = "naive")]
     naive: HashMap<String, Arc<Vec<User>>>,
     #[cfg(feature = "trusttunnel")]
-    trusttunnel: HashMap<String, Arc<Vec<User>>>,
+    trusttunnel: HashMap<String, Arc<Vec<PreparedBasicUser>>>,
     #[cfg(feature = "sudoku")]
     sudoku: HashMap<String, Arc<Vec<sudoku::PreparedUser>>>,
     #[cfg(feature = "shadowtls")]
@@ -299,7 +319,7 @@ impl InboundAuthRegistry {
                 InboundSpec::TrustTunnel(tt) => {
                     registry
                         .trusttunnel
-                        .insert(tag.to_owned(), Arc::new(tt.users.clone()));
+                        .insert(tag.to_owned(), Arc::new(prepare_basic_users(&tt.users)));
                     record_basic_users(&mut registry.fingerprints, tag, b"trusttunnel", &tt.users);
                 }
                 #[cfg(feature = "sudoku")]
@@ -383,7 +403,7 @@ impl InboundAuthRegistry {
     }
 
     #[cfg(feature = "trusttunnel")]
-    pub(crate) fn trusttunnel(&self, tag: &str) -> Option<&Arc<Vec<User>>> {
+    pub(crate) fn trusttunnel(&self, tag: &str) -> Option<&Arc<Vec<PreparedBasicUser>>> {
         self.trusttunnel.get(tag)
     }
 

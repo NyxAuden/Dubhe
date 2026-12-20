@@ -259,22 +259,25 @@ async fn serve_connection(
             }
         }
     }
-    if timeout(
-        Duration::from_millis(ctx.limits.shutdown_timeout_ms),
-        async { while tasks.join_next().await.is_some() {} },
-    )
-    .await
-    .is_err()
-    {
+    if force.is_cancelled() {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        writers.close();
+    } else {
+        let shutdown_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+        if tokio::time::timeout_at(shutdown_deadline, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        writers.close();
+        let _ = tokio::time::timeout_at(shutdown_deadline, writers.wait()).await;
     }
-    writers.close();
-    let _ = timeout(
-        Duration::from_millis(ctx.limits.shutdown_timeout_ms),
-        writers.wait(),
-    )
-    .await;
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
@@ -312,15 +315,22 @@ async fn handle_stream(
     if request.method() != Method::CONNECT {
         return reject(&mut stream, StatusCode::METHOD_NOT_ALLOWED, &ctx).await;
     }
+    if request.extensions().get::<h3::ext::Protocol>().is_some()
+        || request.uri().scheme().is_some()
+        || !request.uri().path().is_empty()
+    {
+        return reject(&mut stream, StatusCode::BAD_REQUEST, &ctx).await;
+    }
 
     let tag = config.tag.as_str();
-    let users_arc = ctx.auth.snapshot().trusttunnel(tag).cloned();
-    let users = users_arc
-        .as_deref()
-        .map(Vec::as_slice)
-        .unwrap_or(tt.users.as_slice());
+    let users_arc = ctx
+        .auth
+        .snapshot()
+        .trusttunnel(tag)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(crate::forward::auth::prepare_basic_users(&tt.users)));
 
-    let Some(user) = authenticate_request(&request, users) else {
+    let Some(user) = authenticate_request(&request, &users_arc) else {
         return reject(&mut stream, StatusCode::PROXY_AUTHENTICATION_REQUIRED, &ctx).await;
     };
     handshake_slot

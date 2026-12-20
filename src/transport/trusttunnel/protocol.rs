@@ -6,11 +6,14 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(test)]
+use crate::config::User;
 use crate::{
-    config::User,
+    forward::auth::PreparedBasicUser,
     session::{Host, Target},
 };
 
@@ -28,8 +31,6 @@ pub(crate) const MAX_CLIENT_UDP_FRAME_LEN: usize =
     CLIENT_UDP_HEADER_MIN + MAX_UDP_APP_NAME_LEN + MAX_UDP_PAYLOAD_LEN;
 pub(crate) const MAX_SERVER_UDP_FRAME_LEN: usize = SERVER_UDP_HEADER_LEN + MAX_UDP_PAYLOAD_LEN;
 
-pub(crate) const DEFAULT_APP_NAME: &str = "dubhe";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnectRoute {
     Check,
@@ -38,20 +39,33 @@ pub(crate) enum ConnectRoute {
     Tcp(Target),
 }
 
-/// 从 HTTP 请求中提取 CONNECT authority（优先 `:authority`，回退 `Host` 头）。
+/// 从 HTTP 请求中提取 CONNECT authority（`:authority` 与 `Host` 同时存在且不一致时拒绝）。
 pub(crate) fn extract_authority<B>(request: &http::Request<B>) -> Option<String> {
-    request
+    let uri_authority = request
         .uri()
         .authority()
-        .map(|value| value.as_str().to_owned())
-        .or_else(|| {
-            request
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        })
-        .filter(|value| !value.is_empty())
+        .map(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+    let mut host_headers = request.headers().get_all(http::header::HOST).iter();
+    let host_header = match host_headers.next() {
+        Some(value) => {
+            if host_headers.next().is_some() {
+                return None;
+            }
+            let text = value.to_str().ok()?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(text)
+        }
+        None => None,
+    };
+    match (uri_authority, host_header) {
+        (Some(auth), Some(host)) => auth.eq_ignore_ascii_case(host).then(|| auth.to_owned()),
+        (Some(auth), None) => Some(auth.to_owned()),
+        (None, Some(host)) => Some(host.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// 解析 TrustTunnel CONNECT 目标（支持 `_check`、`_icmp`、`_udp2`、`host:port`）。
@@ -104,8 +118,11 @@ pub(crate) fn build_basic_auth(username: &str, password: &str) -> String {
     )
 }
 
-/// 校验 HTTP Basic 认证（忽略大小写匹配 `"Basic "` 前缀，SHA-256 + 常量时间比对）。
-pub(crate) fn authenticate_basic(auth_header: Option<&str>, users: &[User]) -> Option<String> {
+/// 校验 HTTP Basic 认证（使用预哈希表，仅对请求方凭据哈希 1 次，全表常量时间比对不提前退出）。
+pub(crate) fn authenticate_prepared(
+    auth_header: Option<&str>,
+    users: &[PreparedBasicUser],
+) -> Option<String> {
     let raw = auth_header?;
     if raw.len() < 6 || !raw.as_bytes()[..6].eq_ignore_ascii_case(b"basic ") {
         return None;
@@ -113,15 +130,11 @@ pub(crate) fn authenticate_basic(auth_header: Option<&str>, users: &[User]) -> O
     let decoded = STANDARD.decode(raw[6..].trim()).ok()?;
     let sep = decoded.iter().position(|b| *b == b':')?;
     let (username, password) = (&decoded[..sep], &decoded[sep + 1..]);
-    let name_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, username);
-    let pass_hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, password);
+    let name_hash: [u8; 32] = Sha256::digest(username).into();
+    let pass_hash: [u8; 32] = Sha256::digest(password).into();
     let mut matched = None;
     for user in users {
-        let u_name = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.name.as_bytes());
-        let u_pass =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, user.password.as_bytes());
-        let is_match =
-            name_hash.as_ref().ct_eq(u_name.as_ref()) & pass_hash.as_ref().ct_eq(u_pass.as_ref());
+        let is_match = name_hash.ct_eq(&user.name_hash) & pass_hash.ct_eq(&user.pass_hash);
         if bool::from(is_match) {
             matched = Some(user.name.clone());
         }
@@ -129,10 +142,17 @@ pub(crate) fn authenticate_basic(auth_header: Option<&str>, users: &[User]) -> O
     matched
 }
 
+/// 校验 HTTP Basic 认证（测试辅助，委托预哈希路径）。
+#[cfg(test)]
+pub(crate) fn authenticate_basic(auth_header: Option<&str>, users: &[User]) -> Option<String> {
+    let prepared = crate::forward::auth::prepare_basic_users(users);
+    authenticate_prepared(auth_header, &prepared)
+}
+
 /// 从 `Proxy-Authorization` 多头列表中提取唯一值并认证。
 pub(crate) fn authenticate_request<B>(
     request: &http::Request<B>,
-    users: &[User],
+    users: &[PreparedBasicUser],
 ) -> Option<String> {
     let mut headers = request
         .headers()
@@ -142,7 +162,7 @@ pub(crate) fn authenticate_request<B>(
     if headers.next().is_some() {
         return None;
     }
-    authenticate_basic(Some(value), users)
+    authenticate_prepared(Some(value), users)
 }
 
 /// 16 字节 IP 编码：IPv4 前 12 字节填 0，IPv6 原样 16 字节。
@@ -165,6 +185,7 @@ pub(crate) fn decode_16b_ip(bytes: [u8; 16]) -> IpAddr {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientUdpPacket {
     pub(crate) src: SocketAddr,
@@ -180,8 +201,66 @@ pub(crate) struct ServerUdpPacket {
     pub(crate) payload: Vec<u8>,
 }
 
+/// 从异步流读取一帧 Client → Server `_udp2` 数据包，使用栈缓冲丢弃 `app_name` 并复用调用方 `payload_buf`。
+/// 返回 `Ok(None)` 表示对端在帧边界正常 EOF。
+pub(crate) async fn read_client_udp_packet_skip_app<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_payload: usize,
+    payload_buf: &mut Vec<u8>,
+) -> io::Result<Option<(SocketAddr, SocketAddr)>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if !(CLIENT_UDP_HEADER_MIN..=MAX_CLIENT_UDP_FRAME_LEN).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TrustTunnel _udp2 客户端帧长度越界",
+        ));
+    }
+    let mut header = [0u8; CLIENT_UDP_HEADER_MIN];
+    reader.read_exact(&mut header).await?;
+    let mut src_ip = [0u8; 16];
+    src_ip.copy_from_slice(&header[0..16]);
+    let src_port = u16::from_be_bytes([header[16], header[17]]);
+    let mut dst_ip = [0u8; 16];
+    dst_ip.copy_from_slice(&header[18..34]);
+    let dst_port = u16::from_be_bytes([header[34], header[35]]);
+    let app_name_len = header[36] as usize;
+    let payload_len = len
+        .checked_sub(CLIENT_UDP_HEADER_MIN + app_name_len)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TrustTunnel _udp2 客户端帧长度不足以容纳 app_name",
+            )
+        })?;
+    if payload_len > max_payload.min(MAX_UDP_PAYLOAD_LEN) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TrustTunnel _udp2 客户端 UDP 载荷超限",
+        ));
+    }
+    if app_name_len > 0 {
+        let mut skip = [0u8; 256];
+        reader.read_exact(&mut skip[..app_name_len]).await?;
+    }
+    payload_buf.resize(payload_len, 0);
+    if payload_len > 0 {
+        reader.read_exact(payload_buf).await?;
+    }
+    Ok(Some((
+        SocketAddr::new(decode_16b_ip(src_ip), src_port),
+        SocketAddr::new(decode_16b_ip(dst_ip), dst_port),
+    )))
+}
+
 /// 从异步流读取一帧 Client → Server `_udp2` 数据包。
 /// 返回 `Ok(None)` 表示对端在帧边界正常 EOF。
+#[cfg(test)]
 pub(crate) async fn read_client_udp_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_payload: usize,
@@ -270,12 +349,13 @@ pub(crate) fn encode_client_udp_packet(
     Ok(buf)
 }
 
-/// 编码 Server → Client `_udp2` 数据包（无 `app_name` 字段）。
-pub(crate) fn encode_server_udp_packet(
+/// 追加编码 Server → Client `_udp2` 数据包到调用方缓冲（无 `app_name` 字段）。
+pub(crate) fn encode_server_udp_packet_into(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
-) -> io::Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
     if payload.len() > MAX_UDP_PAYLOAD_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -283,26 +363,26 @@ pub(crate) fn encode_server_udp_packet(
         ));
     }
     let len = SERVER_UDP_HEADER_LEN + payload.len();
-    let mut buf = Vec::with_capacity(4 + len);
-    buf.extend_from_slice(&(len as u32).to_be_bytes());
-    buf.extend_from_slice(&encode_16b_ip(src.ip()));
-    buf.extend_from_slice(&src.port().to_be_bytes());
-    buf.extend_from_slice(&encode_16b_ip(dst.ip()));
-    buf.extend_from_slice(&dst.port().to_be_bytes());
-    buf.extend_from_slice(payload);
-    Ok(buf)
+    out.reserve(4 + len);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.extend_from_slice(&encode_16b_ip(src.ip()));
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(&encode_16b_ip(dst.ip()));
+    out.extend_from_slice(&dst.port().to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
 }
 
-/// 写入并冲刷 Server → Client `_udp2` 数据包。
-pub(crate) async fn write_server_udp_packet<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+/// 编码 Server → Client `_udp2` 数据包（无 `app_name` 字段）。
+#[cfg(test)]
+pub(crate) fn encode_server_udp_packet(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
-) -> io::Result<()> {
-    let frame = encode_server_udp_packet(src, dst, payload)?;
-    writer.write_all(&frame).await?;
-    writer.flush().await
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(4 + SERVER_UDP_HEADER_LEN + payload.len());
+    encode_server_udp_packet_into(src, dst, payload, &mut buf)?;
+    Ok(buf)
 }
 
 /// 从异步流读取一帧 Server → Client `_udp2` 数据包。
@@ -493,5 +573,100 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn extract_authority_rejects_mismatched_host_and_allows_case_insensitive_match() {
+        let req_match = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("Example.COM:443")
+            .header(http::header::HOST, "example.com:443")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            extract_authority(&req_match).as_deref(),
+            Some("Example.COM:443")
+        );
+
+        let req_conflict = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("127.0.0.1:443")
+            .header(http::header::HOST, "evil.example:443")
+            .body(())
+            .unwrap();
+        assert_eq!(extract_authority(&req_conflict), None);
+
+        let req_host_only = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("/")
+            .header(http::header::HOST, "example.org:8443")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            extract_authority(&req_host_only).as_deref(),
+            Some("example.org:8443")
+        );
+
+        let req_auth_only = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("_udp2")
+            .body(())
+            .unwrap();
+        assert_eq!(extract_authority(&req_auth_only).as_deref(), Some("_udp2"));
+
+        let req_multi_host = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::HOST, "example.com:443")
+            .header(http::header::HOST, "example.com:443")
+            .body(())
+            .unwrap();
+        assert_eq!(extract_authority(&req_multi_host), None);
+    }
+
+    #[test]
+    fn authenticate_prepared_validates_credentials() {
+        let users = crate::forward::auth::prepare_basic_users(&[
+            User {
+                name: "alice".into(),
+                password: "correct-horse".into(),
+            },
+            User {
+                name: "bob".into(),
+                password: "battery-staple".into(),
+            },
+        ]);
+        let ok_hdr = build_basic_auth("bob", "battery-staple");
+        assert_eq!(
+            authenticate_prepared(Some(&ok_hdr), &users).as_deref(),
+            Some("bob")
+        );
+        let bad_hdr = build_basic_auth("bob", "wrong");
+        assert_eq!(authenticate_prepared(Some(&bad_hdr), &users), None);
+        assert_eq!(authenticate_prepared(None, &users), None);
+    }
+
+    #[tokio::test]
+    async fn skip_app_and_encode_into_match_existing_codec() {
+        let src: SocketAddr = "10.0.0.2:12345".parse().unwrap();
+        let dst: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let long_app = vec![b'a'; 255];
+        let encoded = encode_client_udp_packet(src, dst, &long_app, b"payload-data").unwrap();
+        let mut slice = encoded.as_slice();
+        let mut reuse = vec![0xEE; 64];
+        let (dec_src, dec_dst) = read_client_udp_packet_skip_app(&mut slice, 65_535, &mut reuse)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_src, src);
+        assert_eq!(dec_dst, dst);
+        assert_eq!(reuse.as_slice(), b"payload-data");
+        assert!(slice.is_empty());
+
+        let mut out = b"prefix:".to_vec();
+        encode_server_udp_packet_into(dst, src, b"reply", &mut out).unwrap();
+        let expected = encode_server_udp_packet(dst, src, b"reply").unwrap();
+        assert_eq!(&out[..7], b"prefix:");
+        assert_eq!(&out[7..], expected.as_slice());
     }
 }

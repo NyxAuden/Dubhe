@@ -279,6 +279,27 @@ async fn h2_protocol_semantics_and_optimistic_write() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
 
+    // 4b. :authority 与 Host 不一致 -> 400 Bad Request
+    {
+        let tls = cert.connect_alpn(addr, &[b"h2"]).await;
+        let (mut client, conn) = h2::client::handshake(tls).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::CONNECT)
+            .uri("127.0.0.1:443")
+            .header(http::header::HOST, "evil.example:443")
+            .header(
+                "proxy-authorization",
+                format!("Basic {}", STANDARD.encode(format!("{USER}:{PASSWORD}"))),
+            )
+            .body(())?;
+        let (resp_fut, _) = client.send_request(req, true)?;
+        let resp = timeout(Duration::from_secs(3), resp_fut).await??;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     // 5. 乐观 0-RTT 写入：在 200 OK 之前发出的字节不能丢失
     let payload = b"optimistic-zero-rtt-payload";
     let (status, mut body, mut send) = send_raw_h2_request(
@@ -369,6 +390,82 @@ async fn dubhe_to_dubhe_h2_tcp_and_udp() -> Result<()> {
 #[tokio::test]
 async fn dubhe_to_dubhe_h3_tcp_and_udp() -> Result<()> {
     run_dubhe_to_dubhe_roundtrip(true).await
+}
+
+async fn run_high_freq_udp2_batch(quic: bool) -> Result<()> {
+    let cert = Certificate::new();
+    let srv_cfg = tt_server_config(&cert, quic, json!([{"name": USER, "password": PASSWORD}]));
+    let server = Running::start(srv_cfg).await;
+    let cli_cfg = tt_client_config(&cert, server.address, quic);
+    let client = Running::start(cli_cfg).await;
+    let udp_echo = Echo::udp("127.0.0.1").await;
+
+    let (_ctrl, client_udp, relay_addr) = socks5_udp_associate(client.address).await?;
+    let SocketAddr::V4(v4) = udp_echo.address else {
+        bail!("expected IPv4 echo addr");
+    };
+    const COUNT: usize = 200;
+    const WAVE: usize = 20;
+    let mut received = std::collections::HashSet::with_capacity(COUNT);
+    let mut buf = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    for wave_start in (0..COUNT).step_by(WAVE) {
+        let wave_end = (wave_start + WAVE).min(COUNT);
+        for i in wave_start..wave_end {
+            let payload = format!("batch-pkt-{i:04}");
+            let mut pkt = Vec::with_capacity(10 + payload.len());
+            pkt.extend_from_slice(&[0, 0, 0, 1]);
+            pkt.extend_from_slice(&v4.ip().octets());
+            pkt.extend_from_slice(&v4.port().to_be_bytes());
+            pkt.extend_from_slice(payload.as_bytes());
+            client_udp.send_to(&pkt, relay_addr).await?;
+        }
+        while received.len() < wave_end {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            ensure!(
+                !remain.is_zero(),
+                "only received {}/{COUNT} UDP packets",
+                received.len()
+            );
+            let (n, _) = match timeout(remain, client_udp.recv_from(&mut buf)).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => bail!("recv_from failed after {}/{COUNT}: {err}", received.len()),
+                Err(_) => bail!(
+                    "timeout after {}/{COUNT} UDP packets (server={:?}, client={:?})",
+                    received.len(),
+                    server.stats.snapshot(),
+                    client.stats.snapshot(),
+                ),
+            };
+            ensure!(n >= 10 && buf[3] == 1, "unexpected SOCKS5 UDP reply");
+            let text = String::from_utf8(buf[10..n].to_vec())?;
+            received.insert(text);
+        }
+    }
+    assert_eq!(received.len(), COUNT);
+    assert!(received.contains("batch-pkt-0000"));
+    assert!(received.contains("batch-pkt-0199"));
+    assert_eq!(
+        server.stats.snapshot().dropped,
+        0,
+        "server should not drop wave-paced 200-packet burst"
+    );
+
+    drop(_ctrl);
+    drop(client_udp);
+    client.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn high_freq_udp2_batch_h2() -> Result<()> {
+    run_high_freq_udp2_batch(false).await
+}
+
+#[tokio::test]
+async fn high_freq_udp2_batch_h3() -> Result<()> {
+    run_high_freq_udp2_batch(true).await
 }
 
 #[tokio::test]
@@ -546,7 +643,9 @@ rules:
 
     // TCP 回显
     let (mut stream, _) = socks(1, address(tcp_echo.address), socks_addr).await;
-    exchange(&mut stream, b"mihomo-trusttunnel-tcp-ok").await?;
+    if let Err(err) = exchange(&mut stream, b"mihomo-trusttunnel-tcp-ok").await {
+        bail!("TCP exchange failed: {err}\nmihomo log:\n{}", guard.log());
+    }
     drop(stream);
 
     // UDP 多目标回显（`_udp2`）
