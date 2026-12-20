@@ -335,7 +335,7 @@ pub(crate) fn resolve_client_hello_table(
             format!("unknown table hint: {hint}"),
         ));
     };
-    if !hinted.same_pointer(selected) && !(hinted.is_ascii() && selected.is_ascii()) {
+    if !hinted.same_pointer(selected) && (!hinted.is_ascii() || !selected.is_ascii()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "table hint mismatches probed uplink table",

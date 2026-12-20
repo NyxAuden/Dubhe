@@ -110,10 +110,13 @@ impl Fe {
     }
 
     pub(crate) fn add(self, other: Self) -> Self {
-        let mut r = [0u64; 5];
-        for i in 0..5 {
-            r[i] = self.0[i] + other.0[i];
-        }
+        let r = [
+            self.0[0] + other.0[0],
+            self.0[1] + other.0[1],
+            self.0[2] + other.0[2],
+            self.0[3] + other.0[3],
+            self.0[4] + other.0[4],
+        ];
         reduce(r)
     }
 

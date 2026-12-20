@@ -421,8 +421,7 @@ fn build_single_table(key: &str, mode: &str, custom_pattern: &str) -> Result<Sin
         hint_sets,
     };
 
-    for byte_val in 0..256usize {
-        let target_grid = &shuffled[byte_val];
+    for (byte_val, target_grid) in shuffled.iter().take(256).enumerate() {
         let mut entry = Vec::new();
         for pos in &combinations {
             let h0 = ((pos[0] as u8) << 2) | (target_grid[pos[0]] - 1);
