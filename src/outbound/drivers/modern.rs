@@ -302,6 +302,19 @@ pub(crate) struct TrustTunnelDriver {
     pub(crate) credentials: (Arc<str>, Arc<str>),
     pub(crate) quic: bool,
     pub(crate) health_check: bool,
+    pub(crate) pool: Arc<crate::transport::trusttunnel::client::TrustTunnelPool>,
+}
+
+#[cfg(feature = "trusttunnel")]
+impl TrustTunnelDriver {
+    #[allow(dead_code)]
+    pub(crate) async fn health_check(
+        &self,
+        ctx: &Context,
+        proxy: &ProxyOutbound,
+    ) -> io::Result<()> {
+        crate::transport::trusttunnel::client::health_check(ctx, proxy).await
+    }
 }
 
 #[cfg(feature = "trusttunnel")]
@@ -310,6 +323,7 @@ impl fmt::Debug for TrustTunnelDriver {
         f.debug_struct("TrustTunnelDriver")
             .field("quic", &self.quic)
             .field("health_check", &self.health_check)
+            .field("pooled", &true)
             .finish()
     }
 }
@@ -362,6 +376,10 @@ impl OutboundDriver for TrustTunnelDriver {
             )
             .await
         })
+    }
+
+    fn close_pools(&self) {
+        self.pool.close();
     }
 }
 

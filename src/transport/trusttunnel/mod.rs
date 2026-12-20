@@ -10,6 +10,5 @@
 pub(crate) mod client;
 pub(crate) mod h2;
 pub(crate) mod h3;
-mod h3_connect;
 pub(crate) mod protocol;
 mod udp;

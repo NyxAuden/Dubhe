@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 use futures_util::task::AtomicWaker;
 use h2::server::SendResponse;
 use h3::server::RequestStream;
-use h3_quinn::{BidiStream, RecvStream as H3RecvStream, SendStream as H3SendStream};
+use h3_quinn::{BidiStream, SendStream as H3SendStream};
 use http::{HeaderMap, Method, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;

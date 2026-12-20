@@ -8,9 +8,15 @@ pub(crate) mod anytls_padding;
 pub(crate) mod dokodemo;
 #[cfg(feature = "transport-http")]
 pub(crate) mod grpc;
-#[cfg(feature = "transport-http")]
+#[cfg(any(feature = "transport-http", feature = "naive", feature = "trusttunnel"))]
 pub(crate) mod h2_progress;
 pub(crate) mod h2_stream;
+#[cfg(any(
+    feature = "naive",
+    feature = "trusttunnel",
+    all(feature = "transport-http", feature = "quic")
+))]
+pub(crate) mod http_connect;
 #[cfg(feature = "transport-http")]
 pub(crate) mod httpupgrade;
 #[cfg(feature = "hysteria2")]

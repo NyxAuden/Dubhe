@@ -428,51 +428,8 @@ pub(super) async fn h3_cancelled(
     }
 }
 
-/// HTTP/3 请求体读取器；DATA 帧本身就是原始字节，无需 chunked 解码。
-pub(crate) struct H3Reader {
-    pub(super) recv: RequestStream<H3RecvStream, Bytes>,
-    pub(super) current: Bytes,
-    pub(super) offset: usize,
-}
-
-impl H3Reader {
-    pub(crate) fn new(recv: RequestStream<H3RecvStream, Bytes>) -> Self {
-        Self {
-            recv,
-            current: Bytes::new(),
-            offset: 0,
-        }
-    }
-}
-
-impl AsyncRead for H3Reader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        loop {
-            if self.offset < self.current.len() {
-                let take = buf.remaining().min(self.current.len() - self.offset);
-                buf.put_slice(&self.current[self.offset..self.offset + take]);
-                self.offset += take;
-                return Poll::Ready(Ok(()));
-            }
-            match std::task::ready!(self.recv.poll_recv_data(cx)) {
-                Ok(Some(mut next)) => {
-                    let size = next.remaining();
-                    self.current = next.copy_to_bytes(size);
-                    self.offset = 0;
-                }
-                Ok(None) => return Poll::Ready(Ok(())),
-                Err(error) => return Poll::Ready(Err(h3_error(error))),
-            }
-        }
-    }
-}
+/// HTTP/3 请求体读取器（复用 `http_connect::h3_io::H3Reader`）。
+pub(crate) use crate::transport::http_connect::h3_io::H3Reader;
 
 /// HTTP/3 下行写入器；实际发送由 `pump_h3` 在独立任务中完成。
 pub(super) struct H3Sender {

@@ -34,6 +34,27 @@ pub(super) fn load_and_register_ech(
     Ok(Some(ech))
 }
 
+#[cfg(any(feature = "naive", feature = "trusttunnel"))]
+fn prepare_h3_tls(
+    state: &mut BindState<'_>,
+    inbound: &Inbound,
+    tcp_ech: Option<&Arc<rustls::server::ech::ServerEchConfig>>,
+    label: &str,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let tls_cfg = inbound
+        .tls_server()
+        .ok_or_else(|| anyhow::anyhow!("入口 {} {label} H3 缺少 TLS 证书", inbound.tag))?;
+    let (certificate, private_key) = (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
+    let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
+    if let Some(ech) = tcp_ech.cloned() {
+        Arc::make_mut(&mut loaded_h3).ech = Some(ech);
+    }
+    state
+        .cert_slots
+        .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
+    Ok(loaded_h3)
+}
+
 pub(super) async fn bind_tcp_inbound(
     state: &mut BindState<'_>,
     #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] index: usize,
@@ -118,18 +139,7 @@ pub(super) async fn bind_tcp_inbound(
     if let InboundSpec::Naive(naive) = &inbound.spec
         && naive.h3
     {
-        let tls_cfg = inbound
-            .tls_server()
-            .ok_or_else(|| anyhow::anyhow!("入口 {} Naive H3 缺少 TLS 证书", inbound.tag))?;
-        let (certificate, private_key) =
-            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
-        let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = tcp_ech.clone() {
-            Arc::make_mut(&mut loaded_h3).ech = Some(ech);
-        }
-        state
-            .cert_slots
-            .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
+        let loaded_h3 = prepare_h3_tls(state, inbound, tcp_ech.as_ref(), "Naive")?;
         let udp = bound_udp
             .take()
             .ok_or_else(|| anyhow::anyhow!("Naive H3 UDP未联合准备"))?;
@@ -146,18 +156,7 @@ pub(super) async fn bind_tcp_inbound(
     if let InboundSpec::TrustTunnel(tt) = &inbound.spec
         && tt.h3
     {
-        let tls_cfg = inbound
-            .tls_server()
-            .ok_or_else(|| anyhow::anyhow!("入口 {} TrustTunnel H3 缺少 TLS 证书", inbound.tag))?;
-        let (certificate, private_key) =
-            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
-        let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
-        if let Some(ech) = tcp_ech.clone() {
-            Arc::make_mut(&mut loaded_h3).ech = Some(ech);
-        }
-        state
-            .cert_slots
-            .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
+        let loaded_h3 = prepare_h3_tls(state, inbound, tcp_ech.as_ref(), "TrustTunnel")?;
         let udp = bound_udp
             .take()
             .ok_or_else(|| anyhow::anyhow!("TrustTunnel H3 UDP 未联合准备"))?;

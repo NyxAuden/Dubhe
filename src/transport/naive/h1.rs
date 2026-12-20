@@ -1,6 +1,7 @@
 //! 显式sing-box H1模式：200头不填充，头后早字节仅回放一次到正式PaddedData。
 use super::*;
-use crate::transport::{naive_padding::PaddedStream, xhttp::PrefixReader};
+use crate::transport::naive_padding::PaddedStream;
+use dubhe_core::stream::PrefixReader;
 use std::{future::Future, pin::Pin};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 

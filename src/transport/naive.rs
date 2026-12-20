@@ -10,17 +10,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderValue, Response, StatusCode};
-use tokio::io::AsyncRead;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Inbound;
 use crate::forward::Context;
 use crate::protocol::http as proxy_http;
-use crate::transport::xhttp::{H2Reader, H2Writer, Tunnel};
+use crate::transport::h2_stream::{H2Reader, H2Writer, Tunnel};
+use crate::transport::http_connect::h2_server::{H2ServerOptions, serve_h2};
 
 mod h1;
 
@@ -47,15 +46,27 @@ pub(crate) async fn serve(
     let h1_padding = naive.h1_padding;
     match alpn.as_deref() {
         Some(b"h2") => {
+            let options = H2ServerOptions {
+                label: "Naive",
+                max_header_list_size: 8192,
+                initial_stream_window: None,
+                initial_conn_window: None,
+            };
+            let ctx_for_stream = ctx.clone();
             serve_h2(
                 accepted,
-                config,
                 &ctx,
                 deadline,
                 handshake,
                 global_streams,
                 stop,
                 force,
+                options,
+                move |request, respond, auth, _stop, _force| {
+                    let config = config.clone();
+                    let ctx = ctx_for_stream.clone();
+                    async move { handle_stream(request, respond, &config, &ctx, &auth).await }
+                },
             )
             .await
         }
@@ -86,91 +97,6 @@ pub(crate) async fn serve(
             "Naive ALPN不受支持",
         )),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_h2<S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
-    io: S,
-    config: Arc<Inbound>,
-    ctx: &Arc<Context>,
-    deadline: Instant,
-    handshake: crate::admission::HandshakePermits,
-    global_streams: Arc<Semaphore>,
-    stop: CancellationToken,
-    force: CancellationToken,
-) -> io::Result<()> {
-    let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(ctx.limits.max_grpc_streams_per_connection as u32);
-    builder.max_header_list_size(8192);
-    let mut connection = timeout_at(deadline, builder.handshake(io))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive h2握手超时"))?
-        .map_err(io::Error::other)?;
-    // 首次认证成功前的绝对期限：H2 握手完成但客户端不发 CONNECT 时，
-    // 不能只靠连接空闲超时，否则一条无凭据连接可长期占住握手名额。
-    // 任一子流认证成功即视为「已认证」，此后不再占用握手名额。
-    // 认证成功即通知 serve 循环归还握手许可；不等隧道结束。
-    let (auth_tx, mut auth_rx) = tokio::sync::watch::channel(false);
-    let authenticate_by = deadline;
-    let mut handshake = Some(handshake);
-    let mut streams = JoinSet::new();
-    let slots = Arc::new(Semaphore::new(ctx.limits.max_grpc_streams_per_connection));
-    let mut draining = false;
-    let mut shutdown_deadline = Instant::now();
-    loop {
-        if draining && streams.is_empty() {
-            break;
-        }
-
-        tokio::select! {
-            biased;
-            _ = force.cancelled() => break,
-            _ = stop.cancelled(), if !draining => {
-                draining = true;
-                shutdown_deadline = Instant::now() + Duration::from_millis(ctx.limits.shutdown_timeout_ms);
-                connection.graceful_shutdown();
-            }
-            _ = tokio::time::sleep_until(shutdown_deadline), if draining => break,
-            // 仍持有许可说明还没有任何子流认证成功；到点结束整条连接。
-            _ = tokio::time::sleep_until(authenticate_by), if handshake.is_some() => break,
-            accepted = connection.accept() => {
-                let Some(request) = accepted else { break };
-                let (request, mut respond) = request.map_err(io::Error::other)?;
-                if draining {
-                    respond.send_reset(h2::Reason::REFUSED_STREAM); continue;
-                }
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    ctx.stats.reject(); respond.send_reset(h2::Reason::REFUSED_STREAM); continue;
-                };
-                let Ok(global_slot) = global_streams.clone().try_acquire_owned() else {
-                    ctx.stats.reject(); respond.send_reset(h2::Reason::REFUSED_STREAM); continue;
-                };
-                // 每流只共享 Arc 快照：此前这里 `users.to_vec()` 深复制全部
-                // 账户（每个 User 两个 String），成本按「账户数 × 并发流数」
-                // 增长，且在认证前就复制。
-                let (config, ctx) = (config.clone(), ctx.clone());
-                let children = ctx.children.clone();
-                let auth = auth_tx.clone();
-                streams.spawn(children.track_future(async move {
-                    let _slot = slot;
-                    let _global = global_slot;
-                    handle_stream(request, respond, &config, &ctx, &auth).await
-                }));
-            }
-            result = streams.join_next(), if !streams.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) {
-                    return Err(io::Error::other("Naive 流任务异常"));
-                }
-            }
-            // 任一子流认证成功立刻归还许可，不等待该隧道结束。
-            _ = auth_rx.changed(), if handshake.is_some() => {
-                handshake.take();
-            }
-        }
-    }
-    streams.abort_all();
-    while streams.join_next().await.is_some() {}
-    Ok(())
 }
 
 async fn handle_stream(
@@ -294,9 +220,6 @@ async fn handle_stream(
         let tunnel = crate::transport::naive_padding::PaddedStream::new(tunnel, padding);
         // 按账户归因业务字节（此前 Naive H2 连用户名都没传下来）。
         let tunnel = ctx.stats.count_user(tag, user.as_deref(), tunnel);
-        // 曾按「多路复用短流应使用小块」在这里改成 8/8，但实测 8/32/64 KiB
-        // 三档在 16/32 并发隧道下的每流匿名内存差全在噪声内（109–124 KB），
-        // 没有可测收益，已回退。这里的每流成本不是 relay 缓冲决定的。
         crate::forward::relay(tunnel, upstream, ctx.stats.clone()).await
     })
     .await

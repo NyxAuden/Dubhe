@@ -552,6 +552,9 @@ pub(crate) fn build_proxy(
                     ),
                     quic: s.quic,
                     health_check: s.health_check,
+                    pool: Arc::new(
+                        crate::transport::trusttunnel::client::TrustTunnelPool::default(),
+                    ),
                 })
             }
             #[cfg(not(feature = "trusttunnel"))]

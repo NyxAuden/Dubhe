@@ -756,3 +756,118 @@ async fn mihomo_v1_19_35_h2_interop() -> Result<()> {
 async fn mihomo_v1_19_35_h3_interop() -> Result<()> {
     run_mihomo_interop(true).await
 }
+
+async fn run_pool_multiplex_test(quic: bool) -> Result<()> {
+    let cert = Certificate::new();
+    let mut srv_cfg = tt_server_config(&cert, quic, json!([{"name": USER, "password": PASSWORD}]));
+    // 默认 max_grpc_streams_per_connection=16；此处需同时承载 16 条 TCP 流 + 1 条 _udp2。
+    srv_cfg["limits"]["max_grpc_streams_per_connection"] = json!(64);
+    let server = Running::start(srv_cfg).await;
+    let tt_addr = server.address;
+
+    let cli_cfg = tt_client_config(&cert, tt_addr, quic);
+    let client = Running::start(cli_cfg).await;
+    let socks_addr = client.address;
+
+    let tcp_echo_a = Echo::tcp("127.0.0.1", false).await;
+    let tcp_echo_b = Echo::tcp("127.0.0.1", false).await;
+    let udp_echo_a = Echo::udp("127.0.0.1").await;
+    let udp_echo_b = Echo::udp("127.0.0.1").await;
+
+    // 16 条并发 TCP 流（交替访问两个不同目标端口）+ 1 条 `_udp2` 流同时保持活跃，
+    // 验证它们精确复用到同一条底层 H2/H3 连接且 `:authority` 互不串扰。
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(17));
+    let mut handles = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let target_addr = if i % 2 == 0 {
+            tcp_echo_a.address
+        } else {
+            tcp_echo_b.address
+        };
+        let barrier = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            let (mut stream, _) = socks(1, address(target_addr), socks_addr).await;
+            let payload = format!("mux-{quic}-stream-{i:02}-payload");
+            exchange(&mut stream, payload.as_bytes()).await?;
+            timeout(Duration::from_secs(10), barrier.wait()).await?;
+            let tail = format!("mux-{quic}-stream-{i:02}-tail");
+            exchange(&mut stream, tail.as_bytes()).await?;
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+
+    let (_ctrl, client_udp, relay_addr) = socks5_udp_associate(socks_addr).await?;
+    let r1 = socks5_udp_exchange(
+        &client_udp,
+        relay_addr,
+        udp_echo_a.address,
+        b"mux-udp-target-a",
+    )
+    .await?;
+    assert_eq!(r1, b"mux-udp-target-a");
+    let r2 = socks5_udp_exchange(
+        &client_udp,
+        relay_addr,
+        udp_echo_b.address,
+        b"mux-udp-target-b",
+    )
+    .await?;
+    assert_eq!(r2, b"mux-udp-target-b");
+
+    // 等待全部 16 条 TCP 流完成首轮回显并同时存活。
+    timeout(Duration::from_secs(10), barrier.wait()).await?;
+    let active_conns = server.stats.snapshot().connections;
+    assert_eq!(
+        active_conns, 1,
+        "16 条并发 TCP 流 + _udp2 应复用单条底层连接 (quic={quic}), 实际 connections={active_conns}"
+    );
+
+    for handle in handles {
+        timeout(Duration::from_secs(10), handle).await???;
+    }
+
+    drop(_ctrl);
+    drop(client_udp);
+    client.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusttunnel_h2_outbound_pool_multiplexes_concurrent_streams() -> Result<()> {
+    run_pool_multiplex_test(false).await?;
+
+    // 验证服务端关闭后，客户端池能自动摘除失效连接并重连恢复。
+    let cert = Certificate::new();
+    let mut srv_cfg = tt_server_config(&cert, false, json!([{"name": USER, "password": PASSWORD}]));
+    let port = free_tcp_port()?;
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+    srv_cfg["inbounds"][0]["listen"] = json!(addr.to_string());
+    let server1 = Running::start(srv_cfg.clone()).await;
+
+    let cli_cfg = tt_client_config(&cert, addr, false);
+    let client = Running::start(cli_cfg).await;
+    let socks_addr = client.address;
+    let echo = Echo::tcp("127.0.0.1", false).await;
+
+    let (mut s1, _) = socks(1, address(echo.address), socks_addr).await;
+    exchange(&mut s1, b"before-restart").await?;
+    drop(s1);
+
+    // 停掉旧服务端并在同端口启动新服务端。
+    server1.shutdown().await;
+    let server2 = Running::start(srv_cfg).await;
+
+    let (mut s2, _) = socks(1, address(echo.address), socks_addr).await;
+    exchange(&mut s2, b"after-restart").await?;
+    drop(s2);
+
+    client.shutdown().await;
+    server2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusttunnel_h3_outbound_pool_multiplexes_concurrent_streams() -> Result<()> {
+    run_pool_multiplex_test(true).await
+}
