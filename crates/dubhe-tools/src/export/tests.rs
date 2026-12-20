@@ -1664,4 +1664,103 @@ mod default_route_tests {
         .unwrap();
         assert_eq!(mh["proxies"][0]["packet-encoding"], "packetaddr");
     }
+
+    #[test]
+    fn trusttunnel_export_mihomo_and_skips_others() {
+        let node = one(serde_json::json!({
+            "type": "trusttunnel", "tag": "tt-h3", "listen": "0.0.0.0:443",
+            "users": [{"name": "alice", "password": "secret"}],
+            "h3": true,
+            "security": {"type": "tls", "certificate": "/tmp/c.pem", "private_key": "/tmp/k.pem"}
+        }));
+        let mh = export(
+            Target::Mihomo,
+            std::slice::from_ref(&node),
+            &mut ExportReport::default(),
+        )
+        .unwrap();
+        let proxy = &mh["proxies"][0];
+        assert_eq!(proxy["type"], "trusttunnel");
+        assert_eq!(proxy["username"], "alice");
+        assert_eq!(proxy["password"], "secret");
+        assert_eq!(proxy["udp"], true);
+        assert_eq!(proxy["health-check"], true);
+        assert_eq!(proxy["quic"], true);
+        assert_eq!(proxy["alpn"], serde_json::json!(["h3"]));
+
+        let mut sb_report = ExportReport::default();
+        assert!(export(Target::SingBox, std::slice::from_ref(&node), &mut sb_report).is_err());
+        assert!(sb_report.notes.iter().any(|n| n.contains("TrustTunnel")));
+
+        let mut any_report = ExportReport::default();
+        assert!(
+            export(
+                Target::Anywhere,
+                std::slice::from_ref(&node),
+                &mut any_report
+            )
+            .is_err()
+        );
+        assert!(any_report.notes.iter().any(|n| n.contains("TrustTunnel")));
+    }
+
+    #[test]
+    fn trusttunnel_deeplink_tlv_roundtrip() {
+        let link = encode_trusttunnel_deeplink(&TrustTunnelDeepLink {
+            hostname: "vpn.example.com",
+            addresses: &["1.2.3.4:443", "5.6.7.8:443"],
+            username: "premium",
+            password: "s3cretPass",
+            custom_sni: Some("example.org"),
+            has_ipv6: true,
+            skip_verification: false,
+            certificate_der: Some(&[0x30, 0x82, 0x01, 0x02]),
+            http3: true,
+            anti_dpi: true,
+            name: Some("Tokyo"),
+            dns_upstreams: &["1.1.1.1"],
+        });
+        let encoded = link.strip_prefix("tt://?").expect("tt://? prefix");
+        let raw =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, encoded)
+                .expect("base64url decode");
+        // 解码 TLV 并核对关键字段
+        fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+            let first = buf[*pos];
+            let len = 1usize << (first >> 6);
+            let mut val = u64::from(first & 0x3f);
+            for b in &buf[*pos + 1..*pos + len] {
+                val = (val << 8) | u64::from(*b);
+            }
+            *pos += len;
+            val
+        }
+        let mut pos = 0;
+        let mut tags = Vec::new();
+        let mut addrs = Vec::new();
+        while pos < raw.len() {
+            let tag = read_varint(&raw, &mut pos);
+            let len = read_varint(&raw, &mut pos) as usize;
+            let val = &raw[pos..pos + len];
+            pos += len;
+            tags.push(tag);
+            match tag {
+                0x00 => assert_eq!(val, &[1]),
+                0x01 => assert_eq!(val, b"vpn.example.com"),
+                0x02 => addrs.push(std::str::from_utf8(val).unwrap().to_owned()),
+                0x03 => assert_eq!(val, b"example.org"),
+                0x05 => assert_eq!(val, b"premium"),
+                0x06 => assert_eq!(val, b"s3cretPass"),
+                0x08 => assert_eq!(val, &[0x30, 0x82, 0x01, 0x02]),
+                0x09 => assert_eq!(val, &[0x02]),
+                0x0A => assert_eq!(val, &[0x01]),
+                0x0C => assert_eq!(val, b"Tokyo"),
+                0x0D => assert_eq!(val, b"\x071.1.1.1"),
+                other => panic!("unexpected tag {other}"),
+            }
+        }
+        assert_eq!(addrs, vec!["1.2.3.4:443", "5.6.7.8:443"]);
+        assert!(!tags.contains(&0x04)); // default true omitted
+        assert!(!tags.contains(&0x07)); // default false omitted
+    }
 }

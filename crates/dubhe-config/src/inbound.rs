@@ -158,6 +158,7 @@ pub enum InboundSpec {
     DokodemoDoor(DokodemoDoorInbound),
     Wireguard(WireguardInbound),
     Naive(NaiveInbound),
+    TrustTunnel(TrustTunnelInbound),
     AnyTls(AnyTlsInbound),
     Trojan(TrojanInbound),
     Shadowsocks(ShadowsocksInbound),
@@ -334,6 +335,18 @@ pub struct NaiveInbound {
     /// sing-box H1 首八块填充及 UoT；默认裸流对齐 forwardproxy，不自动探测。
     #[serde(default)]
     pub h1_padding: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustTunnelInbound {
+    pub users: Vec<User>,
+    /// 同一端口增加 UDP QUIC/HTTP3（ALPN h3）；TCP HTTP/2（ALPN h2）始终开启。
+    #[serde(default)]
+    pub h3: bool,
+    /// `_udp2` UDP 会话空闲超时秒数（默认 120）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_idle_timeout_secs: Option<u64>,
 }
 
 /// AnyTLS：TLS 之上的密码哈希认证与多流复用。
@@ -564,6 +577,7 @@ const KNOWN_INBOUND_TYPES: &[&str] = &[
     "dokodemo-door",
     "wireguard",
     "naive",
+    "trusttunnel",
     "anytls",
     "trojan",
     "shadowsocks",
@@ -750,6 +764,7 @@ impl<'de> Deserialize<'de> for Inbound {
             "dokodemo-door" => InboundSpec::DokodemoDoor(parse_spec(map)?),
             "wireguard" => InboundSpec::Wireguard(parse_spec(map)?),
             "naive" => InboundSpec::Naive(parse_spec(map)?),
+            "trusttunnel" => InboundSpec::TrustTunnel(parse_spec(map)?),
             "anytls" => InboundSpec::AnyTls(parse_spec(map)?),
             "trojan" => InboundSpec::Trojan(parse_spec(map)?),
             "shadowsocks" => InboundSpec::Shadowsocks(parse_spec(map)?),
@@ -793,6 +808,7 @@ impl Serialize for Inbound {
             InboundSpec::DokodemoDoor(value) => serde_json::to_value(value),
             InboundSpec::Wireguard(value) => serde_json::to_value(value),
             InboundSpec::Naive(value) => serde_json::to_value(value),
+            InboundSpec::TrustTunnel(value) => serde_json::to_value(value),
             InboundSpec::AnyTls(value) => serde_json::to_value(value),
             InboundSpec::Trojan(value) => serde_json::to_value(value),
             InboundSpec::Shadowsocks(value) => serde_json::to_value(value),
@@ -913,6 +929,7 @@ impl Inbound {
             InboundSpec::DokodemoDoor(_) => "dokodemo-door",
             InboundSpec::Wireguard(_) => "wireguard",
             InboundSpec::Naive(_) => "naive",
+            InboundSpec::TrustTunnel(_) => "trusttunnel",
             InboundSpec::AnyTls(_) => "anytls",
             InboundSpec::Trojan(_) => "trojan",
             InboundSpec::Shadowsocks(_) => "shadowsocks",
@@ -942,6 +959,7 @@ impl Inbound {
             }
             InboundSpec::Shadowsocks(_) | InboundSpec::Nw3(_) => (true, true),
             InboundSpec::Naive(naive) => (true, naive.h3),
+            InboundSpec::TrustTunnel(tt) => (true, tt.h3),
             InboundSpec::Hysteria2(_) | InboundSpec::Tuic(_) | InboundSpec::Wireguard(_) => {
                 (false, true)
             }
@@ -1036,6 +1054,12 @@ impl fmt::Debug for Inbound {
             }
             InboundSpec::Naive(v) => {
                 debug.field("users", &v.users);
+            }
+            InboundSpec::TrustTunnel(v) => {
+                debug
+                    .field("users", &v.users)
+                    .field("h3", &v.h3)
+                    .field("udp_idle_timeout_secs", &v.udp_idle_timeout_secs);
             }
             InboundSpec::AnyTls(v) => {
                 debug.field("users", &v.users);

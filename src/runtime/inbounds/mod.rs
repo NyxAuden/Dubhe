@@ -38,6 +38,8 @@ pub(super) use udp::NaiveH3Inbound;
 pub(super) use udp::Nw3PortalInbound;
 #[cfg(feature = "shadowsocks")]
 pub(super) use udp::ShadowsocksUdpInbound;
+#[cfg(feature = "trusttunnel")]
+pub(super) use udp::TrustTunnelH3Inbound;
 #[cfg(feature = "tuic")]
 pub(super) use udp::TuicInbound;
 #[cfg(feature = "transport-quic")]
@@ -54,6 +56,8 @@ pub(super) use tcp_transport::DokodemoTcpHandler;
 pub(super) use tcp_transport::NaiveTcpHandler;
 #[cfg(feature = "shadowtls")]
 pub(super) use tcp_transport::ShadowTlsTcpHandler;
+#[cfg(feature = "trusttunnel")]
+pub(super) use tcp_transport::TrustTunnelTcpHandler;
 #[cfg(feature = "transport-http")]
 pub(super) use tcp_transport::{
     GrpcTcpHandler, HttpUpgradeTcpHandler, V2rayHttpTcpHandler, WsTcpHandler, XhttpTcpHandler,

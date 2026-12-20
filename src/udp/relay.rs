@@ -376,6 +376,20 @@ impl Association {
                 });
                 return Ok(());
             }
+            #[cfg(feature = "trusttunnel")]
+            crate::config::OutboundKind::TrustTunnel => {
+                let stream =
+                    crate::transport::trusttunnel::client::open_udp(&self.ctx, &proxy).await?;
+                let (read, write) = tokio::io::split(stream);
+                let max_payload = self.ctx.limits.max_udp_payload.min(65_535);
+                self.relay = Some(Relay {
+                    proxy,
+                    uplink: Uplink::TrustTunnel(write),
+                    tasks: self.spawn_udp_reader(UdpReader::TrustTunnel { read, max_payload }),
+                    last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
+                });
+                return Ok(());
+            }
             crate::config::OutboundKind::Wireguard
             | crate::config::OutboundKind::Nw3Vector
             | crate::config::OutboundKind::Snell
@@ -617,7 +631,12 @@ impl Association {
     }
 
     /// 启动多目标聚合 UDP 回包循环；接收端与连接保活随任务存活。
-    #[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
+    #[cfg(any(
+        feature = "hysteria2",
+        feature = "tuic",
+        feature = "vmess",
+        feature = "trusttunnel"
+    ))]
     fn spawn_udp_reader(&self, mut receiver: UdpReader) -> JoinSet<()> {
         let (tx, session, native, ctx) = self.reader_params();
         let mut tasks = JoinSet::new();

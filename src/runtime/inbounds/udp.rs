@@ -344,6 +344,42 @@ impl InboundInstance for NaiveH3Inbound {
     }
 }
 
+#[cfg(feature = "trusttunnel")]
+pub(in crate::runtime) struct TrustTunnelH3Inbound {
+    pub(in crate::runtime) tag: String,
+    pub(in crate::runtime) address: SocketAddr,
+    pub(in crate::runtime) socket: UdpSocket,
+    pub(in crate::runtime) tls: Arc<rustls::ServerConfig>,
+    pub(in crate::runtime) config: Arc<Inbound>,
+    pub(in crate::runtime) handshakes: Arc<Semaphore>,
+}
+
+#[cfg(feature = "trusttunnel")]
+impl InboundInstance for TrustTunnelH3Inbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Some(self.address)
+    }
+
+    fn run(self: Box<Self>, runtime: InboundRunContext) -> BoxFuture<'static, io::Result<()>> {
+        Box::pin(crate::transport::trusttunnel::h3::serve(
+            self.socket,
+            self.tls,
+            self.config,
+            runtime.context,
+            runtime.shared,
+            runtime.slots,
+            self.handshakes,
+            runtime.grpc_slots,
+            runtime.stop,
+            runtime.force,
+        ))
+    }
+}
+
 #[cfg(feature = "shadowsocks")]
 pub(in crate::runtime) struct ShadowsocksUdpInbound {
     pub(in crate::runtime) tag: String,

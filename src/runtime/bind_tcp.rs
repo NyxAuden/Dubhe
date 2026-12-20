@@ -49,7 +49,9 @@ pub(super) async fn bind_tcp_inbound(
             (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_))) => {
                 vec![b"http/1.1".to_vec()]
             }
-            (_, Some(InboundTransport::Grpc(_))) => vec![b"h2".to_vec()],
+            (_, Some(InboundTransport::Grpc(_))) | (InboundSpec::TrustTunnel(_), _) => {
+                vec![b"h2".to_vec()]
+            }
             (_, Some(InboundTransport::Xhttp(_) | InboundTransport::Http(_)))
             | (InboundSpec::Http(_) | InboundSpec::Naive(_), _) => {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -74,6 +76,7 @@ pub(super) async fn bind_tcp_inbound(
     };
     let paired_udp = matches!(inbound.spec, InboundSpec::Shadowsocks(_))
         || matches!(&inbound.spec, InboundSpec::Naive(naive) if naive.h3)
+        || matches!(&inbound.spec, InboundSpec::TrustTunnel(tt) if tt.h3)
         || matches!(
             &inbound.spec,
             InboundSpec::DokodemoDoor(dokodemo)
@@ -122,6 +125,34 @@ pub(super) async fn bind_tcp_inbound(
             .take()
             .ok_or_else(|| anyhow::anyhow!("Naive H3 UDP未联合准备"))?;
         state.instances.push(Box::new(NaiveH3Inbound {
+            tag: inbound.tag.clone(),
+            address,
+            socket: udp,
+            tls: loaded_h3,
+            config: Arc::new(inbound.clone()),
+            handshakes: handshakes.clone(),
+        }));
+    }
+    #[cfg(feature = "trusttunnel")]
+    if let InboundSpec::TrustTunnel(tt) = &inbound.spec
+        && tt.h3
+    {
+        let tls_cfg = inbound
+            .tls_server()
+            .ok_or_else(|| anyhow::anyhow!("入口 {} TrustTunnel H3 缺少 TLS 证书", inbound.tag))?;
+        let (certificate, private_key) =
+            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
+        let (mut loaded_h3, slot) = tls::load_reloadable(certificate, private_key)?;
+        if let Some(ech) = load_and_register_ech(state, tls_cfg, &inbound.tag)? {
+            Arc::make_mut(&mut loaded_h3).ech = Some(ech);
+        }
+        state
+            .cert_slots
+            .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
+        let udp = bound_udp
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("TrustTunnel H3 UDP 未联合准备"))?;
+        state.instances.push(Box::new(TrustTunnelH3Inbound {
             tag: inbound.tag.clone(),
             address,
             socket: udp,
@@ -371,6 +402,11 @@ pub(super) async fn bind_tcp_inbound(
         }),
         #[cfg(feature = "naive")]
         (InboundSpec::Naive(_), _) => Arc::new(NaiveTcpHandler {
+            config: inbound_arc.clone(),
+            tls,
+        }),
+        #[cfg(feature = "trusttunnel")]
+        (InboundSpec::TrustTunnel(_), _) => Arc::new(TrustTunnelTcpHandler {
             config: inbound_arc.clone(),
             tls,
         }),

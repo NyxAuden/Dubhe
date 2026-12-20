@@ -66,6 +66,7 @@ impl Config {
                                     | OutboundKind::Trojan
                                     | OutboundKind::Anytls
                                     | OutboundKind::Naive
+                                    | OutboundKind::TrustTunnel
                                     | OutboundKind::ShadowTls
                                     | OutboundKind::Hysteria2
                                     | OutboundKind::Tuic
@@ -247,6 +248,22 @@ impl Config {
                     ensure!(
                         s.http_version != NaiveHttpVersion::H3 || outbound.via.is_none(),
                         "Naive H3不能嵌入TCP via链"
+                    );
+                }
+                OutboundSpec::TrustTunnel(s) => {
+                    validate_cred("username", &s.username)?;
+                    validate_cred("password", &s.password.0)?;
+                    ensure!(
+                        outbound.tls().is_some(),
+                        "TrustTunnel 出站需要 security.type=tls 信任锚"
+                    );
+                    ensure!(
+                        !s.username.contains(':'),
+                        "TrustTunnel Basic 用户名不得含冒号"
+                    );
+                    ensure!(
+                        !s.quic || outbound.via.is_none(),
+                        "TrustTunnel QUIC/H3 不能嵌入 TCP via 链"
                     );
                 }
                 OutboundSpec::ShadowTls(s) => {
@@ -586,6 +603,7 @@ impl Config {
                         | OutboundKind::Anytls
                         | OutboundKind::Snell
                         | OutboundKind::Naive
+                        | OutboundKind::TrustTunnel
                         | OutboundKind::ShadowTls
                 ),
                 "outbounds[{index}].via 必须引用可建立 TCP 隧道的上游出站"
@@ -617,6 +635,10 @@ impl Config {
                 "Naive H3不能作为TCP via跳"
             );
             ensure!(
+                !matches!(&next.spec, OutboundSpec::TrustTunnel(t) if t.quic),
+                "TrustTunnel QUIC/H3 不能作为 TCP via 跳"
+            );
+            ensure!(
                 !next
                     .transport
                     .as_ref()
@@ -636,6 +658,7 @@ impl Config {
                         | OutboundKind::Anytls
                         | OutboundKind::Snell
                         | OutboundKind::Naive
+                        | OutboundKind::TrustTunnel
                 ),
                 "outbounds[{index}] 的 via 仅支持 TCP 上游协议"
             );

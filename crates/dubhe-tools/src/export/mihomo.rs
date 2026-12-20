@@ -125,6 +125,22 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
             out.insert("password".into(), json!(password));
         }
         (
+            Protocol::TrustTunnel,
+            Credential::TrustTunnel {
+                username,
+                password,
+                h3,
+            },
+        ) => {
+            out.insert("type".into(), json!("trusttunnel"));
+            out.insert("username".into(), json!(username));
+            out.insert("password".into(), json!(password));
+            out.insert("udp".into(), json!(true));
+            out.insert("health-check".into(), json!(true));
+            out.insert("quic".into(), json!(h3));
+            out.insert("alpn".into(), json!(if *h3 { ["h3"] } else { ["h2"] }));
+        }
+        (
             Protocol::Snell,
             Credential::Snell {
                 psk,
@@ -241,9 +257,15 @@ pub(super) fn mihomo_proxy(node: &Node) -> std::result::Result<Value, String> {
             server_name,
             ech_config,
         } => {
-            out.insert("tls".into(), json!(true));
+            if !matches!(node.protocol, Protocol::TrustTunnel) {
+                out.insert("tls".into(), json!(true));
+            }
             if let Some(name) = server_name {
-                out.insert("servername".into(), json!(name));
+                if matches!(node.protocol, Protocol::TrustTunnel) {
+                    out.insert("sni".into(), json!(name));
+                } else {
+                    out.insert("servername".into(), json!(name));
+                }
             }
             if let Some(ech) = ech_config {
                 out.insert(

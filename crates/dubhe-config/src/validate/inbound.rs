@@ -62,6 +62,22 @@ impl Config {
                     ensure!(!naive.users.is_empty(), "inbounds[{index}].users 不得为空");
                     validate_users(&naive.users, false, index)?;
                 }
+                InboundSpec::TrustTunnel(tt) => {
+                    reject_transport(inbound, index)?;
+                    require_tls(inbound, index)?;
+                    ensure!(!tt.users.is_empty(), "inbounds[{index}].users 不得为空");
+                    validate_users(&tt.users, false, index)?;
+                    for (user_index, user) in tt.users.iter().enumerate() {
+                        ensure!(
+                            !user.name.contains(':'),
+                            "inbounds[{index}].users[{user_index}].name 不得包含 ':'"
+                        );
+                    }
+                    ensure!(
+                        tt.udp_idle_timeout_secs != Some(0),
+                        "inbounds[{index}].udp_idle_timeout_secs 不得为 0"
+                    );
+                }
                 InboundSpec::AnyTls(anytls) => {
                     reject_transport(inbound, index)?;
                     require_tls(inbound, index)?;

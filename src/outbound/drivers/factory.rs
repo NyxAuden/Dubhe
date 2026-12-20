@@ -542,6 +542,27 @@ pub(crate) fn build_proxy(
                 ));
             }
         }
+        OutboundSpec::TrustTunnel(s) => {
+            #[cfg(feature = "trusttunnel")]
+            {
+                Arc::new(TrustTunnelDriver {
+                    credentials: (
+                        Arc::<str>::from(s.username.as_str()),
+                        Arc::<str>::from(s.password.0.as_str()),
+                    ),
+                    quic: s.quic,
+                    health_check: s.health_check,
+                })
+            }
+            #[cfg(not(feature = "trusttunnel"))]
+            {
+                let _ = s;
+                return Err(anyhow!(
+                    "出站 {} 需要 trusttunnel 功能（编译时需启用 --features trusttunnel）",
+                    outbound.tag
+                ));
+            }
+        }
         OutboundSpec::ShadowTls(s) => {
             #[cfg(feature = "shadowtls")]
             {

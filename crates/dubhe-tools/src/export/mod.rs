@@ -40,6 +40,7 @@ pub enum Protocol {
     Snell,
     Nw3,
     Naive,
+    TrustTunnel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +113,12 @@ pub enum Credential {
     Naive {
         username: String,
         password: String,
+    },
+    /// TrustTunnel 的代理认证是 `用户名:密码`，支持可选 HTTP/3（`h3`）。
+    TrustTunnel {
+        username: String,
+        password: String,
+        h3: bool,
     },
     Shadowsocks {
         method: String,
@@ -303,6 +310,7 @@ fn user_count(inbound: &Inbound) -> usize {
         dubhe_config::InboundSpec::Hysteria2(v) => v.users.len(),
         dubhe_config::InboundSpec::AnyTls(v) => v.users.len(),
         dubhe_config::InboundSpec::Tuic(v) => v.users.len(),
+        dubhe_config::InboundSpec::TrustTunnel(v) => v.users.len(),
         _ => 0,
     }
 }
@@ -655,6 +663,25 @@ fn node_from(inbound: &Inbound, host: &str) -> Result<Option<Node>> {
                 None,
             )
         }
+        dubhe_config::InboundSpec::TrustTunnel(tt) => {
+            let Some(user) = tt.users.first() else {
+                return Ok(None);
+            };
+            base(
+                Protocol::TrustTunnel,
+                Security::Tls {
+                    server_name: None,
+                    ech_config: tls_ech_config(inbound.tls_server())?,
+                },
+                Transport::Tcp,
+                Credential::TrustTunnel {
+                    username: user.name.clone(),
+                    password: user.password.clone(),
+                    h3: tt.h3,
+                },
+                None,
+            )
+        }
         dubhe_config::InboundSpec::Nw3(nw3) => base(
             Protocol::Nw3,
             if inbound.has_tls() {
@@ -851,5 +878,93 @@ fn protocol_name(protocol: &Protocol) -> &'static str {
         Protocol::Snell => "Snell",
         Protocol::Nw3 => "NW3",
         Protocol::Naive => "Naive",
+        Protocol::TrustTunnel => "TrustTunnel",
     }
+}
+
+/// TrustTunnel Deep Link 参数（遵循官方 `tt://?<base64url TLV>` v1/v2 规范）。
+#[derive(Debug, Clone)]
+pub struct TrustTunnelDeepLink<'a> {
+    pub hostname: &'a str,
+    pub addresses: &'a [&'a str],
+    pub username: &'a str,
+    pub password: &'a str,
+    pub custom_sni: Option<&'a str>,
+    pub has_ipv6: bool,
+    pub skip_verification: bool,
+    pub certificate_der: Option<&'a [u8]>,
+    pub http3: bool,
+    pub anti_dpi: bool,
+    pub name: Option<&'a str>,
+    pub dns_upstreams: &'a [&'a str],
+}
+
+fn push_quic_varint(out: &mut Vec<u8>, value: u64) {
+    if value <= 63 {
+        out.push(value as u8);
+    } else if value <= 16_383 {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value <= 1_073_741_823 {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(value | 0xC000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+fn push_tlv(out: &mut Vec<u8>, tag: u64, value: &[u8]) {
+    push_quic_varint(out, tag);
+    push_quic_varint(out, value.len() as u64);
+    out.extend_from_slice(value);
+}
+
+fn push_tlv_varint(out: &mut Vec<u8>, tag: u64, value: u64) {
+    let mut encoded = Vec::with_capacity(8);
+    push_quic_varint(&mut encoded, value);
+    push_tlv(out, tag, &encoded);
+}
+
+/// 将 TrustTunnel 节点参数编码为官方 `tt://?<base64url-no-pad>` Deep Link。
+pub fn encode_trusttunnel_deeplink(params: &TrustTunnelDeepLink<'_>) -> String {
+    let mut buf = Vec::new();
+    // 0x00: version = 1（包含全部 4 个静态连接字段）
+    push_tlv_varint(&mut buf, 0x00, 1);
+    push_tlv(&mut buf, 0x01, params.hostname.as_bytes());
+    for addr in params.addresses {
+        push_tlv(&mut buf, 0x02, addr.as_bytes());
+    }
+    if let Some(sni) = params.custom_sni {
+        push_tlv(&mut buf, 0x03, sni.as_bytes());
+    }
+    if !params.has_ipv6 {
+        push_tlv(&mut buf, 0x04, &[0x00]);
+    }
+    push_tlv(&mut buf, 0x05, params.username.as_bytes());
+    push_tlv(&mut buf, 0x06, params.password.as_bytes());
+    if params.skip_verification {
+        push_tlv(&mut buf, 0x07, &[0x01]);
+    }
+    if let Some(der) = params.certificate_der
+        && !der.is_empty()
+    {
+        push_tlv(&mut buf, 0x08, der);
+    }
+    push_tlv(&mut buf, 0x09, &[if params.http3 { 0x02 } else { 0x01 }]);
+    if params.anti_dpi {
+        push_tlv(&mut buf, 0x0A, &[0x01]);
+    }
+    if let Some(name) = params.name {
+        push_tlv(&mut buf, 0x0C, name.as_bytes());
+    }
+    if !params.dns_upstreams.is_empty() {
+        let mut list = Vec::new();
+        for dns in params.dns_upstreams {
+            push_quic_varint(&mut list, dns.len() as u64);
+            list.extend_from_slice(dns.as_bytes());
+        }
+        push_tlv(&mut buf, 0x0D, &list);
+    }
+    format!(
+        "tt://?{}",
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, buf)
+    )
 }

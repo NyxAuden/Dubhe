@@ -33,6 +33,8 @@ pub(crate) mod nw3;
 pub(crate) mod shadowtls;
 #[cfg(feature = "quic")]
 pub(crate) mod tracked_quic_runtime;
+#[cfg(feature = "trusttunnel")]
+pub(crate) mod trusttunnel;
 #[cfg(feature = "tuic")]
 pub(crate) mod tuic;
 #[cfg(feature = "tuic")]

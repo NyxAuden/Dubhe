@@ -84,6 +84,13 @@ impl Server {
                     inbound.tag
                 );
             }
+            #[cfg(not(feature = "trusttunnel"))]
+            if matches!(inbound.spec, InboundSpec::TrustTunnel(_)) {
+                anyhow::bail!(
+                    "入口 {} 需要 trusttunnel 功能（编译时需启用 --features trusttunnel）",
+                    inbound.tag
+                );
+            }
             #[cfg(not(feature = "shadowtls"))]
             if matches!(inbound.spec, InboundSpec::ShadowTls(_)) {
                 anyhow::bail!(

@@ -17,7 +17,12 @@ use crate::{
     session::Target,
 };
 
-#[cfg(any(feature = "snell", feature = "naive", feature = "shadowtls"))]
+#[cfg(any(
+    feature = "snell",
+    feature = "naive",
+    feature = "trusttunnel",
+    feature = "shadowtls"
+))]
 use super::super::protocol_error;
 
 #[cfg(feature = "anytls")]
@@ -288,6 +293,74 @@ impl OutboundDriver for NaiveDriver {
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Naive UoT握手超时"))?
+        })
+    }
+}
+
+#[cfg(feature = "trusttunnel")]
+pub(crate) struct TrustTunnelDriver {
+    pub(crate) credentials: (Arc<str>, Arc<str>),
+    pub(crate) quic: bool,
+    pub(crate) health_check: bool,
+}
+
+#[cfg(feature = "trusttunnel")]
+impl fmt::Debug for TrustTunnelDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustTunnelDriver")
+            .field("quic", &self.quic)
+            .field("health_check", &self.health_check)
+            .finish()
+    }
+}
+
+#[cfg(feature = "trusttunnel")]
+impl OutboundDriver for TrustTunnelDriver {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn alpn_override(&self) -> Option<&'static [u8]> {
+        Some(if self.quic { b"h3" } else { b"h2" })
+    }
+
+    fn connect_tcp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        proxy: &'a ProxyOutbound,
+        target: &'a Target,
+    ) -> BoxFuture<'a, io::Result<Upstream>> {
+        Box::pin(crate::transport::trusttunnel::client::connect(
+            ctx, proxy, target,
+        ))
+    }
+
+    fn handshake_prepared<'a>(
+        &'a self,
+        _stream: Upstream,
+        _proxy: &'a ProxyOutbound,
+        _target: &'a Target,
+    ) -> BoxFuture<'a, io::Result<Upstream>> {
+        Box::pin(async {
+            Err(protocol_error("TrustTunnel 出站需要内核运行时连接工厂"))
+        })
+    }
+
+    fn connect_via_hop<'a>(
+        &'a self,
+        previous: OpenStream,
+        hop: &'a ProxyOutbound,
+        target: &'a Target,
+        handshake: Duration,
+        tracker: crate::forward::TaskTracker,
+        stop: CancellationToken,
+    ) -> BoxFuture<'a, io::Result<Upstream>> {
+        Box::pin(async move {
+            let stream = previous().await?;
+            crate::transport::trusttunnel::client::connect_via_hop(
+                stream, hop, target, tracker, stop, handshake,
+            )
+            .await
         })
     }
 }

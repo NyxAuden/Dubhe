@@ -56,6 +56,32 @@ impl TcpHandler for NaiveTcpHandler {
     }
 }
 
+#[cfg(feature = "trusttunnel")]
+pub(in crate::runtime) struct TrustTunnelTcpHandler {
+    pub(in crate::runtime) config: Arc<Inbound>,
+    pub(in crate::runtime) tls: Option<tls::ServerTls>,
+}
+
+#[cfg(feature = "trusttunnel")]
+impl TcpHandler for TrustTunnelTcpHandler {
+    fn handle<'a>(
+        &'a self,
+        stream: TcpStream,
+        conn: TcpConnectionContext,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(crate::transport::trusttunnel::h2::serve(
+            stream,
+            self.config.clone(),
+            self.tls.clone(),
+            conn.ctx,
+            conn.handshake,
+            conn.grpc_slots,
+            conn.stop,
+            conn.force,
+        ))
+    }
+}
+
 #[cfg(feature = "anytls")]
 pub(in crate::runtime) struct AnyTlsTcpHandler {
     pub(in crate::runtime) prepared: Arc<crate::transport::anytls::Prepared>,

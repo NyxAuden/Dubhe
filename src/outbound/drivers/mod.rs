@@ -9,6 +9,7 @@ mod factory;
     feature = "anytls",
     feature = "snell",
     feature = "naive",
+    feature = "trusttunnel",
     feature = "shadowtls"
 ))]
 mod modern;
@@ -30,6 +31,8 @@ pub(crate) use modern::NaiveDriver;
 pub(crate) use modern::ShadowTlsDriver;
 #[cfg(feature = "snell")]
 pub(crate) use modern::SnellDriver;
+#[cfg(feature = "trusttunnel")]
+pub(crate) use modern::TrustTunnelDriver;
 #[cfg(feature = "hysteria2")]
 pub(crate) use transport::Hysteria2Driver;
 #[cfg(feature = "nw3")]

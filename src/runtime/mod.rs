@@ -254,6 +254,10 @@ fn reload_fingerprint(config: &Config) -> Option<serde_json::Value> {
                 n.users.clear();
                 None
             }
+            InboundSpec::TrustTunnel(tt) => {
+                tt.users.clear();
+                None
+            }
             InboundSpec::ShadowTls(s) => {
                 s.users.clear();
                 None

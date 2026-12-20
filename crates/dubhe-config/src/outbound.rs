@@ -539,6 +539,7 @@ pub enum OutboundSpec {
     Anytls(AnyTlsOutbound),
     Snell(SnellOutbound),
     Naive(NaiveOutbound),
+    TrustTunnel(TrustTunnelOutbound),
     ShadowTls(ShadowTlsOutbound),
     Hysteria2(Hysteria2Outbound),
     Tuic(TuicOutbound),
@@ -856,6 +857,31 @@ impl fmt::Debug for NaiveOutbound {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct TrustTunnelOutbound {
+    pub endpoint: String,
+    pub username: String,
+    pub password: Secret,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub health_check: bool,
+}
+
+impl fmt::Debug for TrustTunnelOutbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TrustTunnelOutbound")
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("quic", &self.quic)
+            .field("health_check", &self.health_check)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowTlsOutbound {
     pub endpoint: String,
     pub password: String,
@@ -1083,6 +1109,7 @@ const KNOWN_OUTBOUND_TYPES: &[&str] = &[
     "anytls",
     "snell",
     "naive",
+    "trusttunnel",
     "shadowtls",
     "hysteria2",
     "tuic",
@@ -1120,6 +1147,7 @@ impl<'de> Deserialize<'de> for Outbound {
             "anytls" => OutboundSpec::Anytls(parse_spec(map)?),
             "snell" => OutboundSpec::Snell(parse_spec(map)?),
             "naive" => OutboundSpec::Naive(parse_spec(map)?),
+            "trusttunnel" => OutboundSpec::TrustTunnel(parse_spec(map)?),
             "shadowtls" => OutboundSpec::ShadowTls(parse_spec(map)?),
             "hysteria2" => OutboundSpec::Hysteria2(parse_spec(map)?),
             "tuic" => OutboundSpec::Tuic(parse_spec(map)?),
@@ -1165,6 +1193,7 @@ impl Serialize for Outbound {
             OutboundSpec::Anytls(value) => serde_json::to_value(value),
             OutboundSpec::Snell(value) => serde_json::to_value(value),
             OutboundSpec::Naive(value) => serde_json::to_value(value),
+            OutboundSpec::TrustTunnel(value) => serde_json::to_value(value),
             OutboundSpec::ShadowTls(value) => serde_json::to_value(value),
             OutboundSpec::Hysteria2(value) => serde_json::to_value(value),
             OutboundSpec::Tuic(value) => serde_json::to_value(value),
@@ -1241,6 +1270,8 @@ pub enum OutboundKind {
     Snell,
     /// Naive 原生 HTTP/1.1、HTTP/2 或 HTTP/3 CONNECT，可选正式 UoT v2。
     Naive,
+    /// TrustTunnel 上游（HTTP/2 over TLS 或 HTTP/3 over QUIC，TCP CONNECT 与 `_udp2` 多路复用 UDP）。
+    TrustTunnel,
     /// ShadowTLS v3 客户端；无目标，仅作为其他 TCP 代理出站的 via detour。
     ShadowTls,
     /// Hysteria2 上游（QUIC/HTTP3，TCP 与 UDP DATAGRAM）。
@@ -1274,6 +1305,7 @@ impl OutboundKind {
                 | Self::Anytls
                 | Self::Snell
                 | Self::Naive
+                | Self::TrustTunnel
                 | Self::ShadowTls
                 | Self::Hysteria2
                 | Self::Tuic
@@ -1296,6 +1328,7 @@ impl OutboundKind {
             Self::Anytls => "anytls",
             Self::Snell => "snell",
             Self::Naive => "naive",
+            Self::TrustTunnel => "trusttunnel",
             Self::ShadowTls => "shadowtls",
             Self::Hysteria2 => "hysteria2",
             Self::Tuic => "tuic",
@@ -1322,6 +1355,7 @@ impl Outbound {
             OutboundSpec::Anytls(_) => OutboundKind::Anytls,
             OutboundSpec::Snell(_) => OutboundKind::Snell,
             OutboundSpec::Naive(_) => OutboundKind::Naive,
+            OutboundSpec::TrustTunnel(_) => OutboundKind::TrustTunnel,
             OutboundSpec::ShadowTls(_) => OutboundKind::ShadowTls,
             OutboundSpec::Hysteria2(_) => OutboundKind::Hysteria2,
             OutboundSpec::Tuic(_) => OutboundKind::Tuic,
@@ -1358,6 +1392,7 @@ impl Outbound {
             OutboundSpec::Anytls(s) => Some(&s.endpoint),
             OutboundSpec::Snell(s) => Some(&s.endpoint),
             OutboundSpec::Naive(s) => Some(&s.endpoint),
+            OutboundSpec::TrustTunnel(s) => Some(&s.endpoint),
             OutboundSpec::ShadowTls(s) => Some(&s.endpoint),
             OutboundSpec::Hysteria2(s) => Some(&s.endpoint),
             OutboundSpec::Tuic(s) => Some(&s.endpoint),

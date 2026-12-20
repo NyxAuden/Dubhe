@@ -633,6 +633,7 @@ impl Context {
                     | OutboundKind::Nw3Vector
                     | OutboundKind::Snell
                     | OutboundKind::Naive
+                    | OutboundKind::TrustTunnel
             ) {
                 // 普通 HTTP CONNECT 不承载 UDP，不能私自变为 CONNECT-UDP 或改走直连。
                 return Err(io::Error::new(

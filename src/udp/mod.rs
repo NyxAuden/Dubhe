@@ -123,6 +123,7 @@ pub(crate) use entry::vless_scoped;
     feature = "hysteria2",
     feature = "tuic",
     feature = "shadowsocks",
+    feature = "trusttunnel",
     test
 ))]
 pub(crate) use routed::RoutedUdp;
@@ -275,6 +276,9 @@ enum Uplink {
         sender: crate::transport::tuic_client::UdpSender,
         _keepalive: crate::transport::tuic_client::UdpKeepalive,
     },
+    /// TrustTunnel `_udp2` 多路复用流。
+    #[cfg(feature = "trusttunnel")]
+    TrustTunnel(tokio::io::WriteHalf<crate::forward::Upstream>),
 }
 struct DatagramRequest {
     payload: Vec<u8>,
@@ -295,8 +299,13 @@ struct VmessXudpReader {
     last_target: Option<Target>,
 }
 
-/// 多目标聚合 UDP 接收端（QUIC / VMess packetaddr / VMess XUDP）；共用同一回包投递路径。
-#[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
+/// 多目标聚合 UDP 接收端（QUIC / VMess packetaddr / VMess XUDP / TrustTunnel `_udp2`）；共用同一回包投递路径。
+#[cfg(any(
+    feature = "hysteria2",
+    feature = "tuic",
+    feature = "vmess",
+    feature = "trusttunnel"
+))]
 enum UdpReader {
     #[cfg(feature = "hysteria2")]
     Hysteria2(crate::transport::hysteria2::UdpSessionReceiver),
@@ -306,9 +315,19 @@ enum UdpReader {
     VmessPacketAddr(Box<vmess_wire::body::Reader<tokio::io::ReadHalf<crate::forward::Upstream>>>),
     #[cfg(feature = "vmess")]
     VmessXudp(Box<VmessXudpReader>),
+    #[cfg(feature = "trusttunnel")]
+    TrustTunnel {
+        read: tokio::io::ReadHalf<crate::forward::Upstream>,
+        max_payload: usize,
+    },
 }
 
-#[cfg(any(feature = "hysteria2", feature = "tuic", feature = "vmess"))]
+#[cfg(any(
+    feature = "hysteria2",
+    feature = "tuic",
+    feature = "vmess",
+    feature = "trusttunnel"
+))]
 impl UdpReader {
     async fn recv(&mut self) -> io::Result<(Target, Vec<u8>)> {
         match self {
@@ -316,6 +335,21 @@ impl UdpReader {
             Self::Hysteria2(receiver) => receiver.recv().await,
             #[cfg(feature = "tuic")]
             Self::Tuic(receiver) => receiver.recv().await,
+            #[cfg(feature = "trusttunnel")]
+            Self::TrustTunnel { read, max_payload } => {
+                let Some(packet) = crate::transport::trusttunnel::protocol::read_server_udp_packet(
+                    read,
+                    *max_payload,
+                )
+                .await?
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TrustTunnel _udp2 隧道已关闭",
+                    ));
+                };
+                Ok((Target::from(packet.src), packet.payload))
+            }
             #[cfg(feature = "vmess")]
             Self::VmessPacketAddr(reader) => {
                 let Some(bytes) = reader.packet().await? else {
@@ -904,9 +938,9 @@ impl Association {
         flush: bool,
     ) -> io::Result<()> {
         self.prepare_proxy(proxy, target).await?;
-        #[cfg(feature = "vmess")]
+        #[cfg(any(feature = "vmess", feature = "trusttunnel"))]
         let dns = self.ctx.dns.clone();
-        #[cfg(not(feature = "vmess"))]
+        #[cfg(not(any(feature = "vmess", feature = "trusttunnel")))]
         let _ = selected;
         let relay = self
             .relay
@@ -919,6 +953,7 @@ impl Association {
                 feature = "vmess",
                 feature = "shadowsocks",
                 feature = "anytls",
+                feature = "trusttunnel",
             )),
             allow(unused_mut)
         )]
@@ -1085,6 +1120,54 @@ impl Association {
             Uplink::Hysteria2 { sender, .. } => sender.send(target, payload).await?,
             #[cfg(feature = "tuic")]
             Uplink::Tuic { sender, .. } => sender.send(target, payload).await?,
+            #[cfg(feature = "trusttunnel")]
+            Uplink::TrustTunnel(write) => {
+                let dst_addr = match &target.host {
+                    Host::Ip(ip) => {
+                        if !selected.allows_direct_ip(*ip) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "TrustTunnel _udp2 目标 IP 被出口策略拒绝",
+                            ));
+                        }
+                        SocketAddr::new(*ip, target.port)
+                    }
+                    Host::Domain(_) => if let Some(addresses) = selected.dial_addresses() {
+                        addresses.into_iter().next()
+                    } else {
+                        dns.resolve(target)
+                            .await?
+                            .into_iter()
+                            .find(|address| selected.allows_direct_ip(address.ip()))
+                    }
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "TrustTunnel _udp2 目标域名无可用 IP",
+                        )
+                    })?,
+                };
+                let src_addr = SocketAddr::new(
+                    if dst_addr.is_ipv6() {
+                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    },
+                    0,
+                );
+                let frame = crate::transport::trusttunnel::protocol::encode_client_udp_packet(
+                    src_addr,
+                    dst_addr,
+                    crate::transport::trusttunnel::protocol::DEFAULT_APP_NAME.as_bytes(),
+                    payload,
+                )?;
+                write.write_all(&frame).await?;
+                if flush {
+                    write.flush().await?;
+                } else {
+                    stream_written = true;
+                }
+            }
             Uplink::Datagrams(targets) => {
                 let mapping = targets
                     .get(target)
@@ -1162,6 +1245,8 @@ impl Association {
             Uplink::ShadowsocksUot(write) => write.flush().await?,
             #[cfg(feature = "anytls")]
             Uplink::AnytlsUot(write) => write.flush().await?,
+            #[cfg(feature = "trusttunnel")]
+            Uplink::TrustTunnel(write) => write.flush().await?,
             _ => {}
         }
         Ok(())

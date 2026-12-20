@@ -90,6 +90,8 @@ pub(crate) struct InboundAuthRegistry {
     anytls: HashMap<String, Arc<AnyTlsUsers>>,
     #[cfg(feature = "naive")]
     naive: HashMap<String, Arc<Vec<User>>>,
+    #[cfg(feature = "trusttunnel")]
+    trusttunnel: HashMap<String, Arc<Vec<User>>>,
     #[cfg(feature = "shadowtls")]
     shadowtls: HashMap<String, Arc<Vec<shadowtls::User>>>,
     basic_users: HashMap<String, Arc<Vec<User>>>,
@@ -289,6 +291,13 @@ impl InboundAuthRegistry {
                         .insert(tag.to_owned(), Arc::new(n.users.clone()));
                     record_basic_users(&mut registry.fingerprints, tag, b"naive", &n.users);
                 }
+                #[cfg(feature = "trusttunnel")]
+                InboundSpec::TrustTunnel(tt) => {
+                    registry
+                        .trusttunnel
+                        .insert(tag.to_owned(), Arc::new(tt.users.clone()));
+                    record_basic_users(&mut registry.fingerprints, tag, b"trusttunnel", &tt.users);
+                }
                 #[cfg(feature = "shadowtls")]
                 InboundSpec::ShadowTls(s) => {
                     let users = shadowtls::prepare_users(&s.users)?;
@@ -361,6 +370,11 @@ impl InboundAuthRegistry {
     #[cfg(feature = "naive")]
     pub(crate) fn naive(&self, tag: &str) -> Option<&Arc<Vec<User>>> {
         self.naive.get(tag)
+    }
+
+    #[cfg(feature = "trusttunnel")]
+    pub(crate) fn trusttunnel(&self, tag: &str) -> Option<&Arc<Vec<User>>> {
+        self.trusttunnel.get(tag)
     }
 
     #[cfg(feature = "shadowtls")]
