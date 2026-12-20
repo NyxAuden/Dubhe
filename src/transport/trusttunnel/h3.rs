@@ -23,7 +23,7 @@ use crate::{
                 ConnectRoute, DEFAULT_UDP_IDLE_TIMEOUT_SECS, authenticate_request,
                 extract_authority, parse_connect_route,
             },
-            udp::serve_udp_mux,
+            udp::serve_udp_mux_split,
         },
     },
 };
@@ -163,7 +163,7 @@ async fn handle_stream(
                     .map_err(h3_error)?;
                 // 保留客户端在 200 OK 前发送的乐观 0-RTT 数据帧。
                 let (send, recv) = stream.split();
-                let (tx, rx) = mpsc::channel(8);
+                let (tx, rx) = mpsc::channel(64);
                 let writer = writers.spawn(ctx.children.track_future(pump_h3_write(
                     send,
                     rx,
@@ -172,10 +172,17 @@ async fn handle_stream(
                     LABEL,
                 )));
                 let _abort = AbortOnDrop(writer.abort_handle());
-                let tunnel = Tunnel::new(H3Reader::new(recv), H3Writer::new(tx, LABEL));
-                let tunnel = ctx.stats.count_user(tag, Some(&user), tunnel);
-                let result =
-                    serve_udp_mux(tunnel, ctx.clone(), tag.to_owned(), idle, stop, force).await;
+                let result = serve_udp_mux_split(
+                    H3Reader::new(recv),
+                    H3Writer::new(tx, LABEL),
+                    ctx.clone(),
+                    tag.to_owned(),
+                    Some(user.clone()),
+                    idle,
+                    stop,
+                    force,
+                )
+                .await;
                 let sent = writer.await.map_err(h3_error)?;
                 result?;
                 sent
@@ -209,7 +216,7 @@ async fn handle_stream(
                     .map_err(h3_error)?;
                 // 保留客户端在 200 OK 前发送的乐观 0-RTT 数据帧。
                 let (send, recv) = stream.split();
-                let (tx, rx) = mpsc::channel(8);
+                let (tx, rx) = mpsc::channel(64);
                 let writer = writers.spawn(
                     ctx.children
                         .track_future(pump_h3_write(send, rx, force, wait, LABEL)),

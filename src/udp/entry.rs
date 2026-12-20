@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+async fn write_socks_reply(
+    packet: Packet,
+    expected: &mut Option<SocketAddr>,
+    socket: &UdpSocket,
+    traffic: Option<&Arc<crate::telemetry::UserCounters>>,
+    deadline: &mut Instant,
+    idle: Duration,
+    ctx: &Context,
+) -> io::Result<()> {
+    if let Some(peer) = *expected {
+        let encoded = socks5::encode_datagram(&packet.target, &packet.payload)?;
+        timeout(idle, socket.send_to(&encoded, peer))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP 写入超时"))??;
+        ctx.stats
+            .downlink
+            .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
+        if let Some(traffic) = traffic {
+            traffic.add(false, packet.payload.len());
+        }
+        *deadline = Instant::now() + idle;
+    }
+    Ok(())
+}
+
 pub async fn socks(
     mut control: TcpStream,
     target: Target,
@@ -65,7 +91,10 @@ pub async fn socks(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP 应答超时"))??;
     let mut expected = (target.port != 0).then_some(SocketAddr::new(requested_ip, target.port));
     let user_token = user.map(|name| ctx.user_sessions.token(&inbound, name));
-    let (mut assoc, mut replies) = Association::new(ctx.clone(), inbound);
+    // 突发回包（例如 TrustTunnel `_udp2` 一次收到上千个应答）远超默认 64 包队列；
+    // 入口按批次尽快回写，同时给回包通道至少 256 包的缓冲，避免瞬时打满后丢包。
+    let (reply_tx, mut replies) = mpsc::channel(ctx.limits.udp_queue_packets.max(256));
+    let mut assoc = Association::with_replies(ctx.clone(), inbound, reply_tx, None, None);
     assoc.traffic = traffic.clone();
     let idle = Duration::from_millis(ctx.limits.udp_idle_timeout_ms);
     let mut deadline = Instant::now() + idle;
@@ -139,17 +168,33 @@ pub async fn socks(
                     {
                         ctx.stats.drop_packet();
                     }
+                    for _ in 0..32 {
+                        let Ok(packet) = replies.try_recv() else {
+                            break;
+                        };
+                        write_socks_reply(
+                            packet,
+                            &mut expected,
+                            &socket,
+                            traffic.as_ref(),
+                            &mut deadline,
+                            idle,
+                            &ctx,
+                        )
+                        .await?;
+                    }
                 }
                 Some(packet) = replies.recv() => {
-                    if let Some(peer) = expected {
-                        let encoded = socks5::encode_datagram(&packet.target, &packet.payload)?;
-                        timeout(idle, socket.send_to(&encoded, peer)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP 写入超时"))??;
-                        ctx.stats.downlink.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                        if let Some(traffic) = &traffic {
-                            traffic.add(false, packet.payload.len());
-                        }
-                        deadline = Instant::now() + idle;
-                    }
+                    write_socks_reply(
+                        packet,
+                        &mut expected,
+                        &socket,
+                        traffic.as_ref(),
+                        &mut deadline,
+                        idle,
+                        &ctx,
+                    )
+                    .await?;
                 }
             }
         }

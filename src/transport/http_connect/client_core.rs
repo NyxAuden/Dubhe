@@ -32,7 +32,7 @@ use crate::{
 
 pub(crate) const MAX_HEAD: usize = 8192;
 pub(crate) const MAX_BLOCK: usize = 16 * 1024;
-pub(crate) const WRITE_QUEUE: usize = 8;
+pub(crate) const WRITE_QUEUE: usize = 64;
 
 pub(crate) type H3Send = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub(crate) type H3Recv = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
