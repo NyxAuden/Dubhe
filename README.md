@@ -53,9 +53,9 @@ flowchart LR
 
     subgraph KERNEL["Dubhe 单进程内核 (Config Schema v2)"]
         direction LR
-        IN["Inbounds (16 种协议)<br/>× Transport (7 具名 + raw)<br/>× Security (TLS / ECH / kTLS / REALITY)"]
+        IN["Inbounds (18 种协议)<br/>× Transport (7 具名 + raw)<br/>× Security (TLS / ECH / kTLS / REALITY)"]
         CORE["Sniffer (TLS / HTTP / QUIC)<br/>Router (GeoSite / GeoIP / MMDB / SRS)<br/>Admission · Per-User Stats & Quotas"]
-        OUT["Outbounds (19 种类型)<br/>Direct / Reject · 14 代理协议 · Chaining<br/>selector · urltest · reverse"]
+        OUT["Outbounds (21 种类型)<br/>Direct / Reject · 16 代理协议 · Chaining<br/>selector · urltest · reverse"]
         AUX["Control & Services<br/>DNS (UDP/DoT/DoH) · Loopback Admin API<br/>Services (nw3_egress / reverse_bridge)"]
         IN --> CORE --> OUT
         CORE -.-> AUX
@@ -87,7 +87,7 @@ flowchart LR
 
 ## 协议与传输能力矩阵
 
-### 入站协议（16 种）
+### 入站协议（18 种）
 
 | 协议类型 (`type`) | 核心能力与支持边界 | 技术文档 |
 | :--- | :--- | :--- |
@@ -101,6 +101,8 @@ flowchart LR
 | `snell` | Snell v4 / v5（支持 `http` / `tls` 混淆）、Snell v6（`default` / `unshaped` / `unsafe-raw` 模式与按用户 `userkey`） | [snell.md](docs/snell.md) |
 | `shadowtls` | ShadowTLS v3、`strict_mode`、SNI 映射与 `wildcard_sni`；`detour` 仅支持同配置内明文 TCP 入站（`shadowsocks` / `snell` / `socks5` / `http` / `mixed` / 明文 `vmess`） | [shadowtls.md](docs/shadowtls.md) |
 | `naive` | HTTP/1.1（可选 `h1_padding` + UoT）、HTTP/2、HTTP/3 (QUIC)、TLS ECH、Linux kTLS | [naive-h3-development.md](docs/naive-h3-development.md) |
+| `trusttunnel` | HTTP/2 over TLS 与同端口 HTTP/3 (QUIC) CONNECT、`_udp2` 四元组多路复用 UDP、`_check` 探活、TLS ECH、Linux kTLS、官方 `tt://` Deep Link 导出 | [trusttunnel.md](docs/trusttunnel.md) |
+| `sudoku` | 4×4 数独表低熵 / ASCII / 自定义布局混淆、Ed25519 分裂私钥、KIP + AEAD 记录层、PackedDownlink、UoT UDP、Multiplex、HTTPMask（`legacy`/`stream`/`poll`/`auto`/`ws`）与主动探测回落 | [sudoku.md](docs/sudoku.md) |
 | `wireguard` | 纯用户态 `smoltcp` + Noise_IKpsk2，零内核 TUN 依赖；支持 AmneziaWG（AWG v1.0 / v1.5 / v2.0）混淆参数 | [wireguard-server.md](docs/wireguard-server.md) |
 | `nw3` | Nowhere v3.6.2 Portal（Morph `grade` / `cipher`）；`out: "direct"` 默认经内置回环中继进入 `route`/`limits`/`/stats`<sup>1</sup> | [nw3.md](docs/nw3.md) |
 | `socks5` | CONNECT、UDP ASSOCIATE、BIND；支持用户名密码认证 | [usage.md](docs/usage.md) |
@@ -117,7 +119,7 @@ flowchart LR
 | **入站传输层**（7 种具名 + 隐式 `raw` TCP = 8 种承载） | `raw`（默认 TCP）、`ws`（含 early data）、`grpc`（单流/多流）、`xhttp`（H1 / H2 / H3；`stream-one` / `stream-up` / `packet-up` / `auto`）、`httpupgrade`、`kcp`（mKCP over UDP）、`http`（V2Ray H2）、`quic`（V2Ray QUIC） |
 | **出站传输层**（6 种具名 + 隐式 `raw` TCP = 7 种承载） | `raw`、`ws`、`grpc`、`httpupgrade`、`xhttp`（含 `download_settings`）、`kcp`、`quic`（不含 V2Ray `http` 出站） |
 | **TLS / ECH / kTLS / REALITY** | - **TLS 1.2/1.3**（`rustls` + `aws-lc-rs`），支持 `SIGHUP` 热轮换<br>- **RFC 9849 服务端 ECH**：支持 `previous_keys` 平滑轮换与 `dubhe ech-keygen`<br>- **Linux kTLS**（`kernel_tx`/`kernel_rx`）：仅适用于非 RAW-VLESS、非 NW3 的 TCP+TLS 入站<br>- **REALITY**：支持 `X25519` + 后量子混合 `X25519MLKEM768`、可选 **ML-DSA-65** 签名校验与 `strict_fallback_sni`；仅支持 `raw`、`grpc` 与非 H3 `xhttp`<br>- **明文 `fallbacks`**：仅适用于 RAW TCP + TLS 的 `vless` / `trojan` / `anytls`（不与 Vision、VLESS Encryption 或 REALITY 混用） |
-| **出站类型（19 种）** | - **内建（2）**：`direct`（支持 `bind_address` / Linux `IP_BIND_ADDRESS_NO_PORT`）、`reject`<br>- **代理协议（14）**：`socks5`、`http`、`vless`、`vmess`、`trojan`、`shadowsocks`、`anytls`、`snell`、`naive`、`shadowtls`、`hysteria2`、`tuic`、`nw3-vector`、`wireguard`（单/多 peer LPM 路由）<br>- **策略与反向（3）**：`selector`、`urltest`、`reverse`（反向 Mux Portal）<br>- **多跳链式出站（`via`）**：支持 TCP 代理出站链式串联（不含 UDP 底层出站） |
+| **出站类型（21 种）** | - **内建（2）**：`direct`（支持 `bind_address` / Linux `IP_BIND_ADDRESS_NO_PORT`）、`reject`<br>- **代理协议（16）**：`socks5`、`http`、`vless`、`vmess`、`trojan`、`shadowsocks`、`anytls`、`snell`、`naive`、`trusttunnel`、`sudoku`、`shadowtls`、`hysteria2`、`tuic`、`nw3-vector`、`wireguard`（单/多 peer LPM 路由）<br>- **策略与反向（3）**：`selector`、`urltest`、`reverse`（反向 Mux Portal）<br>- **多跳链式出站（`via`）**：支持 TCP 代理出站链式串联（不含 UDP 底层出站） |
 | **后台服务（2 种）** | 顶层 `services` 支持 `nw3_egress` 与 `reverse_bridge`（`dns` 与 `api` 为独立顶层配置段） |
 | **路由、嗅探与 DNS** | 首包嗅探（多记录 TLS / HTTP / RFC 9000 QUIC）、外部地理数据集（`geosite:` / `geoip:` / `mmdb:` / `rule_set:`）、加密 DNS（UDP / DoT / DoH + Singleflight + 乐观缓存）、PROXY Protocol v1/v2、RFC 8305 Happy Eyeballs 双栈竞速 |
 
@@ -165,7 +167,7 @@ cd Dubhe
 cargo build --locked --release --bin dubhe
 ```
 
-**按 Feature 裁剪构建**：默认构建启用全部 18 个生产 Feature；如需精简二进制，可使用 `--no-default-features` 按需组合：
+**按 Feature 裁剪构建**：默认构建启用全部 20 个生产 Feature；如需精简二进制，可使用 `--no-default-features` 按需组合：
 
 ```bash
 # 仅启用基础入站（SOCKS5 / HTTP / Mixed / Dokodemo-door）
@@ -189,7 +191,7 @@ cargo build --locked --release --bin dubhe --no-default-features --features stan
 
 > `examples/` 目录提供 **63 个**配置模板（其中 8 个无需外部证书或占位符即可直接通过 `dubhe check`，其余模板用于演示证书、地理数据、REALITY、ECH 及策略组配置，部署至公网前必须替换其中的凭据与路径占位符）。
 
-### 命令行子命令（7 项）
+### 命令行子命令（8 项）
 
 | 子命令 | 说明 | 所需 Feature |
 | :--- | :--- | :--- |
@@ -199,6 +201,7 @@ cargo build --locked --release --bin dubhe --no-default-features --features stan
 | `dubhe convert --from xray --input <in> --output <out>` | 从 Xray JSON 显式迁移至 Dubhe Schema v2（拒绝静默丢弃字段） | `tools` |
 | `dubhe ech-keygen --public-name <domain> [--config-id <u8>]` | 生成 RFC 9849 ECH HPKE 密钥对与 `ECHConfigList` | 默认内置 |
 | `dubhe mldsa65-keygen` | 生成 REALITY ML-DSA-65 服务端种子与客户端校验公钥 | 默认内置 |
+| `dubhe sudoku-keygen [--split-from <master_key>]` | 生成 Sudoku Ed25519 主密钥、服务端公钥与客户端分裂私钥 | `sudoku` |
 | `dubhe version` | 输出构建版本与启用的编译期 Feature 列表 | 默认内置 |
 
 ### 生产配置示例：REALITY 防回源探测 (`strict_fallback_sni`)
