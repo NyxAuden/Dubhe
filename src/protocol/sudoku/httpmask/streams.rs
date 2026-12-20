@@ -211,6 +211,7 @@ pub(super) struct ChunkedBodyStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     write_plain_len: usize,
+    shutdown_queued: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ChunkedBodyStream<S> {
@@ -230,6 +231,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ChunkedBodyStream<S> {
             write_buf: Vec::new(),
             write_pos: 0,
             write_plain_len: 0,
+            shutdown_queued: false,
         }
     }
 }
@@ -385,9 +387,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ChunkedBodyStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.write_pos >= this.write_buf.len() {
-            this.write_buf = b"0\r\n\r\n".to_vec();
-            this.write_pos = 0;
+        if !this.shutdown_queued {
+            this.write_buf.extend_from_slice(b"0\r\n\r\n");
+            this.shutdown_queued = true;
         }
         while this.write_pos < this.write_buf.len() {
             let n = std::task::ready!(

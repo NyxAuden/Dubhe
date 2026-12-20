@@ -486,8 +486,15 @@ impl TunnelServer {
                             .map(|_| buf)
                     };
                     let raw = br.into_inner().inner;
-                    let Ok(raw_body) = body else {
-                        return respond_and_close(raw, 400, "bad request").await;
+                    let raw_body = match body {
+                        Ok(raw_body) => raw_body,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::InvalidData
+                                && err.to_string().contains("too large") =>
+                        {
+                            return respond_and_close(raw, 413, "too large").await;
+                        }
+                        Err(_) => return respond_and_close(raw, 400, "bad request").await,
                     };
                     if raw_body.len() > MAX_UPLOAD_BYTES {
                         return respond_and_close(raw, 413, "too large").await;

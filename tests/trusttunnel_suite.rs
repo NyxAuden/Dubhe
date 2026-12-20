@@ -559,14 +559,24 @@ impl Drop for ChildGuard {
 
 async fn wait_for_tcp(addr: SocketAddr, child: &mut ChildGuard) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut tcp_ready_at: Option<tokio::time::Instant> = None;
     while tokio::time::Instant::now() < deadline {
         if let Some(status) = child.child.try_wait()? {
             bail!("mihomo exited early ({status}):\n{}", child.log());
         }
-        if TcpStream::connect(addr).await.is_ok() {
-            return Ok(());
+        if tcp_ready_at.is_none() && TcpStream::connect(addr).await.is_ok() {
+            tcp_ready_at = Some(tokio::time::Instant::now());
         }
-        sleep(Duration::from_millis(50)).await;
+        if let Some(ready_at) = tcp_ready_at {
+            // mihomo opens mixed-port ~25ms before its proxy providers finish initializing.
+            if child.log().contains("Start initial compatible provider")
+                || ready_at.elapsed() >= Duration::from_millis(500)
+            {
+                sleep(Duration::from_millis(20)).await;
+                return Ok(());
+            }
+        }
+        sleep(Duration::from_millis(25)).await;
     }
     bail!("mihomo did not listen on {addr}:\n{}", child.log());
 }
