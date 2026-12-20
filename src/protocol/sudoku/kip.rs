@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::{
     codec::{ObfsStream, PureDecoder},
     ed25519::{derive_psk_directional_bases, derive_session_directional_bases},
-    record::{AeadMethod, RecordStream},
+    record::{AeadMethod, RecordStream, open_first_record_frame},
     table::Table,
 };
 
@@ -350,6 +350,30 @@ enum ProbeResult {
     Mismatch,
 }
 
+fn decode_until(
+    dec: &mut PureDecoder,
+    probe: &[u8],
+    pos: &mut usize,
+    decoded: &mut Vec<u8>,
+    tmp: &mut [u8],
+    limit: usize,
+) -> Result<(), ()> {
+    while *pos < probe.len() && decoded.len() < limit {
+        let need = (limit - decoded.len()).min(tmp.len());
+        match dec.decode_into(&probe[*pos..], &mut tmp[..need]) {
+            Ok((n, c)) => {
+                decoded.extend_from_slice(&tmp[..n]);
+                *pos += c;
+                if c == 0 {
+                    break;
+                }
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
 fn probe_handshake_bytes(
     probe: &[u8],
     table: &Arc<Table>,
@@ -357,25 +381,24 @@ fn probe_handshake_bytes(
     seed: &str,
 ) -> ProbeResult {
     let mut dec = PureDecoder::new(table.uplink.clone());
-    let mut plain = vec![0u8; 256];
-    let mut out_len = 0usize;
+    let mut decoded = Vec::with_capacity(256);
     let mut pos = 0usize;
-    while pos < probe.len() && out_len < plain.len() {
-        match dec.decode_into(&probe[pos..], &mut plain[out_len..]) {
-            Ok((n, c)) => {
-                out_len += n;
-                pos += c;
-                if c == 0 {
-                    break;
-                }
-            }
-            Err(_) => return ProbeResult::Mismatch,
-        }
-    }
-    let decoded = &plain[..out_len];
+    let mut tmp = [0u8; 512];
 
     let msg_bytes = match method {
         AeadMethod::None => {
+            if decode_until(
+                &mut dec,
+                probe,
+                &mut pos,
+                &mut decoded,
+                &mut tmp,
+                KIP_HEADER_SIZE,
+            )
+            .is_err()
+            {
+                return ProbeResult::Mismatch;
+            }
             if decoded.len() < KIP_HEADER_SIZE {
                 return ProbeResult::NeedMore;
             }
@@ -383,12 +406,20 @@ fn probe_handshake_bytes(
                 return ProbeResult::Mismatch;
             }
             let n = u16::from_be_bytes([decoded[4], decoded[5]]) as usize;
-            if decoded.len() < KIP_HEADER_SIZE + n {
+            let full_len = KIP_HEADER_SIZE + n;
+            if decode_until(&mut dec, probe, &mut pos, &mut decoded, &mut tmp, full_len).is_err() {
+                return ProbeResult::Mismatch;
+            }
+            if decoded.len() < full_len {
                 return ProbeResult::NeedMore;
             }
-            decoded[..KIP_HEADER_SIZE + n].to_vec()
+            decoded.truncate(full_len);
+            decoded
         }
         AeadMethod::Aes128Gcm | AeadMethod::ChaCha20Poly1305 => {
+            if decode_until(&mut dec, probe, &mut pos, &mut decoded, &mut tmp, 2).is_err() {
+                return ProbeResult::Mismatch;
+            }
             if decoded.len() < 2 {
                 return ProbeResult::NeedMore;
             }
@@ -396,32 +427,19 @@ fn probe_handshake_bytes(
             if !(12 + 16..=65535).contains(&body_len) {
                 return ProbeResult::Mismatch;
             }
-            // 解码出足够字节后直接用 RecordStream 在内存中解包验证
-            let mut full_decoded = Vec::with_capacity(2 + body_len);
-            let mut d2 = PureDecoder::new(table.uplink.clone());
-            let mut p2 = 0usize;
-            let mut tmp = [0u8; 512];
-            while p2 < probe.len() && full_decoded.len() < 2 + body_len {
-                match d2.decode_into(&probe[p2..], &mut tmp) {
-                    Ok((n, c)) => {
-                        full_decoded.extend_from_slice(&tmp[..n]);
-                        p2 += c;
-                        if c == 0 {
-                            break;
-                        }
-                    }
-                    Err(_) => return ProbeResult::Mismatch,
-                }
+            let full_len = 2 + body_len;
+            if decode_until(&mut dec, probe, &mut pos, &mut decoded, &mut tmp, full_len).is_err() {
+                return ProbeResult::Mismatch;
             }
-            if full_decoded.len() < 2 + body_len {
+            if decoded.len() < full_len {
                 return ProbeResult::NeedMore;
             }
             let (psk_c2s, _psk_s2c) = derive_psk_directional_bases(seed);
-            let Ok(msg) = sync_open_first_record(&full_decoded[..2 + body_len], method, &psk_c2s)
-            else {
-                return ProbeResult::Mismatch;
-            };
-            msg
+            match open_first_record_frame(method, &psk_c2s, &decoded[..full_len]) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return ProbeResult::NeedMore,
+                Err(_) => return ProbeResult::Mismatch,
+            }
         }
     };
 
@@ -442,48 +460,6 @@ fn probe_handshake_bytes(
         return ProbeResult::Mismatch;
     }
     ProbeResult::Match
-}
-
-fn sync_open_first_record(
-    frame: &[u8],
-    method: AeadMethod,
-    base_recv: &[u8; 32],
-) -> io::Result<Vec<u8>> {
-    use aws_lc_rs::{
-        aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
-        hmac,
-    };
-    if frame.len() < 2 + 12 + 16 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short"));
-    }
-    let body = &frame[2..];
-    let mut header = [0u8; 12];
-    header.copy_from_slice(&body[..12]);
-    let epoch = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    let key = hmac::Key::new(hmac::HMAC_SHA256, base_recv);
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(b"sudoku-record:");
-    ctx.update(method.as_str().as_bytes());
-    ctx.update(&epoch.to_be_bytes());
-    let tag = ctx.sign();
-    let unbound = match method {
-        AeadMethod::Aes128Gcm => UnboundKey::new(&aead::AES_128_GCM, &tag.as_ref()[..16]),
-        AeadMethod::ChaCha20Poly1305 => {
-            UnboundKey::new(&aead::CHACHA20_POLY1305, &tag.as_ref()[..32])
-        }
-        AeadMethod::None => return Ok(frame.to_vec()),
-    }
-    .map_err(|_| io::Error::other("key"))?;
-    let aead_key = LessSafeKey::new(unbound);
-    let mut buf = body[12..].to_vec();
-    let plain = aead_key
-        .open_in_place(
-            Nonce::assume_unique_for_key(header),
-            Aad::from(header),
-            &mut buf,
-        )
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad tag"))?;
-    Ok(plain.to_vec())
 }
 
 pub(crate) async fn select_table_by_probe<S: AsyncRead + Unpin>(

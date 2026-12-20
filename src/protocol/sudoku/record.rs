@@ -75,6 +75,48 @@ fn build_aead_key(base: &[u8; 32], epoch: u32, method: AeadMethod) -> io::Result
     Ok(LessSafeKey::new(unbound))
 }
 
+/// 无状态解包首帧记录（复用 `build_aead_key` 派生 epoch 密钥并校验 AEAD Tag）。
+/// - `AeadMethod::None` 直接返回 `Ok(Some(wire.to_vec()))`；
+/// - `wire` 不足完整帧时返回 `Ok(None)` 供多表探测继续读更多字节。
+pub(crate) fn open_first_record_frame(
+    method: AeadMethod,
+    base_recv: &[u8; 32],
+    wire: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    if method == AeadMethod::None {
+        return Ok(Some(wire.to_vec()));
+    }
+    if wire.len() < 2 {
+        return Ok(None);
+    }
+    let body_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+    if !(RECORD_HEADER_SIZE + AEAD_TAG_LEN..=MAX_FRAME_BODY_SIZE).contains(&body_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid record frame length",
+        ));
+    }
+    if wire.len() < 2 + body_len {
+        return Ok(None);
+    }
+    let body = &wire[2..2 + body_len];
+    let mut header = [0u8; RECORD_HEADER_SIZE];
+    header.copy_from_slice(&body[..RECORD_HEADER_SIZE]);
+    let epoch = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let key = build_aead_key(base_recv, epoch, method)?;
+    let mut buf = body[RECORD_HEADER_SIZE..].to_vec();
+    let plain_len = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(header),
+            Aad::from(header),
+            &mut buf,
+        )
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad tag"))?
+        .len();
+    buf.truncate(plain_len);
+    Ok(Some(buf))
+}
+
 fn random_non_zero_non_max_u32() -> io::Result<u32> {
     let mut b = [0u8; 4];
     loop {
