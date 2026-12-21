@@ -6,11 +6,11 @@ Dubhe 原生实现 **TrustTunnel**（HTTP/2 over TLS 与 HTTP/3 over QUIC 的全
 
 | 能力维度 | 入站 (`type: "trusttunnel"`) | 出站 (`type: "trusttunnel"`) |
 | :--- | :--- | :--- |
-| **HTTP/2 over TLS** | 强制 TLS 1.2/1.3，严格协商 ALPN `h2`；支持 RFC 9849 **ECH**、Linux **kTLS** 与 `proxy_protocol` | 支持 TLS / SNI / 自定义 CA / SHA-256 证书钉扎 / TCP `via` 链式出站 |
-| **HTTP/3 over QUIC** | 同端口开启 `h3: true`（ALPN `h3`，`max_early_data_size = 0`，支持 ECH 与证书热重载） | 开启 `quic: true`（ALPN `h3`，不支持嵌入 TCP `via` 链） |
-| **认证机制** | `Proxy-Authorization: Basic <base64(username:password)>`；SHA-256 + 常量时间校验；支持零停机热重载增删用户与吊销 | 自动编码 Basic 认证头并标记敏感头 |
-| **控制与数据路由** | - `_check` → `200 OK` 健康探活<br>- `_icmp` → `501 Not Implemented`<br>- `_udp2` → 多路复用 UDP 流<br>- `<host>:<port>` → TCP CONNECT（保留 0-RTT 乐观首帧）<br>- 非 `CONNECT` → `405 Method Not Allowed`；认证失败 → `407 Proxy Authentication Required` | TCP 连接走 `<host>:<port>`；UDP 流量走 `_udp2`（支持域名目标先 DNS 解析） |
-| **`_udp2` 多路复用 UDP** | 16B 统一 IP 编码（IPv4 零前缀，显式优先保留 `::1` 为 IPv6）；按四元组 `(src, dst)` 维护每流有界 256 条 NAT 映射（默认 120s 空闲清理），同时兼容 Mihomo（`0.0.0.0:0` 多目标）与官方客户端（虚拟 TUN 四元组） | 原生封装 Client→Server `_udp2` 帧并解析 Server→Client 回包 |
+| **HTTP/2 over TLS** | 强制 TLS 1.2/1.3，严格协商 ALPN `h2`；支持 RFC 9849 **ECH**、Linux **kTLS** 与 `proxy_protocol` | 支持 TLS / SNI / 自定义 CA / SHA-256 证书钉扎 / TCP `via` 链式出站；内置 `TrustTunnelPool` 多路复用连接池（每池至多 8 连接 × 64 并发流） |
+| **HTTP/3 over QUIC** | 同端口开启 `h3: true`（ALPN `h3`，`max_early_data_size = 0`，支持 ECH 与证书热重载） | 开启 `quic: true`（ALPN `h3`，复用连接池，不支持嵌入 TCP `via` 链） |
+| **认证机制** | `Proxy-Authorization: Basic <base64(username:password)>`；预哈希 SHA-256 + 常量时间校验；支持零停机热重载增删用户与吊销 | 自动编码 Basic 认证头并标记敏感头（H2 敏感头 / H3 QPACK `0x30` `N=1` 不索引前缀） |
+| **控制与数据路由** | - `_check` → `200 OK` 健康探活<br>- `_icmp` → `501 Not Implemented`<br>- `_udp2` → 多路复用 UDP 流<br>- `<host>:<port>` → TCP CONNECT（保留 0-RTT 乐观首帧）<br>- 非 `CONNECT` → `405 Method Not Allowed`；认证失败 → `407 Proxy Authentication Required` | TCP 连接走 `<host>:<port>`；UDP 流量走 `_udp2`（支持域名目标先 DNS 解析，30s 缓存） |
+| **`_udp2` 多路复用 UDP** | 16B 统一 IP 编码（IPv4 零前缀，显式优先保留 `::1` 为 IPv6）；读写解耦（独立 `writer` 任务按 64 KiB / 64 包合批回写，读循环严格保持 cancel-safe 无帧错位）；按四元组 `(src, dst)` 维护每流有界 256 条 NAT 映射（默认 120s 空闲自退）并严格受 `limits.udp_queue_bytes` 字节预算保护，同时兼容 Mihomo（`0.0.0.0:0` 多目标）与官方客户端（虚拟 TUN 四元组） | 原生封装 Client→Server `_udp2` 帧并解析 Server→Client 回包 |
 
 ## 2. 配置示例（Schema v2）
 

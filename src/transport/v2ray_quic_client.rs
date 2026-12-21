@@ -63,10 +63,12 @@ impl Drop for State {
 }
 
 /// 专用连接的所有权租约；最后一条业务流丢弃时关闭 QUIC。
+#[cfg(feature = "transport-http")]
 pub(crate) struct DedicatedConnection {
     state: Arc<State>,
 }
 
+#[cfg(feature = "transport-http")]
 impl DedicatedConnection {
     pub(crate) fn connection(&self) -> quinn::Connection {
         self.state.connection.clone()
@@ -86,11 +88,13 @@ impl DedicatedConnection {
     }
 }
 
+#[cfg(feature = "transport-http")]
 struct LeasedStream<S> {
     inner: S,
     _lease: DedicatedConnection,
 }
 
+#[cfg(feature = "transport-http")]
 impl<S: AsyncRead + Unpin> AsyncRead for LeasedStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -101,6 +105,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for LeasedStream<S> {
     }
 }
 
+#[cfg(feature = "transport-http")]
 impl<S: AsyncWrite + Unpin> AsyncWrite for LeasedStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -137,6 +142,10 @@ impl ClientPrepared {
     ///
     /// `V2rayQuic` 描述的是服务端视角；出站复用同一组字段限制空闲超时、
     /// 保活间隔与单连接并发双向流数量。
+    #[cfg_attr(
+        not(any(feature = "transport-quic", feature = "transport-http")),
+        allow(dead_code)
+    )]
     pub(crate) fn with_quic(tls: Arc<ClientConfig>, server_name: String, quic: &V2rayQuic) -> Self {
         let keep_alive =
             (quic.keep_alive_ms > 0).then(|| Duration::from_millis(quic.keep_alive_ms));
@@ -149,6 +158,10 @@ impl ClientPrepared {
         )
     }
 
+    #[cfg_attr(
+        not(any(feature = "transport-quic", feature = "transport-http")),
+        allow(dead_code)
+    )]
     fn with_options(
         tls: Arc<ClientConfig>,
         server_name: String,
@@ -193,6 +206,7 @@ impl ClientPrepared {
     }
 
     /// HTTP/3 会接管连接的控制流；每个 XHTTP 隧道使用专用连接。
+    #[cfg(feature = "transport-http")]
     pub(crate) async fn open_dedicated_at(
         &self,
         peer: SocketAddr,

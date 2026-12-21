@@ -395,17 +395,7 @@ impl Framing {
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "vless",
-        feature = "vmess",
-        feature = "trojan",
-        feature = "shadowsocks",
-        feature = "anytls",
-        feature = "naive"
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "vless", feature = "trojan")), allow(dead_code))]
 pub(super) async fn framed<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     ctx: Arc<Context>,

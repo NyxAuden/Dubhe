@@ -463,7 +463,8 @@ impl MuxSession {
             cancel.clone(),
         );
         let reader_fut = async move {
-            let mut last_reset_sid: u32 = 0;
+            let mut recent_resets = [0u32; 8];
+            let mut recent_reset_pos = 0usize;
             loop {
                 let (ft, sid, payload) = tokio::select! {
                     _ = cancel_r.cancelled() => break,
@@ -514,8 +515,9 @@ impl MuxSession {
                             continue;
                         }
                         let Some(st) = lock_unpoisoned(&streams_r).get(&sid).cloned() else {
-                            if sid != last_reset_sid {
-                                last_reset_sid = sid;
+                            if !recent_resets.contains(&sid) {
+                                recent_resets[recent_reset_pos] = sid;
+                                recent_reset_pos = (recent_reset_pos + 1) % recent_resets.len();
                                 let _ = write_tx_r.try_send((MUX_FRAME_RESET, sid, Vec::new()));
                             }
                             continue;
