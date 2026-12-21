@@ -1441,7 +1441,7 @@ use dial::{interleave_address_families, race_dial_with};
 pub(crate) use relay::relay_direct_tcp;
 #[cfg(any(feature = "trojan", feature = "vless"))]
 pub(crate) use relay::relay_server_tls;
-#[cfg(feature = "anytls")]
+#[cfg(any(feature = "anytls", feature = "sudoku"))]
 pub(crate) use relay::relay_sized;
 pub use relay::{copy_with_idle, relay};
 pub use stream::{AsyncStream, Upstream};
