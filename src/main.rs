@@ -535,6 +535,7 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
     };
     let mut reload = server.reload_handle();
     let mut hot = server.hot_reload_handle();
+    let mut current_stats = server.stats();
     let mut running = tokio::spawn(server.run(stop.clone()));
     let mut draining: Option<tokio::task::JoinHandle<Result<()>>> = None;
     loop {
@@ -685,10 +686,29 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     }
                 }
                 // 限制最多保留 1 代排空中的旧实例，避免高频 SIGHUP 无限叠加内存。
-                if let Some(old) = draining.take()
-                    && let Ok(Err(error)) = old.await
-                {
-                    tracing::error!(event = "reload_drain", reason = %error);
+                if let Some(mut old) = draining.take() {
+                    let mut exit = false;
+                    tokio::select! {
+                        biased;
+                        _ = interrupt.recv() => {
+                            old.abort();
+                            let _ = old.await;
+                            exit = true;
+                        }
+                        _ = terminate.recv() => {
+                            old.abort();
+                            let _ = old.await;
+                            exit = true;
+                        }
+                        res = &mut old => {
+                            if let Ok(Err(error)) = res {
+                                tracing::error!(event = "reload_drain", reason = %error);
+                            }
+                        }
+                    }
+                    if exit {
+                        break;
+                    }
                 }
 
                 if can_overlap_rebind(&config, &new_config) {
@@ -712,7 +732,13 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                             continue;
                         }
                     };
-                    let next = match Server::bind_without_api(new_config.clone(), true).await {
+                    let next = match Server::bind_without_api_with_stats(
+                        new_config.clone(),
+                        true,
+                        Some(current_stats.clone()),
+                    )
+                    .await
+                    {
                         Ok(server) => server,
                         Err(error) => {
                             tracing::error!(event = "reload_bind", reason = %error);
@@ -750,6 +776,11 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                         }
                     }
                     if started_ok {
+                        current_stats.set_timeouts(
+                            new_config.limits.idle_timeout_ms,
+                            new_config.limits.uplink_only_ms,
+                            new_config.limits.downlink_only_ms,
+                        );
                         if let Err(error) = commit_api_transition(
                             &mut persistent_admin,
                             pending_api,
@@ -878,6 +909,7 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                         )
                     }
                 };
+                let next_stats = next.stats();
                 let next_binding = PersistentAdmin::binding(&next);
                 if let Err(error) = commit_api_transition(
                     &mut persistent_admin,
@@ -890,6 +922,7 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     tracing::error!(event = "rollback_failed", reason = %error);
                     return Err(error);
                 }
+                current_stats = next_stats;
                 // 终态等新监听 ready 再提交，避免把「拿到 socket」报成「已启动」。
                 let (result, error_code, deployment_id) = outcome;
                 apply.stage_commit(attempt, ApplyMode::Rebind, result, error_code, deployment_id);
@@ -930,8 +963,23 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
     let run_result = running
         .await
         .map_err(|error| anyhow::anyhow!("服务端任务异常退出: {error}"))?;
-    if let Some(old) = draining.take() {
-        let _ = old.await;
+    if let Some(mut old) = draining.take() {
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => {
+                old.abort();
+                let _ = old.await;
+            }
+            _ = terminate.recv() => {
+                old.abort();
+                let _ = old.await;
+            }
+            res = &mut old => {
+                if let Ok(Err(error)) = res {
+                    tracing::error!(event = "reload_drain", reason = %error);
+                }
+            }
+        }
     }
     if let Some(admin) = persistent_admin.take() {
         admin.shutdown().await;

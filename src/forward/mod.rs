@@ -265,6 +265,15 @@ fn prepare_extensions(config: &Config) -> anyhow::Result<Extensions> {
 
 impl Context {
     pub fn new(config: &Config) -> anyhow::Result<Self> {
+        let stats = Arc::new(Stats::with_timeouts(
+            config.limits.idle_timeout_ms,
+            config.limits.uplink_only_ms,
+            config.limits.downlink_only_ms,
+        ));
+        Self::new_with_stats(config, stats)
+    }
+
+    pub(crate) fn new_with_stats(config: &Config, stats: Arc<Stats>) -> anyhow::Result<Self> {
         let router = Router::new(config)?;
         let budgets = BudgetPool::new();
         budgets.get_or_create(XHTTP_BYTES_BUDGET, config.limits.xhttp_buffer_bytes);
@@ -278,11 +287,7 @@ impl Context {
                 config.limits.max_dns_queries,
                 Duration::from_millis(config.limits.dns_timeout_ms),
             )?,
-            stats: Arc::new(Stats::with_timeouts(
-                config.limits.idle_timeout_ms,
-                config.limits.uplink_only_ms,
-                config.limits.downlink_only_ms,
-            )),
+            stats,
             udp_slots: Arc::new(Semaphore::new(config.limits.max_udp_associations)),
             udp_bytes: Arc::new(Semaphore::new(config.limits.udp_queue_bytes)),
             budgets,

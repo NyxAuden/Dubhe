@@ -75,17 +75,33 @@ pub(super) struct BindState<'a> {
 
 impl Server {
     pub async fn bind(config: Config) -> Result<Self> {
-        Self::bind_with_options(config, false, true, udp::dual_stack_socket).await
+        Self::bind_with_options(config, false, true, None, udp::dual_stack_socket).await
     }
 
     /// 带可选 Linux `SO_REUSEPORT` 标记的绑定入口（供测试与自定义协调器使用）。
     pub async fn bind_with_reuse_port(config: Config, reuse_port: bool) -> Result<Self> {
-        Self::bind_with_options(config, reuse_port, true, udp::dual_stack_socket).await
+        Self::bind_with_options(config, reuse_port, true, None, udp::dual_stack_socket).await
     }
 
     /// 跳过内部 `api` 监听绑定（由外部 [`crate::PersistentAdmin`] 跨 Rebind 持久持有）。
     pub async fn bind_without_api(config: Config, reuse_port: bool) -> Result<Self> {
-        Self::bind_with_options(config, reuse_port, false, udp::dual_stack_socket).await
+        Self::bind_without_api_with_stats(config, reuse_port, None).await
+    }
+
+    /// 跳过内部 `api` 监听绑定，并可选复用既有的 `Arc<Stats>`（供重叠重绑保留排空期流量与软配额）。
+    pub async fn bind_without_api_with_stats(
+        config: Config,
+        reuse_port: bool,
+        shared_stats: Option<Arc<crate::telemetry::Stats>>,
+    ) -> Result<Self> {
+        Self::bind_with_options(
+            config,
+            reuse_port,
+            false,
+            shared_stats,
+            udp::dual_stack_socket,
+        )
+        .await
     }
 
     #[allow(dead_code)]
@@ -93,20 +109,24 @@ impl Server {
         config: Config,
         probe: fn() -> io::Result<UdpSocket>,
     ) -> Result<Self> {
-        Self::bind_with_options(config, false, true, probe).await
+        Self::bind_with_options(config, false, true, None, probe).await
     }
 
     async fn bind_with_options(
         config: Config,
         reuse_port: bool,
         bind_api: bool,
+        shared_stats: Option<Arc<crate::telemetry::Stats>>,
         #[cfg_attr(not(feature = "shadowsocks"), allow(unused_variables))] probe: fn()
             -> io::Result<
             UdpSocket,
         >,
     ) -> Result<Self> {
         Self::check_without_router(&config)?;
-        let context = Arc::new(Context::new(&config)?);
+        let context = Arc::new(match shared_stats {
+            Some(stats) => Context::new_with_stats(&config, stats)?,
+            None => Context::new(&config)?,
+        });
         // 共享槽在 run 启动时初始化；bind 到 run 之间库调用方仍可通过
         // `Arc::get_mut` 注入 DNS 等测试依赖。
         let shared = crate::forward::SharedContext::new();
@@ -260,5 +280,69 @@ impl Server {
             apply: None,
             ready: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_socks_config(idle_ms: u64, uplink_only_ms: u64, downlink_only_ms: u64) -> Config {
+        let json = serde_json::json!({
+            "version": 2,
+            "inbounds": [
+                {"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"default": "direct"},
+            "limits": {
+                "idle_timeout_ms": idle_ms,
+                "uplink_only_ms": uplink_only_ms,
+                "downlink_only_ms": downlink_only_ms
+            }
+        });
+        Config::from_json(&json.to_string()).expect("测试配置应有效")
+    }
+
+    #[tokio::test]
+    async fn bind_without_api_with_stats_shares_stats_without_mutating_timeouts() {
+        let shared = Arc::new(Stats::with_timeouts(1_111, 2_222, 3_333));
+        let cfg1 = minimal_socks_config(1_111, 2_222, 3_333);
+        let cfg2 = minimal_socks_config(4_444, 5_555, 6_666);
+
+        let s1 = Server::bind_without_api_with_stats(cfg1, false, Some(shared.clone()))
+            .await
+            .expect("首个实例绑定应成功");
+        let s2 = Server::bind_without_api_with_stats(cfg2, false, Some(shared.clone()))
+            .await
+            .expect("第二个实例绑定应成功");
+
+        assert!(Arc::ptr_eq(&s1.stats(), &s2.stats()));
+        assert!(Arc::ptr_eq(&s1.stats(), &shared));
+        // 构造候选实例时不得提前修改共享 Stats 的超时配置。
+        assert_eq!(
+            s1.stats().idle_timeout(),
+            Some(Duration::from_millis(1_111))
+        );
+        assert_eq!(
+            s1.stats().uplink_only_timeout(),
+            Some(Duration::from_millis(2_222))
+        );
+        assert_eq!(
+            s1.stats().downlink_only_timeout(),
+            Some(Duration::from_millis(3_333))
+        );
+
+        let counter = s1.stats().user_counter("socks", "alice");
+        counter.add(true, 128);
+        counter.add(false, 256);
+
+        let users = s2.stats().user_snapshots();
+        let alice = users
+            .iter()
+            .find(|entry| entry.inbound == "socks" && entry.user == "alice")
+            .expect("新实例应立即可见旧实例的用户计数");
+        assert_eq!(alice.uplink, 128);
+        assert_eq!(alice.downlink, 256);
     }
 }
