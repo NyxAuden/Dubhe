@@ -1052,7 +1052,7 @@ async fn flush_must_finish_and_partial_101_errors_never_append_an_http_error() {
     let waker = Waker::from(wake.clone());
     let mut cx = Context::from_waker(&waker);
     {
-        let mut future = Box::pin(accept(&mut io, &cfg));
+        let mut future = std::pin::pin!(accept(&mut io, &cfg));
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
         assert!(wake.0.load(Ordering::Relaxed) > 0);
         // 第一次 poll 已写101，但 flush 为 Pending；丢弃未来不产生后台writer。

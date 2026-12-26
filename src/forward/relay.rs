@@ -118,17 +118,15 @@ fn relay_block_override(side: RelaySide) -> usize {
             RelaySide::Uplink => "DUBHE_RELAY_UP_KIB",
             RelaySide::Downlink => "DUBHE_RELAY_DOWN_KIB",
         };
+        let default_size = match side {
+            RelaySide::Uplink => RELAY_UPLINK,
+            RelaySide::Downlink => RELAY_DOWNLINK,
+        };
         std::env::var(name)
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|kib| (1..=1024).contains(kib))
-            .map_or_else(
-                || match side {
-                    RelaySide::Uplink => RELAY_UPLINK,
-                    RelaySide::Downlink => RELAY_DOWNLINK,
-                },
-                |kib| kib * 1024,
-            )
+            .map_or(default_size, |kib| kib * 1024)
     })
 }
 

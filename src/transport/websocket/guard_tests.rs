@@ -557,7 +557,7 @@ fn cancelling_read_futures_at_every_partial_header_keeps_all_bytes() {
         let (_, waker) = counting_waker();
         let mut storage = [0xa5; 17];
         {
-            let mut future = Box::pin(guard.read(&mut storage));
+            let mut future = std::pin::pin!(guard.read(&mut storage));
             assert!(
                 future
                     .as_mut()
@@ -592,7 +592,7 @@ fn cancelled_header_replay_and_payload_reads_resume_at_exact_cursor() {
     assert_eq!(received, GOLDEN[..6]);
     let mut abandoned = [0xa5; 1];
     {
-        let mut future = Box::pin(guard.read(&mut abandoned));
+        let mut future = std::pin::pin!(guard.read(&mut abandoned));
         assert!(
             future
                 .as_mut()
