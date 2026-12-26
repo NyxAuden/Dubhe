@@ -7,8 +7,6 @@ pub(crate) mod client;
 pub(crate) mod config;
 mod flow;
 mod socks;
-pub(crate) mod tls;
-pub(crate) mod udp_flow;
 
 use std::sync::Arc;
 
@@ -19,19 +17,14 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::common::{Logger, ShutdownSignals, rate_limit_bytes_per_second, shutdown_timeout};
-use crate::telemetry::{InstanceRole, TelemetryServer};
-use crate::transport::{Buffers, RateLimiter, Stats};
+use crate::common::{
+    Buffers, Logger, RateLimiter, ShutdownSignals, rate_limit_bytes_per_second, shutdown_timeout,
+};
+use crate::telemetry::{InstanceRole, Stats, TelemetryServer};
 
 use self::config::VectorConfig;
 
 pub(crate) use self::client::PortalClient;
-pub(crate) use self::config::PortalClientConfig;
-pub(crate) use self::flow::{
-    BoxReader, BoxWriter, OpenFlowError, TcpTunnel, TcpTunnelGuard, wait_connection_closed,
-};
-pub(crate) use self::tls::fetch_certificate_fingerprint;
-pub(crate) use self::udp_flow::{ReceivedUdpPacket, UdpTunnel, UdpTunnelReceiver, UdpTunnelSender};
 
 const SOCKS_CLIENT_RESOURCE_LIMIT: usize = 1024;
 
@@ -86,12 +79,11 @@ impl VectorRuntime {
         let read_bps = rate_limit_bytes_per_second(config.rate_mbps) as i64;
         let write_bps = rate_limit_bytes_per_second(config.etar_mbps) as i64;
         let rate_limiter = RateLimiter::new(read_bps, write_bps).map(Arc::new);
-        let client = PortalClient::new(
+        let client = PortalClient::for_service(
             config.portal_client_config(),
             &credentials,
             udp_queue_bytes,
             stats.clone(),
-            true,
             shutdown.clone(),
         )?;
         Ok(Self {
@@ -229,14 +221,13 @@ pub struct VectorClient {
 impl VectorClient {
     /// 与 `Vector::new` 相同的 URL 语义，但不读取 `in=` 监听参数。
     pub fn new(parsed_url: Url, _logger: Logger) -> Result<Self> {
-        let (config, credentials) = PortalClientConfig::from_probe_url(&parsed_url)?;
+        let (config, credentials) = config::parse_probe_url(&parsed_url)?;
         let shutdown = CancellationToken::new();
-        let client = PortalClient::new(
+        let client = PortalClient::for_service(
             config,
             &credentials,
             crate::common::read_quic_udp_queue_bytes(&mut crate::common::env_value)?,
             Arc::new(Stats::default()),
-            false,
             shutdown.clone(),
         )?;
         Ok(Self { client, shutdown })
@@ -264,7 +255,7 @@ impl VectorClient {
         };
         let mut encoded = [0u8; crate::protocol::TARGET_MAX_ENCODED_LEN];
         let encoded_len = crate::protocol::encode_target_into(&target, &mut encoded)?;
-        let tunnel = udp_flow::open_udp(self.client.clone())
+        let tunnel = client::open_udp(self.client.clone())
             .await
             .map_err(|error| anyhow::anyhow!("Vector UDP 打开失败: {error}"))?;
         Ok(VectorDatagram {
@@ -277,7 +268,7 @@ impl VectorClient {
 
 /// 可嵌入的固定目标 UDP Flow；内部生命周期和报文完全由上游 UdpTunnel 管理。
 pub struct VectorDatagram {
-    tunnel: UdpTunnel,
+    tunnel: crate::flow::UdpTunnel,
     encoded_target: Vec<u8>,
     buffer: Vec<u8>,
 }
@@ -303,7 +294,7 @@ impl VectorDatagram {
                 return Ok(None);
             };
             let raw = packet.payload(&self.buffer);
-            let Ok((_, header_len)) = crate::protocol::decode_target(raw) else {
+            let Ok((_, header_len)) = crate::protocol::decode_target_ref(raw) else {
                 continue;
             };
             return Ok(Some(raw[header_len..].to_vec()));
@@ -329,15 +320,15 @@ type QuicClosedFuture =
 /// 底层使用 QUIC 时，同步监听 `quinn::Connection::closed()`：保留正常流级半关闭，
 /// 并在底层出站 QUIC 连接关闭时立即唤醒挂起中的读写以释放 TCP 流资源（对齐 Nowhere 3.6.2）。
 pub struct VectorStream {
-    tunnel: TcpTunnel,
+    tunnel: crate::flow::TcpTunnel,
     closed: Option<QuicClosedFuture>,
     closed_error: Option<String>,
 }
 
 impl VectorStream {
-    fn new(tunnel: TcpTunnel) -> Self {
+    fn new(tunnel: crate::flow::TcpTunnel) -> Self {
         let closed = tunnel
-            .connection
+            .connection()
             .clone()
             .map(|conn| Box::pin(async move { conn.closed().await }) as QuicClosedFuture);
         Self {

@@ -4,11 +4,11 @@
 
 ## 来源与许可
 
-NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES-128-CTR）、UDP Socket Extension 与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.6.2 的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
+NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES-128-CTR）、UDP Socket Extension、Vector TLS Ember 预热连接池与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.6.2（upstream `main` `557b8e9`）的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
 
-复用时对 `vendor/nowhere` 做了最小本地适配（含 VectorClient TCP/UDP 公共 API），见该目录 `KERNEL-ADAPTER.md`；既有生命周期适配包括：
+复用时对 `vendor/nowhere` 做了最小本地适配（含 VectorClient TCP/UDP 公共 API，内部经 `PortalClient::for_service` 自动启用 Vector TLS Ember 预热连接池），见该目录 `KERNEL-ADAPTER.md`；既有生命周期适配包括：
 
-- `Cargo.toml`：`quinn` 固定为 `0.11.12`、`quinn-proto` 固定为 `0.11.19`，TLS 后端统一使用 `aws_lc_rs`（不引入 `ring`）且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）。
+- `Cargo.toml`：`quinn` 固定为 `0.11.12`、`quinn-proto` 固定为 `0.11.19`、`socket2` 为 `0.6.7`（features `["all"]`），TLS 后端统一使用 `aws_lc_rs`（不引入 `ring`）且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）。
 - `src/portal/runtime/mod.rs`：新增 `Portal::run_with_stop(CancellationToken)`，允许由本内核的停止令牌驱动，不安装进程信号处理。原有 `run()` 行为不变。
 - `src/egress/runtime.rs`：新增 `Egress::run_with_stop(CancellationToken)`，与 Portal 相同的嵌入方式；原有 `run()` 行为不变。
 
@@ -207,7 +207,7 @@ release 尚未验证。
 
 | 依赖 | 版本 | 许可 | 说明 |
 |---|---|---|---|
-| `nowhere` | 3.6.2（`vendor/nowhere`） | GPL-3.0-only | 协议与 Portal 实现 |
+| `nowhere` | 3.6.2（upstream `main` `557b8e9`，`vendor/nowhere`） | GPL-3.0-only | 协议与 Portal 实现（含 Vector TLS Ember） |
 | `url` | `2` | MIT OR Apache-2.0 | 直接依赖，构造 Portal URL；与 nowhere 使用同一版本族 |
 
 `vendor/nowhere` 自身依赖 `rcgen 0.14.10`、`rustls-native-certs 0.8.5`、`sha2 0.11.1`、`chacha20 0.10.2` 等，与根 package 的 `rcgen 0.13.2`、`sha2 0.10` 并存（Cargo 允许多版本）。`Cargo.lock` 现已包含 `nowhere`、h3 系列与 `quinn-proto` 条目，`cargo check --all-targets` 已通过。

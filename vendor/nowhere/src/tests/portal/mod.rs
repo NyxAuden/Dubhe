@@ -14,11 +14,21 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{SetupResult, Target};
-use crate::vector::{PortalClient, PortalClientConfig};
+use crate::vector::PortalClient;
 
 use super::*;
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+impl Portal {
+    pub(crate) fn test_forward(&self) -> &Arc<Forwarder> {
+        &self.inner.forward
+    }
+
+    pub(crate) fn test_forward_mut(&mut self) -> &mut Arc<Forwarder> {
+        &mut Arc::get_mut(&mut self.inner).unwrap().forward
+    }
+}
 
 struct Harness {
     inner: Arc<PortalInner>,
@@ -63,7 +73,7 @@ impl Harness {
         out: &str,
         morph: bool,
         host: &str,
-        configure: impl FnOnce(&mut PortalRuntimeConfig),
+        configure: impl FnOnce(&mut ForwardRuntimeConfig),
     ) -> Self {
         Self::configured_cipher(out, morph, host, "chacha", configure).await
     }
@@ -73,7 +83,7 @@ impl Harness {
         morph: bool,
         host: &str,
         cipher: &'static str,
-        configure: impl FnOnce(&mut PortalRuntimeConfig),
+        configure: impl FnOnce(&mut ForwardRuntimeConfig),
     ) -> Self {
         let portal = Portal::new(
             Url::parse(&format!(
@@ -138,12 +148,12 @@ impl Harness {
 
     fn client(&self, net: &str, morph: bool) -> Arc<PortalClient> {
         let (config, creds) =
-            PortalClientConfig::from_probe_url(&self.url("vector", net, morph)).unwrap();
+            crate::vector::config::parse_probe_url(&self.url("vector", net, morph)).unwrap();
         PortalClient::new(
             config,
             &creds,
             self.inner.runtime.udp_queue_bytes,
-            Arc::new(crate::transport::Stats::default()),
+            Arc::new(crate::telemetry::Stats::default()),
             true,
             CancellationToken::new(),
         )
@@ -173,12 +183,12 @@ impl Drop for Harness {
     }
 }
 
-pub(super) async fn quic_forwarder() -> (
+pub(crate) async fn quic_forwarder() -> (
     quinn::Endpoint,
     quinn::Endpoint,
     quinn::Connection,
     Arc<crate::transport::QuicConnection>,
-    Arc<crate::portal::forward::Forwarder>,
+    Arc<crate::flow::forward::Forwarder>,
 ) {
     let portal = Portal::new(
         Url::parse(&format!("portal://{KEY}@127.0.0.1:2000?morph=0")).unwrap(),
@@ -198,12 +208,11 @@ pub(super) async fn quic_forwarder() -> (
         "vector://{KEY}@127.0.0.1/udp:{port}?morph=0&pin={pin}"
     ))
     .unwrap();
-    let (config, _) = PortalClientConfig::from_probe_url(&url).unwrap();
-    let tls = crate::vector::tls::ClientTls::new(&config).unwrap();
-    let (client, connection) =
-        tokio::join!(crate::vector::client::connect_quic(&config, &tls), async {
-            server.accept().await.unwrap().await.unwrap()
-        });
+    let (config, _) = crate::vector::config::parse_probe_url(&url).unwrap();
+    let tls = crate::transport::ClientTls::new(&config).unwrap();
+    let (client, connection) = tokio::join!(crate::transport::connect_quic(&config, &tls), async {
+        server.accept().await.unwrap().await.unwrap()
+    });
     let (endpoint, peer) = client.unwrap();
     connection.set_max_concurrent_bi_streams(1024u32.into());
     let owned =
@@ -279,7 +288,7 @@ async fn exchange(client: &Arc<PortalClient>, tcp: &Target, udp: &Target) {
         .unwrap();
     assert_eq!(received, payload);
     drop(tunnel);
-    let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+    let mut tunnel = crate::vector::client::open_udp(client.clone())
         .await
         .unwrap();
     let mut buffer = Vec::new();

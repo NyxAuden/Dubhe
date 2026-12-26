@@ -46,10 +46,9 @@ async fn egress_quic_close_reclaims_tcp_flow_blocked_on_ingress_write() {
         let (incoming, mut client) = tokio::io::duplex(1);
         let (reader, writer) = tokio::io::split(incoming);
         let serving = tokio::spawn(forward.clone().serve(
-            crate::portal::forward::Incoming::Tls {
+            crate::flow::forward::Incoming::Tls {
                 reader: Box::pin(reader),
                 writer: Box::pin(writer),
-                guard: crate::vector::TcpTunnelGuard { _flow: None },
             },
             CancellationToken::new(),
         ));
@@ -93,7 +92,9 @@ fn egress_exhaustion_drains_until_peer_shutdown_or_deadline() {
             .output()
             .unwrap();
         assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
             "{case}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -123,7 +124,7 @@ async fn egress_exhaustion_child() {
         let (tunnel, (mut send, mut recv)) = tokio::join!(client.open_tcp(&target), accept_tcp(&peer));
         let mut tunnel = tunnel.unwrap();
         let (udp_tunnel, (udp_id, _udp_send, _udp_recv)) = tokio::join!(
-            crate::vector::udp_flow::open_udp(client.clone()),
+            crate::vector::client::open_udp(client.clone()),
             async {
                 let (mut send, mut recv) = peer.accept_bi().await.unwrap();
                 let id = crate::protocol::udp_flow_id(u64::from(recv.id()), true).unwrap();
@@ -269,7 +270,7 @@ async fn egress_source_binding_applies_only_to_targets_and_does_not_fallback() {
             Some(SetupResult::DialFailed)
         );
         assert_eq!(
-            crate::vector::udp_flow::open_udp(client.clone())
+            crate::vector::client::open_udp(client.clone())
                 .await
                 .err()
                 .unwrap()
@@ -291,8 +292,8 @@ async fn tls_register(
     h: &Harness,
 ) -> tokio_rustls::client::TlsStream<crate::transport::MorphTcpStream<tokio::net::TcpStream>> {
     let (config, credentials) =
-        PortalClientConfig::from_probe_url(&h.url("vector", "tcp", false)).unwrap();
-    let tls = crate::vector::tls::ClientTls::new(&config).unwrap();
+        crate::vector::config::parse_probe_url(&h.url("vector", "tcp", false)).unwrap();
+    let tls = crate::transport::ClientTls::new(&config).unwrap();
     let (mut stream, exporter) = tls
         .connect_tcp(
             &h.tcp.to_string(),
@@ -345,7 +346,7 @@ async fn portal_passes_udp_domain_and_payload_unchanged_to_egress() {
             }
         });
         let client = h.client("tcp", false);
-        let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+        let mut tunnel = crate::vector::client::open_udp(client.clone())
             .await
             .unwrap();
         assert!(tunnel.send(&request).await.unwrap());

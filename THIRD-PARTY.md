@@ -9,7 +9,7 @@
 | `vendor/h3` | h3 | `0.0.9` | MIT | 仅暴露 `RequestStream::quic_stream()` / `BufRecvStream::quic_stream()` 供 XHTTP H3 观察底层取消 |
 | `vendor/h3-quinn` | h3-quinn | `0.0.12` | MIT | 仅暴露 `BidiStream::stopped()` / `SendStream::stopped()`（见 `vendor/h3-quinn/PATCH.md`） |
 | `vendor/h3-datagram` | h3-datagram | `0.0.3` | MIT | 上游已正式吸收 Quarter Stream ID 修复，无本地修改（见 `vendor/h3-datagram/PATCH.md`） |
-| `vendor/nowhere` | Nowhere | 3.6.2 | **GPL-3.0-only** | `Cargo.toml` 固定 `quinn = 0.11.12`、`quinn-proto = 0.11.19`、TLS 后端统一 `aws_lc_rs` 且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）；`src/portal/runtime/mod.rs` 新增 `Portal::run_with_stop` / `run_inner`；`src/egress/runtime.rs` 新增 `Egress::run_with_stop` / `run_inner`；`src/vector/mod.rs` 公开嵌入式 `VectorClient` / `VectorStream`（含 QUIC 断链唤醒） / `VectorDatagram`（见 `vendor/nowhere/KERNEL-ADAPTER.md`） |
+| `vendor/nowhere` | Nowhere | 3.6.2 (upstream main `557b8e9`) | **GPL-3.0-only** | `Cargo.toml` 固定 `quinn = 0.11.12`、`quinn-proto = 0.11.19`、`socket2 = 0.6.7`、TLS 后端统一 `aws_lc_rs` 且移除 `chrono`（`src/common/logger.rs` 零依赖 UTC 时间戳）；`src/portal/runtime/mod.rs` 新增 `Portal::run_with_stop` / `run_inner`；`src/egress/runtime.rs` 新增 `Egress::run_with_stop` / `run_inner`；`src/vector/mod.rs` 公开嵌入式 `VectorClient`（启用 Vector TLS Ember 预热连接池） / `VectorStream`（含 QUIC 断链唤醒） / `VectorDatagram`（见 `vendor/nowhere/KERNEL-ADAPTER.md`） |
 | `vendor/blake3` | blake3 | 固定 `1.8.9` | Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR CC0-1.0 | `src/hazmat.rs` 新增任意字节 derive-key 上下文入口（见 `vendor/blake3/PATCH.md`） |
 
 来源与版本核对记录：

@@ -18,13 +18,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::{
     COMMAND_BIND, COMMAND_CONNECT, COMMAND_UDP_ASSOCIATE, REPLY_ADDRESS_NOT_SUPPORTED,
-    REPLY_COMMAND_NOT_SUPPORTED, SocksAddress, authenticate, bind_udp_addrs, read_request,
-    write_reply,
+    REPLY_COMMAND_NOT_SUPPORTED, REPLY_SUCCEEDED, SocksAddress, authenticate, bind_udp_addrs,
+    read_request, write_reply,
 };
 
 use self::udp::run_udp_association;
 use super::super::VectorInner;
-use super::super::flow::{open_tcp, relay_tcp, to_target};
+use super::super::flow::{open_tcp, relay_tcp, socks_reply, to_target};
 
 const TCP_LISTEN_BACKLOG: i32 = 1024;
 
@@ -70,7 +70,7 @@ pub(in crate::vector) async fn serve_listener(
                     let shutdown = shutdown.clone();
                     clients.spawn(async move {
                         let _admission = admission;
-                        if let Err(error) = handle_client(vector.clone(), stream, peer, shutdown).await && !crate::common::is_normal_close(&error) {
+                        if let Err(error) = handle_client(vector.clone(), stream, peer, shutdown).await && !crate::flow::is_normal_close(&error) {
                             vector.logger.error(format_args!(
                                 "socks client failed: {error:#}"
                             ));
@@ -139,7 +139,7 @@ async fn handle_client(
                 .await?;
                 return Ok(());
             }
-            let target = to_target(&request.address)?;
+            let target = to_target(request.address)?;
             let opened = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
@@ -149,20 +149,20 @@ async fn handle_client(
             };
             match opened {
                 Ok(tunnel) => {
-                    let reply = tunnel.socks_reply();
+                    drop(target);
                     let unspecified = SocksAddress::unspecified();
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => {
                             return Ok(());
                         }
-                        _ = crate::vector::wait_connection_closed(&tunnel.connection) => return Ok(()),
+                        _ = crate::flow::wait_connection_closed(tunnel.connection()) => return Ok(()),
                         result = write_reply(
                             &mut stream,
-                            reply,
+                            REPLY_SUCCEEDED,
                             &unspecified,
                         ) => {
-                            if let Err(error) = result && !crate::common::is_normal_close(&error) {
+                            if let Err(error) = result && !crate::flow::is_normal_close(&error) {
                                 return Err(error);
                             }
                         },
@@ -175,12 +175,11 @@ async fn handle_client(
                 Err(error) => {
                     let _ = write_reply(
                         &mut stream,
-                        error.socks_reply(),
+                        socks_reply(&error),
                         &SocksAddress::unspecified(),
                     )
                     .await;
-                    Err(anyhow::Error::new(error)
-                        .context(format!("CONNECT {} failed", request.address)))
+                    Err(anyhow::Error::new(error).context(format!("CONNECT {target} failed")))
                 }
             }
         }

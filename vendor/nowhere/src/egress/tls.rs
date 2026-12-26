@@ -12,10 +12,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::portal::forward::Incoming;
+use crate::flow::forward::Incoming;
 use crate::protocol::{AuthTransport, FlowKind, encode_auth_frame};
-use crate::transport::MorphTcpStream;
-use crate::vector::{PortalClientConfig, TcpTunnelGuard, tls::ClientTls};
+use crate::transport::{ClientTls, MorphTcpStream, PortalClientConfig};
 
 use super::Egress;
 
@@ -54,7 +53,6 @@ impl Egress {
                                     Incoming::Tls {
                                         reader: Box::pin(reader),
                                         writer: Box::pin(writer),
-                                        guard: TcpTunnelGuard { _flow: None },
                                     },
                                     CancellationToken::new(),
                                     kind,

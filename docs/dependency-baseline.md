@@ -282,7 +282,7 @@
 | slab | 0.4.12 | 传递 | MIT | 1.51 |
 | smallvec | 1.16.4 | 传递 | MIT OR Apache-2.0 | 未声明 |
 | smoltcp | 0.14.0 | 传递 | 0BSD | 1.91 |
-| socket2 | 0.6.5 | 直接（含开发） | MIT OR Apache-2.0 | 1.70 |
+| socket2 | 0.6.7 | 直接（含开发） | MIT OR Apache-2.0 | 1.70 |
 | spin | 0.12.3 | 传递 | MIT | 1.71 |
 | spki | 0.8.1 | 传递 | Apache-2.0 OR MIT | 1.85 |
 | sponge-cursor | 0.1.0 | 传递 | MIT OR Apache-2.0 | 1.85 |

@@ -23,7 +23,7 @@ async fn egress_direct_delivers_repeated_domain_datagrams_and_preserves_reply_so
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let client = h.client(carrier, false);
-            let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+            let mut tunnel = crate::vector::client::open_udp(client.clone())
                 .await
                 .unwrap();
             let mut buffer = Vec::new();
@@ -76,7 +76,9 @@ fn configured_udp_budget_is_consumed_by_each_quic_role() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
             "{role}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -111,18 +113,18 @@ async fn configured_udp_budget_child() {
         None
     };
     let (config, credentials) =
-        PortalClientConfig::from_probe_url(&h.url("vector", "udp", false)).unwrap();
+        crate::vector::config::parse_probe_url(&h.url("vector", "udp", false)).unwrap();
     let client = PortalClient::new(
         config,
         &credentials,
         if role == "vector" { 8 } else { 8192 },
-        Arc::new(crate::transport::Stats::default()),
+        Arc::new(crate::telemetry::Stats::default()),
         true,
         CancellationToken::new(),
     )
     .unwrap();
     let (target, echo) = udp_echo().await;
-    let mut tunnel = crate::vector::udp_flow::open_udp(client.clone())
+    let mut tunnel = crate::vector::client::open_udp(client.clone())
         .await
         .unwrap();
     let mut buffer = Vec::new();

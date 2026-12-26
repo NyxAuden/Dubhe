@@ -1,0 +1,197 @@
+// Copyright (C) 2026 NodePassProject <https://github.com/NodePassProject>
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! UDP tunnel handles, transport framing, payload ownership, and traffic accounting.
+
+mod framing;
+mod io;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::common::BudgetedDatagram;
+use crate::telemetry::Stats;
+use crate::transport::{QuicConnection, UdpRoute};
+
+use self::framing::UotReadState;
+use super::{ActiveFlow, BoxReader, BoxWriter};
+
+pub(crate) use self::io::ReceivedUdpPacket;
+
+pub(crate) struct UdpTunnel {
+    sender: UdpTunnelSender,
+    receiver: UdpTunnelReceiver,
+    _flow: Option<ActiveFlow>,
+    _route: Option<UdpRoute>,
+    cancel: CancellationToken,
+}
+
+pub(crate) struct UdpTunnelSender {
+    transport: UdpSendTransport,
+    stats: Arc<Stats>,
+    account: bool,
+    cancel: CancellationToken,
+}
+
+pub(crate) struct UdpTunnelReceiver {
+    transport: UdpReceiveTransport,
+    stats: Arc<Stats>,
+    account: bool,
+    cancel: CancellationToken,
+}
+
+enum UdpSendTransport {
+    Stream {
+        writer: BoxWriter,
+        handshake_timeout: Duration,
+    },
+    Quic {
+        connection: Arc<QuicConnection>,
+        id: u32,
+        packet_id: u32,
+    },
+}
+
+enum UdpReceiveTransport {
+    Stream {
+        reader: BoxReader,
+        framing: UotReadState,
+    },
+    Quic(mpsc::Receiver<BudgetedDatagram>),
+}
+
+impl UdpTunnel {
+    pub(crate) fn stream(
+        reader: BoxReader,
+        writer: BoxWriter,
+        stats: Arc<Stats>,
+        account: bool,
+        handshake_timeout: Duration,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        let flow = if account {
+            Some(ActiveFlow::new(stats.clone(), true))
+        } else {
+            None
+        };
+        Self {
+            sender: UdpTunnelSender {
+                transport: UdpSendTransport::Stream {
+                    writer,
+                    handshake_timeout,
+                },
+                stats: stats.clone(),
+                account,
+                cancel: cancel.clone(),
+            },
+            receiver: UdpTunnelReceiver {
+                transport: UdpReceiveTransport::Stream {
+                    reader,
+                    framing: UotReadState::default(),
+                },
+                stats,
+                account,
+                cancel: cancel.clone(),
+            },
+            _flow: flow,
+            _route: None,
+            cancel,
+        }
+    }
+
+    pub(crate) fn quic(
+        route: UdpRoute,
+        datagrams: mpsc::Receiver<BudgetedDatagram>,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        stats: Arc<Stats>,
+        account: bool,
+    ) -> Self {
+        let cancel = route.cancel.clone();
+        let task_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut byte = [0];
+            tokio::select! {_ = task_cancel.cancelled() => {}, _ = recv.read(&mut byte) => {}, _ = send.stopped() => {}}
+            task_cancel.cancel();
+            let _ = send.finish();
+            let _ = recv.stop(0u32.into());
+        });
+        let quic = route.connection.clone();
+        let id = route.id;
+        let flow = if account {
+            Some(ActiveFlow::new(stats.clone(), true))
+        } else {
+            None
+        };
+        Self {
+            sender: UdpTunnelSender {
+                transport: UdpSendTransport::Quic {
+                    connection: quic,
+                    id,
+                    packet_id: 1,
+                },
+                stats: stats.clone(),
+                account,
+                cancel: cancel.clone(),
+            },
+            receiver: UdpTunnelReceiver {
+                transport: UdpReceiveTransport::Quic(datagrams),
+                stats,
+                account,
+                cancel: cancel.clone(),
+            },
+            _flow: flow,
+            _route: Some(route),
+            cancel,
+        }
+    }
+
+    pub(crate) fn activate(&self) {
+        if let Some(route) = &self._route {
+            route.activate();
+        }
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn split_mut(&mut self) -> (&mut UdpTunnelSender, &mut UdpTunnelReceiver) {
+        (&mut self.sender, &mut self.receiver)
+    }
+
+    pub(crate) async fn close(&mut self) {
+        self.cancel.cancel();
+        match &mut self.sender.transport {
+            UdpSendTransport::Stream {
+                writer,
+                handshake_timeout,
+            } => {
+                let _ = tokio::time::timeout(*handshake_timeout, writer.shutdown()).await;
+            }
+            UdpSendTransport::Quic { connection, id, .. } => {
+                connection.remove(*id);
+                if let Ok(bytes) = crate::protocol::encode_udp_close(*id) {
+                    let _ = connection
+                        .connection
+                        .send_datagram(Bytes::copy_from_slice(&bytes));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UdpTunnel {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/flow/udp/mod.rs"]
+mod tests;

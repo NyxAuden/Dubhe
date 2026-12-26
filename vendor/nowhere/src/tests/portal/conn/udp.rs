@@ -157,8 +157,9 @@ async fn udp_reset_and_stop_sending_reclaim_only_the_owned_flow() {
 async fn quic_udp_without_datagram_capability_rejects_flow() {
     let h = Harness::new("direct", false).await;
 
-    let (config, _) = PortalClientConfig::from_probe_url(&h.url("vector", "udp", false)).unwrap();
-    let tls = crate::vector::tls::ClientTls::new(&config).unwrap();
+    let (config, _) =
+        crate::vector::config::parse_probe_url(&h.url("vector", "udp", false)).unwrap();
+    let tls = crate::transport::ClientTls::new(&config).unwrap();
     let mut client = tls.quic_client_config().unwrap();
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(None);
@@ -223,10 +224,10 @@ async fn a_full_udp_flow_queue_does_not_block_another_flow_and_counters_reclaim(
     let h = Harness::new("direct", false).await;
     let (target, echo) = udp_echo().await;
     let client = h.client("udp", false);
-    let mut slow = crate::vector::udp_flow::open_udp(client.clone())
+    let mut slow = crate::vector::client::open_udp(client.clone())
         .await
         .unwrap();
-    let mut fast = crate::vector::udp_flow::open_udp(client.clone())
+    let mut fast = crate::vector::client::open_udp(client.clone())
         .await
         .unwrap();
     for i in 0..256 {
@@ -321,7 +322,7 @@ async fn malformed_udp_datagrams_and_control_close_preserve_concurrent_tcp() {
     let (tcp_target, tcp_echo) = tcp_echo().await;
     let (udp_target, udp_echo) = udp_echo().await;
     let mut tcp = client.open_tcp(&tcp_target).await.unwrap();
-    let mut udp = crate::vector::udp_flow::open_udp(client.clone())
+    let mut udp = crate::vector::client::open_udp(client.clone())
         .await
         .unwrap();
     let body = addressed_datagram(&udp_target, b"valid after invalid");

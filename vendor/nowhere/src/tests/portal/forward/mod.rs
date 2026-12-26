@@ -104,13 +104,13 @@ async fn cipher_mismatch_prevents_tls_and_quic_flows() {
                 "morph=1&cipher={vector_cipher}&pin={}",
                 h.pin
             )));
-            let (mut config, credentials) = PortalClientConfig::from_probe_url(&url).unwrap();
+            let (mut config, credentials) = crate::vector::config::parse_probe_url(&url).unwrap();
             config.handshake_timeout = Duration::from_millis(250);
             let client = PortalClient::new(
                 config,
                 &credentials,
                 h.inner.runtime.udp_queue_bytes,
-                Arc::new(crate::transport::Stats::default()),
+                Arc::new(crate::telemetry::Stats::default()),
                 true,
                 CancellationToken::new(),
             )

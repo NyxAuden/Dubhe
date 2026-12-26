@@ -7,19 +7,23 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use bytes::{Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::{
-    BudgetedDatagram, REPLY_CONNECTION_NOT_ALLOWED, REPLY_SUCCEEDED, SocksAddress,
+    BudgetedDatagram, REPLY_CONNECTION_NOT_ALLOWED, REPLY_SUCCEEDED, SocksAddress, get_udp_buffer,
     reserve_udp_budget, udp_idle_timeout, udp_packet_error, unwrap_socks_datagram,
     wrap_socks_datagram, write_reply,
 };
-use crate::transport::get_udp_buffer;
+use crate::flow::{ReceivedUdpPacket, UdpTunnel};
+use crate::protocol::UDP_HEADER_LEN;
+use crate::transport::CarrierMode;
 use crate::vector::VectorInner;
-use crate::vector::udp_flow::{UdpTunnel, open_udp};
+use crate::vector::client::open_udp;
 
 pub(super) async fn run_udp_association(
     vector: Arc<VectorInner>,
@@ -69,7 +73,7 @@ pub(super) async fn run_udp_association(
                 Ok(tunnel) => tunnel,
                 Err(error) => {
                     let error = anyhow::Error::new(error);
-                    if !crate::common::is_normal_close(&error) {
+                    if !crate::flow::is_normal_close(&error) {
                         vector
                             .logger
                             .error(format_args!("udp setup failed: {error:#}"));
@@ -80,7 +84,7 @@ pub(super) async fn run_udp_association(
             let result = relay_udp(&vector, &udp, source, &mut tunnel, first).await;
             tunnel.close().await;
             if let Err(error) = result
-                && !crate::common::is_normal_close(&error)
+                && !crate::flow::is_normal_close(&error)
             {
                 vector
                     .logger
@@ -100,12 +104,17 @@ pub(super) async fn run_udp_association(
     }
 }
 
+enum LocalDatagram {
+    Stream(BudgetedDatagram),
+    Quic(BytesMut, OwnedSemaphorePermit),
+}
+
 async fn read_local(
     vector: &VectorInner,
     socket: &UdpSocket,
     endpoint: &mut Option<SocketAddr>,
     peer_ip: IpAddr,
-) -> Result<(BudgetedDatagram, SocketAddr)> {
+) -> Result<(LocalDatagram, SocketAddr)> {
     loop {
         socket.readable().await?;
         let mut buffer = get_udp_buffer();
@@ -124,10 +133,19 @@ async fn read_local(
             continue;
         }
         if let Some(permit) = reserve_udp_budget(vector.local_udp_budget.clone(), datagram.len()) {
-            return Ok((
-                BudgetedDatagram::new(bytes::Bytes::copy_from_slice(datagram), permit),
-                source,
-            ));
+            let packet = match vector.client.config.net {
+                CarrierMode::Tcp => LocalDatagram::Stream(BudgetedDatagram::new(
+                    Bytes::copy_from_slice(datagram),
+                    permit,
+                )),
+                CarrierMode::Udp => {
+                    let mut frame = BytesMut::with_capacity(UDP_HEADER_LEN + datagram.len());
+                    frame.extend_from_slice(&[0; UDP_HEADER_LEN]);
+                    frame.extend_from_slice(datagram);
+                    LocalDatagram::Quic(frame, permit)
+                }
+            };
+            return Ok((packet, source));
         }
     }
 }
@@ -137,7 +155,7 @@ async fn relay_udp(
     socket: &UdpSocket,
     endpoint: SocketAddr,
     tunnel: &mut UdpTunnel,
-    first: BudgetedDatagram,
+    first: LocalDatagram,
 ) -> Result<()> {
     let cancel = tunnel.cancellation();
     let (send, recv) = tunnel.split_mut();
@@ -147,25 +165,40 @@ async fn relay_udp(
         let mut expected = Some(endpoint);
         loop {
             if let Some(rate) = &vector.rate_limiter {
-                rate.wait_read(datagram.payload.len() as i64).await;
+                let len = match &datagram {
+                    LocalDatagram::Stream(packet) => packet.payload.len(),
+                    LocalDatagram::Quic(frame, _) => frame.len() - UDP_HEADER_LEN,
+                };
+                rate.wait_read(len as i64).await;
             }
-            if send.send(&datagram.payload).await? {
+            let sent = match datagram {
+                LocalDatagram::Stream(packet) => send.send(&packet.payload).await?,
+                LocalDatagram::Quic(frame, _permit) => send.send_prefixed(frame).await?,
+            };
+            if sent {
                 activity.notify_one();
             }
-            drop(datagram);
             (datagram, _) = read_local(vector, socket, &mut expected, endpoint.ip()).await?;
         }
     };
     let download = async {
         let mut inbound = Vec::new();
         let mut packet = Vec::new();
-        while let Some(datagram) = recv.recv_into(&mut inbound).await? {
-            let body = datagram.payload(&inbound);
+        while let Some(datagram) = recv.recv_into_with_prefix(&mut inbound, 3).await? {
             if let Some(rate) = &vector.rate_limiter {
-                rate.wait_write(body.len() as i64).await;
+                rate.wait_write(datagram.len() as i64).await;
             }
-            wrap_socks_datagram(&mut packet, body);
-            if socket.send_to(&packet, endpoint).await.is_ok() {
+            let reply = match &datagram {
+                ReceivedUdpPacket::Buffered(range) => {
+                    inbound[..range.start].fill(0);
+                    &inbound[..range.end]
+                }
+                ReceivedUdpPacket::Owned(bytes) => {
+                    wrap_socks_datagram(&mut packet, &bytes.payload);
+                    &packet
+                }
+            };
+            if socket.send_to(reply, endpoint).await.is_ok() {
                 activity.notify_one();
             }
         }

@@ -159,6 +159,15 @@ fn invalid_quic_udp_queue_bytes_is_rejected_by_each_service_at_startup() {
 }
 
 #[test]
+fn invalid_portal_pending_limit_is_rejected_by_portal_and_egress() {
+    for role in ["portal", "egress"] {
+        for raw in ["0", "1024", "invalid"] {
+            assert_invalid_startup(role, "NOW_PORTAL_TLS_IDLE_MAX", std::ffi::OsStr::new(raw));
+        }
+    }
+}
+
+#[test]
 fn invalid_duration_is_rejected_by_each_service_at_startup() {
     for role in ["portal", "vector", "egress"] {
         for name in [
@@ -197,7 +206,9 @@ fn assert_invalid_startup(role: &str, name: &str, raw: &std::ffi::OsStr) {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
         "{role} {name}: {}",
         String::from_utf8_lossy(&output.stdout)
     );
@@ -236,8 +247,8 @@ fn invalid_duration_startup_child() {
         "portal" => crate::Portal::new(url, crate::Logger).err(),
         "vector" => crate::Vector::new(url, crate::Logger).err(),
         "egress" => crate::Egress::new(url, crate::Logger).err(),
-        "probe" => crate::vector::PortalClientConfig::from_probe_url(&url).err(),
-        "fingerprint" => crate::vector::PortalClientConfig::from_fingerprint_url(&url).err(),
+        "probe" => crate::vector::config::parse_probe_url(&url).err(),
+        "fingerprint" => crate::transport::PortalClientConfig::from_fingerprint_url(&url).err(),
         _ => panic!("invalid test role"),
     }
     .expect("invalid configuration did not stop startup");
@@ -312,7 +323,8 @@ fn explicit_handshake_timeout_overrides_each_service_instance() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("running 1 test"),
+            output.status.success()
+                && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
             "{test}: {stdout} {}",
             String::from_utf8_lossy(&output.stderr)
         );

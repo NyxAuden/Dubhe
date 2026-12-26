@@ -14,14 +14,12 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::flow::forward::Incoming;
+use crate::flow::registered::TlsConnection;
 use crate::protocol::{AUTH_EXPORTER_LABEL, AuthTransport, ConnectionRole, read_auth_frame};
-use crate::transport::{MorphTcpStream, QuicConnection};
-use crate::vector::TcpTunnelGuard;
+use crate::transport::{MorphTcpStream, QuicConnection, QuicOwner};
 
-use super::{
-    PortalInner, admission::UnauthenticatedGuard, egress::TlsConnection, forward::Incoming,
-    prehello,
-};
+use super::{PortalInner, admission::UnauthenticatedGuard, prehello};
 
 pub(super) enum TcpOutcome {
     Closed,
@@ -164,7 +162,7 @@ pub(super) async fn tcp(
             wait_tls_claim(&mut stream, claimed, expires_at, &portal.forward.shutdown).await
         {
             drop(pending);
-            let _ = transfer.send(TlsConnection { stream, permit });
+            let _ = transfer.send(TlsConnection::new(stream, permit));
         }
         return Ok(TcpOutcome::Closed);
     }
@@ -177,7 +175,6 @@ pub(super) async fn tcp(
             Incoming::Tls {
                 reader: Box::pin(read),
                 writer: Box::pin(write),
-                guard: TcpTunnelGuard { _flow: None },
             },
             CancellationToken::new(),
         )
@@ -198,14 +195,6 @@ async fn wait_tls_claim<T>(
         _ = stream.read(&mut byte) => None,
         transfer = claimed => transfer.ok(),
         _ = tokio::time::sleep_until(expires_at) => None,
-    }
-}
-
-struct QuicOwner(Arc<QuicConnection>);
-
-impl Drop for QuicOwner {
-    fn drop(&mut self) {
-        self.0.close();
     }
 }
 
@@ -230,7 +219,7 @@ async fn quic_authenticated(
     connection: quinn::Connection,
     admission: UnauthenticatedGuard,
 ) -> Result<()> {
-    crate::vector::tls::require_quic_nw3(&connection)?;
+    crate::transport::require_quic_nw3(&connection)?;
     let authentication = tokio::time::timeout(portal.runtime.handshake_timeout, async {
         let authentication = async {
             let (send, mut recv) = connection.accept_bi().await?;
@@ -276,7 +265,7 @@ async fn quic_authenticated(
         role == ConnectionRole::Egress,
         portal.runtime.udp_queue_bytes,
     );
-    let _connection_owner = QuicOwner(q.clone());
+    let _connection_owner = QuicOwner::new(q.clone());
     let mut tasks = JoinSet::new();
     let mut registration = if role == ConnectionRole::Egress {
         let Some(registry) = &portal.egress_registry else {

@@ -15,29 +15,7 @@ pub(crate) fn configure_tcp_listener(socket: &socket2::Socket) -> std::io::Resul
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-
-        use windows_sys::Win32::Networking::WinSock::{
-            SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
-        };
-
-        let enabled = 1i32;
-        let result = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as _,
-                SOL_SOCKET,
-                SO_EXCLUSIVEADDRUSE,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of_val(&enabled) as i32,
-            )
-        };
-        if result == SOCKET_ERROR {
-            return Err(std::io::Error::from_raw_os_error(unsafe {
-                WSAGetLastError()
-            }));
-        }
-    }
+    socket.set_exclusive_address(true)?;
     Ok(())
 }
 
@@ -102,12 +80,41 @@ pub(crate) async fn dial_tcp_with_policy(
     timeout: Duration,
     family: AddressFamily,
 ) -> Result<TcpStream> {
+    dial_tcp_address(policy, target, timeout, family, || target.to_owned()).await
+}
+
+pub(crate) async fn dial_tcp_domain(
+    policy: &DialPolicy,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    dial_tcp_address(policy, (host, port), timeout, AddressFamily::Any, || {
+        format!("{host}:{port}")
+    })
+    .await
+}
+
+async fn dial_tcp_address(
+    policy: &DialPolicy,
+    target: impl tokio::net::ToSocketAddrs,
+    timeout: Duration,
+    family: AddressFamily,
+    describe: impl FnOnce() -> String,
+) -> Result<TcpStream> {
     let connect = async {
         let addrs = lookup_host(target).await.with_context(|| {
-            format!("common::util::dial_tcp_from_local_ip: failed to resolve target: {target}")
+            format!(
+                "common::util::dial_tcp_from_local_ip: failed to resolve target: {}",
+                describe()
+            )
         })?;
 
-        connect_tcp_candidates(policy, filter_addrs_for_family(addrs, policy, family)).await
+        connect_tcp_candidates(
+            policy,
+            addrs.filter(|addr| policy.accepts(addr.ip()) && family.accepts(addr.ip())),
+        )
+        .await
     };
 
     tokio::time::timeout(timeout, connect)
@@ -117,7 +124,7 @@ pub(crate) async fn dial_tcp_with_policy(
 
 async fn connect_tcp_candidates(
     policy: &DialPolicy,
-    addresses: Vec<SocketAddr>,
+    addresses: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<TcpStream> {
     let mut last_err = None;
     for address in addresses {
@@ -184,27 +191,3 @@ pub(super) async fn connect_udp_addr(
 #[cfg(test)]
 #[path = "../tests/common/network.rs"]
 mod tests;
-
-pub(crate) fn is_normal_close(error: &anyhow::Error) -> bool {
-    fn closed(error: &(dyn std::error::Error + 'static)) -> bool {
-        if let Some(error) = error.downcast_ref::<quinn::ConnectionError>() {
-            return matches!(error, quinn::ConnectionError::LocallyClosed)
-                || matches!(error, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0u32.into());
-        }
-        if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            return error.get_ref().is_some_and(|error| closed(error));
-        }
-        if let Some(error) = error.downcast_ref::<quinn::ReadError>() {
-            return matches!(error, quinn::ReadError::ConnectionLost(error) if closed(error));
-        }
-        if let Some(error) = error.downcast_ref::<quinn::WriteError>() {
-            return matches!(error, quinn::WriteError::ConnectionLost(error) if closed(error));
-        }
-        error.is::<crate::vector::OpenFlowError>()
-            && matches!(
-                error.downcast_ref::<crate::vector::OpenFlowError>(),
-                Some(crate::vector::OpenFlowError::Cancelled)
-            )
-    }
-    error.chain().any(closed)
-}

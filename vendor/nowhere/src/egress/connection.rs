@@ -3,14 +3,11 @@
 
 //! Egress QUIC connection ownership, authenticated stream serving, and reconnects.
 
-use std::sync::Arc;
-
 use anyhow::{Result, bail};
 use tokio::task::JoinSet;
 
-use crate::portal::forward::Incoming;
-use crate::transport::QuicConnection;
-use crate::vector::client::connect_quic;
+use crate::flow::forward::Incoming;
+use crate::transport::{QuicConnection, QuicOwner, connect_quic};
 
 use super::Egress;
 
@@ -60,9 +57,7 @@ impl Egress {
             true,
             self.forward.runtime.udp_queue_bytes,
         );
-        let _owner = ConnectionGuard {
-            connection: q.clone(),
-        };
+        let _owner = QuicOwner::new(q.clone());
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
@@ -101,7 +96,7 @@ impl Egress {
         let failure = connection
             .close_reason()
             .map(anyhow::Error::new)
-            .filter(|error| !crate::common::is_normal_close(error));
+            .filter(|error| !crate::flow::is_normal_close(error));
         q.close();
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
@@ -110,16 +105,6 @@ impl Egress {
             return Err(error);
         }
         Ok(())
-    }
-}
-
-struct ConnectionGuard {
-    connection: Arc<QuicConnection>,
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.connection.close();
     }
 }
 
