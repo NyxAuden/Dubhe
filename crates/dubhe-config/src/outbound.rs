@@ -371,11 +371,8 @@ impl OutboundTransport {
                         "outbounds[{index}].transport.download_settings 不支持 stream-one 模式"
                     );
                     if let Some(endpoint) = &dl.endpoint {
-                        let ambiguous_ipv6 =
-                            !endpoint.starts_with('[') && endpoint.matches(':').count() > 1;
                         ensure!(
-                            !ambiguous_ipv6
-                                && dubhe_core::session::parse_endpoint(endpoint).is_some(),
+                            dubhe_core::session::parse_endpoint(endpoint).is_some(),
                             "outbounds[{index}].transport.download_settings.endpoint 必须是合法 HOST:PORT 或 [IPv6]:PORT"
                         );
                     }

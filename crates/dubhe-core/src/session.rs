@@ -50,6 +50,9 @@ pub fn parse_endpoint(value: &str) -> Option<(Host, u16)> {
         (Host::Ip(host.into()), port)
     } else {
         let (host, port) = value.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
         (Host::parse(host)?, port)
     };
     let port: u16 = raw_port.parse().ok()?;
@@ -94,4 +97,15 @@ pub struct Session {
     pub source: SocketAddr,
     pub network: Network,
     pub target: Target,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_endpoint_rejects_unbracketed_ipv6() {
+        assert!(parse_endpoint("::1:1080").is_none());
+        assert!(parse_endpoint("[::1]:1080").is_some());
+    }
 }

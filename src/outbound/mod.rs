@@ -30,11 +30,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
     forward::Upstream,
-    route::ProxyOutbound,
     session::{Host, Target},
 };
 
 pub(crate) mod drivers;
+mod proxy;
+
+pub use proxy::ProxyOutbound;
+pub(crate) use proxy::XhttpDownloadPrepared;
 
 /// HTTP CONNECT 响应头上限；正常代理只返回数百字节。
 const MAX_HTTP_HEADER: usize = 8 * 1024;

@@ -351,14 +351,16 @@ pub(crate) async fn serve(
                     let _permit = permit;
                     if let Err(error) = handle_connection(
                         incoming,
-                        server_config,
-                        control,
-                        connection_options,
-                        connection_ctx,
-                        connection_shared,
-                        connection_masq,
-                        connection_stop,
-                        connection_force,
+                        ConnectionParams {
+                            server_config,
+                            control,
+                            options: connection_options,
+                            ctx: connection_ctx,
+                            shared: connection_shared,
+                            masquerade_permits: connection_masq,
+                            stop: connection_stop,
+                            force: connection_force,
+                        },
                     )
                     .await
                     {
@@ -451,9 +453,7 @@ enum AuthOutcome {
 type H3Connection = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
 type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    incoming: quinn::Incoming,
+struct ConnectionParams {
     server_config: Arc<quinn::ServerConfig>,
     control: Arc<BrutalControl>,
     options: Arc<Options>,
@@ -462,7 +462,19 @@ async fn handle_connection(
     masquerade_permits: Arc<Semaphore>,
     stop: CancellationToken,
     force: CancellationToken,
-) -> io::Result<()> {
+}
+
+async fn handle_connection(incoming: quinn::Incoming, params: ConnectionParams) -> io::Result<()> {
+    let ConnectionParams {
+        server_config,
+        control,
+        options,
+        ctx,
+        shared,
+        masquerade_permits,
+        stop,
+        force,
+    } = params;
     let _gauge = ctx.stats.enter(Gauge::Connection);
     let handshake_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let deadline = Instant::now()
@@ -844,13 +856,15 @@ async fn udp_loop(
         };
         let current_ctx = shared.snapshot_or(&ctx);
         dispatch_packet(
-            &sessions,
-            user.as_deref(),
+            UdpDispatchCtx {
+                sessions: &sessions,
+                user: user.as_deref(),
+                connection: &connection,
+                ctx: &current_ctx,
+                options: &options,
+                traffic: &traffic,
+            },
             &mut tasks,
-            &connection,
-            &current_ctx,
-            &options,
-            &traffic,
             message.session_id,
             target,
             payload,
@@ -863,19 +877,51 @@ async fn udp_loop(
 type SessionMap = Arc<Mutex<HashMap<u32, mpsc::Sender<QueuedPacket>>>>;
 type Activity = Arc<Mutex<Instant>>;
 
-#[allow(clippy::too_many_arguments)]
+struct UdpDispatchCtx<'a> {
+    sessions: &'a SessionMap,
+    user: Option<&'a str>,
+    connection: &'a Connection,
+    ctx: &'a Arc<Context>,
+    options: &'a Arc<Options>,
+    traffic: &'a Option<Arc<crate::telemetry::UserCounters>>,
+}
+
+struct UdpSessionParams {
+    session_id: u32,
+    slot: OwnedSemaphorePermit,
+    connection: Connection,
+    ctx: Arc<Context>,
+    options: Arc<Options>,
+    sessions: SessionMap,
+    traffic: Option<Arc<crate::telemetry::UserCounters>>,
+}
+
+#[derive(Clone, Copy)]
+struct UdpForwardCtx<'a> {
+    connection: &'a Connection,
+    ctx: &'a Arc<Context>,
+    tag: &'a str,
+    traffic: &'a Option<Arc<crate::telemetry::UserCounters>>,
+    session_id: u32,
+    packet_id: &'a Arc<AtomicU16>,
+    activity: &'a Activity,
+}
+
 fn dispatch_packet(
-    sessions: &SessionMap,
-    user: Option<&str>,
+    dispatch: UdpDispatchCtx<'_>,
     tasks: &mut JoinSet<()>,
-    connection: &Connection,
-    ctx: &Arc<Context>,
-    options: &Arc<Options>,
-    traffic: &Option<Arc<crate::telemetry::UserCounters>>,
     session_id: u32,
     target: Target,
     payload: Vec<u8>,
 ) {
+    let UdpDispatchCtx {
+        sessions,
+        user,
+        connection,
+        ctx,
+        options,
+        traffic,
+    } = dispatch;
     let existing = lock(sessions).get(&session_id).cloned();
     let sender = match existing {
         Some(sender) => sender,
@@ -897,19 +943,17 @@ fn dispatch_packet(
             let (sender, receiver) = mpsc::channel(ctx.limits.udp_queue_packets);
             guard.insert(session_id, sender.clone());
             drop(guard);
-            let udp_connection = connection.clone();
-            let udp_ctx = ctx.clone();
-            let udp_options = options.clone();
-            let udp_sessions = sessions.clone();
             let _ = tasks.spawn(udp_session(
-                session_id,
                 receiver,
-                slot,
-                udp_connection,
-                udp_ctx,
-                udp_options,
-                udp_sessions,
-                traffic.clone(),
+                UdpSessionParams {
+                    session_id,
+                    slot,
+                    connection: connection.clone(),
+                    ctx: ctx.clone(),
+                    options: options.clone(),
+                    sessions: sessions.clone(),
+                    traffic: traffic.clone(),
+                },
             ));
             sender
         }
@@ -942,17 +986,16 @@ impl QueuedPacket {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn udp_session(
-    session_id: u32,
-    mut receiver: mpsc::Receiver<QueuedPacket>,
-    _slot: OwnedSemaphorePermit,
-    connection: Connection,
-    ctx: Arc<Context>,
-    options: Arc<Options>,
-    sessions: SessionMap,
-    traffic: Option<Arc<crate::telemetry::UserCounters>>,
-) {
+async fn udp_session(mut receiver: mpsc::Receiver<QueuedPacket>, params: UdpSessionParams) {
+    let UdpSessionParams {
+        session_id,
+        slot: _slot,
+        connection,
+        ctx,
+        options,
+        sessions,
+        traffic,
+    } = params;
     let _gauge = ctx.stats.enter(Gauge::Udp);
     let activity: Activity = Arc::new(Mutex::new(Instant::now()));
     let packet_id = Arc::new(AtomicU16::new(0));
@@ -979,16 +1022,18 @@ async fn udp_session(
                     break;
                 };
                 if forward_to(
+                    UdpForwardCtx {
+                        connection: &connection,
+                        ctx: &ctx,
+                        tag: &options.tag,
+                        traffic: &traffic,
+                        session_id,
+                        packet_id: &packet_id,
+                        activity: &activity,
+                    },
                     &mut mappings,
                     &mut route_cache,
                     &mut tasks,
-                    &connection,
-                    &ctx,
-                    &options.tag,
-                    &traffic,
-                    session_id,
-                    packet_id.clone(),
-                    &activity,
                     packet,
                 )
                 .await
@@ -1026,19 +1071,21 @@ impl UdpMapping {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_proxied_mapping(
+    fwd: UdpForwardCtx<'_>,
     tasks: &mut JoinSet<()>,
-    connection: &Connection,
-    ctx: &Arc<Context>,
-    tag: &str,
-    traffic: &Option<Arc<crate::telemetry::UserCounters>>,
-    session_id: u32,
-    packet_id: Arc<AtomicU16>,
-    activity: &Activity,
     target: &Target,
     outlet: crate::udp::RoutedUdp,
 ) -> UdpMapping {
+    let UdpForwardCtx {
+        connection,
+        ctx,
+        tag,
+        traffic,
+        session_id,
+        packet_id,
+        activity,
+    } = fwd;
     // 回程要把目标地址写回 QUIC 报头，提前格式化一次避免逐包堆分配。
     let target_host = match &target.host {
         crate::session::Host::Ip(ip) => ip.to_string(),
@@ -1049,7 +1096,7 @@ fn spawn_proxied_mapping(
     let reader_connection = connection.clone();
     let reader_traffic = traffic.clone();
     let reader_activity = activity.clone();
-    let reader_packet_id = packet_id;
+    let reader_packet_id = packet_id.clone();
     let reader_ctx = ctx.clone();
     let tracker = ctx.children.clone();
     let reader = tasks.spawn(tracker.track_future(async move {
@@ -1118,20 +1165,22 @@ fn spawn_proxied_mapping(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward_to(
+    fwd: UdpForwardCtx<'_>,
     mappings: &mut HashMap<Target, UdpMapping>,
     route_cache: &mut HashMap<Target, (crate::route::Selected, Instant)>,
     tasks: &mut JoinSet<()>,
-    connection: &Connection,
-    ctx: &Arc<Context>,
-    tag: &str,
-    traffic: &Option<Arc<crate::telemetry::UserCounters>>,
-    session_id: u32,
-    packet_id: Arc<AtomicU16>,
-    activity: &Activity,
     packet: QueuedPacket,
 ) -> io::Result<()> {
+    let UdpForwardCtx {
+        connection,
+        ctx,
+        tag,
+        traffic,
+        session_id,
+        packet_id,
+        activity,
+    } = fwd;
     // 短周期路由缓存（1 秒），避免高包率 UDP 逐包重跑全表选路，同时及时感知路由/urltest 变化。
     let now = Instant::now();
     let selected = if let Some((cached, cached_at)) = route_cache.get(&packet.target)
@@ -1196,18 +1245,7 @@ async fn forward_to(
                 packet.target.clone(),
             )
             .await?;
-            let mapping = spawn_proxied_mapping(
-                tasks,
-                connection,
-                ctx,
-                tag,
-                traffic,
-                session_id,
-                packet_id.clone(),
-                activity,
-                &packet.target,
-                outlet,
-            );
+            let mapping = spawn_proxied_mapping(fwd, tasks, &packet.target, outlet);
             mappings.insert(packet.target.clone(), mapping);
         }
         let Some(UdpMapping::Proxied { outgoing, .. }) = mappings.get(&packet.target) else {
@@ -1240,18 +1278,7 @@ async fn forward_to(
                         return Ok(());
                     }
                 };
-                let mapping = spawn_proxied_mapping(
-                    tasks,
-                    connection,
-                    ctx,
-                    tag,
-                    traffic,
-                    session_id,
-                    packet_id,
-                    activity,
-                    &packet.target,
-                    outlet,
-                );
+                let mapping = spawn_proxied_mapping(fwd, tasks, &packet.target, outlet);
                 let retry_res = match &mapping {
                     UdpMapping::Proxied { outgoing, .. } => outgoing.try_send(queued),
                     UdpMapping::Direct { .. } => unreachable!(),
@@ -1502,16 +1529,18 @@ mod tests {
         timeout(
             Duration::from_millis(200),
             forward_to(
+                UdpForwardCtx {
+                    connection: &server_conn,
+                    ctx: &ctx,
+                    tag: "hy2",
+                    traffic: &None,
+                    session_id: 1,
+                    packet_id: &packet_id,
+                    activity: &activity,
+                },
                 &mut mappings,
                 &mut route_cache,
                 &mut tasks,
-                &server_conn,
-                &ctx,
-                "hy2",
-                &None,
-                1,
-                packet_id,
-                &activity,
                 packet,
             ),
         )
@@ -1568,16 +1597,18 @@ mod tests {
         // 转发到 target_b：必须先清理死映射 target_a，否则会误触 max_udp_targets。
         let packet_b1 = QueuedPacket::reserve(&ctx, target_b.clone(), b"abc".to_vec()).unwrap();
         forward_to(
+            UdpForwardCtx {
+                connection: &server_conn,
+                ctx: &ctx,
+                tag: "hy2",
+                traffic: &None,
+                session_id: 1,
+                packet_id: &packet_id,
+                activity: &activity,
+            },
             &mut mappings,
             &mut route_cache,
             &mut tasks,
-            &server_conn,
-            &ctx,
-            "hy2",
-            &None,
-            1,
-            packet_id.clone(),
-            &activity,
             packet_b1,
         )
         .await
@@ -1606,16 +1637,18 @@ mod tests {
         );
         let packet_b2 = QueuedPacket::reserve(&ctx, target_b.clone(), b"defg".to_vec()).unwrap();
         forward_to(
+            UdpForwardCtx {
+                connection: &server_conn,
+                ctx: &ctx,
+                tag: "hy2",
+                traffic: &None,
+                session_id: 1,
+                packet_id: &packet_id,
+                activity: &activity,
+            },
             &mut mappings,
             &mut route_cache,
             &mut tasks,
-            &server_conn,
-            &ctx,
-            "hy2",
-            &None,
-            1,
-            packet_id,
-            &activity,
             packet_b2,
         )
         .await

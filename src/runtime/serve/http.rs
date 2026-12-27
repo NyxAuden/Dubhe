@@ -22,8 +22,19 @@ pub(in crate::runtime) async fn serve_http_tcp(
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
             let alpn = accepted.alpn_protocol().map(<[u8]>::to_vec);
             if alpn.as_deref() == Some(b"h2") {
-                return serve_http_h2(accepted, tag, users, ctx, deadline, handshake, stop, force)
-                    .await;
+                return serve_http_h2(
+                    accepted,
+                    HttpH2Params {
+                        tag,
+                        users,
+                        ctx,
+                        deadline,
+                        handshake,
+                        stop,
+                        force,
+                    },
+                )
+                .await;
             }
             serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
         }
@@ -53,8 +64,19 @@ where
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
             let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
             if alpn.as_deref() == Some(b"h2") {
-                return serve_http_h2(accepted, tag, users, ctx, deadline, handshake, stop, force)
-                    .await;
+                return serve_http_h2(
+                    accepted,
+                    HttpH2Params {
+                        tag,
+                        users,
+                        ctx,
+                        deadline,
+                        handshake,
+                        stop,
+                        force,
+                    },
+                )
+                .await;
             }
             serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
         }
@@ -119,22 +141,25 @@ async fn serve_http_h1_boxed(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) async fn serve_http_h2<S>(
-    io: S,
-    tag: &str,
-    users: &[crate::config::User],
+struct HttpH2Params<'a> {
+    tag: &'a str,
+    users: &'a [crate::config::User],
     ctx: Arc<Context>,
     deadline: Duration,
     handshake: crate::admission::HandshakePermits,
     stop: CancellationToken,
     force: CancellationToken,
-) -> io::Result<()>
+}
+
+async fn serve_http_h2<S>(io: S, params: HttpH2Params<'_>) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_http_h2_boxed(
-        Box::new(io),
+    serve_http_h2_boxed(Box::new(io), params).await
+}
+
+async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> io::Result<()> {
+    let HttpH2Params {
         tag,
         users,
         ctx,
@@ -142,21 +167,7 @@ where
         handshake,
         stop,
         force,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_http_h2_boxed(
-    io: Box<dyn tls::Io>,
-    tag: &str,
-    users: &[crate::config::User],
-    ctx: Arc<Context>,
-    deadline: Duration,
-    handshake: crate::admission::HandshakePermits,
-    stop: CancellationToken,
-    force: CancellationToken,
-) -> io::Result<()> {
+    } = params;
     use ::http::{Method, Response, StatusCode};
     let max_streams = ctx.limits.max_grpc_streams_per_connection.clamp(1, 256);
     let mut builder = h2::server::Builder::new();

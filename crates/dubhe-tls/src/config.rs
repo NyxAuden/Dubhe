@@ -222,6 +222,98 @@ pub struct OutboundReality {
     pub mldsa65_verify: Option<String>,
 }
 
+/// 默认 REALITY 客户端版本三元组。
+pub const DEFAULT_OUTBOUND_REALITY_VERSION: [u8; 3] = [26, 12, 22];
+
+/// 经过完整静态校验与解码的 REALITY 出站参数。
+/// 不派生 Debug，防止把公钥、shortId 或 ML-DSA 公钥带入日志。
+pub struct ParsedOutboundReality {
+    pub public_key: [u8; 32],
+    pub short_id: [u8; 8],
+    pub server_name: rustls::pki_types::ServerName<'static>,
+    pub version: [u8; 3],
+    pub mldsa65_public_key: Option<Vec<u8>>,
+}
+
+fn decode_reality_base64(value: &str) -> std::result::Result<Vec<u8>, ()> {
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(value))
+        .map_err(|_| ())
+}
+
+impl OutboundReality {
+    /// 统一校验并解码出站 REALITY 配置（单源真值）。
+    pub fn parse_verified(&self) -> Result<ParsedOutboundReality> {
+        let public_key: [u8; 32] = decode_reality_base64(&self.public_key)
+            .map_err(|()| anyhow!("REALITY public_key 必须是 32 字节 base64"))?
+            .try_into()
+            .map_err(|_| anyhow!("REALITY public_key 必须是 32 字节 base64"))?;
+        ensure!(
+            self.short_id.len() <= 16 && self.short_id.len().is_multiple_of(2),
+            "REALITY short_id 必须是最多16个偶数位十六进制字符"
+        );
+        let short_bytes = dubhe_core::util::decode_hex(&self.short_id)
+            .ok_or_else(|| anyhow!("REALITY short_id 无效"))?;
+        let mut short_id = [0u8; 8];
+        short_id[..short_bytes.len()].copy_from_slice(&short_bytes);
+        ensure!(
+            !self.server_name.is_empty()
+                && self.server_name.len() <= 253
+                && self.server_name.is_ascii()
+                && self.server_name.parse::<IpAddr>().is_err()
+                && !self.server_name.chars().any(char::is_whitespace),
+            "REALITY server_name 必须是 DNS 名"
+        );
+        let server_name = rustls::pki_types::ServerName::try_from(self.server_name.clone())
+            .map_err(|_| anyhow!("REALITY server_name 无效"))?;
+        ensure!(
+            !matches!(server_name, rustls::pki_types::ServerName::IpAddress(_)),
+            "REALITY server_name 必须是 DNS 名"
+        );
+        let version = match &self.version {
+            None => DEFAULT_OUTBOUND_REALITY_VERSION,
+            Some(version) => {
+                let parts: Vec<_> = version.split('.').collect();
+                ensure!(parts.len() == 3, "REALITY version 必须是三段十进制版本");
+                let mut out = [0u8; 3];
+                for (slot, part) in out.iter_mut().zip(parts) {
+                    ensure!(
+                        !part.is_empty()
+                            && part.len() <= 3
+                            && part.bytes().all(|byte| byte.is_ascii_digit()),
+                        "REALITY version 必须是三段十进制版本"
+                    );
+                    *slot = part
+                        .parse::<u8>()
+                        .map_err(|_| anyhow!("REALITY version 段越界"))?;
+                }
+                out
+            }
+        };
+        let mldsa65_public_key = self
+            .mldsa65_verify
+            .as_deref()
+            .map(|value| {
+                let decoded = decode_reality_base64(value)
+                    .map_err(|()| anyhow!("REALITY mldsa65Verify 必须是 base64"))?;
+                ensure!(
+                    decoded.len() == 1952,
+                    "REALITY mldsa65Verify 必须是1952字节 ML-DSA-65 公钥"
+                );
+                Ok(decoded)
+            })
+            .transpose()?;
+        Ok(ParsedOutboundReality {
+            public_key,
+            short_id,
+            server_name,
+            version,
+            mldsa65_public_key,
+        })
+    }
+}
+
 impl fmt::Debug for OutboundReality {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

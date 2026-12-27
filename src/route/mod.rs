@@ -14,11 +14,14 @@ mod matcher;
 mod outbound;
 mod rule;
 
+pub use crate::outbound::ProxyOutbound;
+#[allow(unused_imports)]
+pub(crate) use crate::outbound::XhttpDownloadPrepared;
 use matcher::{DomainGroup, IpSet, canonical_cidr};
 pub(crate) use matcher::{SuffixTrie, normalize_domain};
-pub use outbound::{DirectBind, ProxyOutbound, Selected, check_outbounds};
+pub(crate) use outbound::UrltestGroup;
+pub use outbound::{DirectBind, Selected, check_outbounds};
 use outbound::{Resolved, proxy_outbounds, resolve_outbound, resolved_select};
-pub(crate) use outbound::{UrltestGroup, XhttpDownloadPrepared};
 pub(crate) use rule::InitialRoute;
 use rule::{CompiledRule, RuleMatch};
 #[cfg(feature = "geo")]

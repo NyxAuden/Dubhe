@@ -12,8 +12,8 @@ use crate::config::SnellClientOptions;
 use crate::config::{NaiveClientOptions, NaiveHttpVersion};
 use crate::{
     forward::{Context, OpenStream, Upstream},
+    outbound::ProxyOutbound,
     plugin::{BoxFuture, OutboundDriver},
-    route::ProxyOutbound,
     session::Target,
 };
 

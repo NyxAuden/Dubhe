@@ -177,13 +177,15 @@ pub(crate) async fn serve(
     session_split(
         read,
         write,
-        &prepared.tag,
-        &ctx,
-        &prepared.scheme,
-        user,
-        prepared.idle_session_timeout,
-        stop,
-        force,
+        SessionParams {
+            tag: &prepared.tag,
+            ctx: &ctx,
+            scheme: &prepared.scheme,
+            user,
+            idle_session_timeout: prepared.idle_session_timeout,
+            stop,
+            force,
+        },
     )
     .await
 }
@@ -227,25 +229,33 @@ fn authenticate<'a>(
     (matched == 1).then(|| users[index].1.as_str())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn session_split<R, W>(
-    read: R,
-    mut write: W,
-    tag: &str,
-    ctx: &Arc<Context>,
-    scheme: &super::anytls_padding::Scheme,
+struct SessionParams<'a> {
+    tag: &'a str,
+    ctx: &'a Arc<Context>,
+    scheme: &'a super::anytls_padding::Scheme,
     user: String,
     idle_session_timeout: Option<Duration>,
     stop: CancellationToken,
     force: CancellationToken,
-) -> io::Result<()>
+}
+
+struct StreamParams {
+    id: u32,
+    tag: String,
+    ctx: Arc<Context>,
+    synack: bool,
+    peer_closed: CancellationToken,
+    user: String,
+}
+
+async fn session_split<R, W>(read: R, mut write: W, params: SessionParams<'_>) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let mut read = BufReader::with_capacity(32 * 1024, read);
     let (frames, mut outgoing) = mpsc::channel(32);
-    let writer = ctx.children.spawn(async move {
+    let writer = params.ctx.children.spawn(async move {
         let _ = write_frames(&mut write, &mut outgoing).await;
     });
     struct AbortOnDrop(tokio::task::AbortHandle);
@@ -255,18 +265,8 @@ where
         }
     }
     let _writer_guard = AbortOnDrop(writer.abort_handle());
-    let result = read_loop(
-        &mut read,
-        frames,
-        tag,
-        ctx,
-        scheme,
-        user,
-        idle_session_timeout,
-        stop,
-        force.clone(),
-    )
-    .await;
+    let force = params.force.clone();
+    let result = read_loop(&mut read, frames, params).await;
     if force.is_cancelled() {
         writer.abort();
     }
@@ -463,21 +463,23 @@ where
     write.shutdown().await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn read_loop<R>(
     read: &mut BufReader<R>,
     frames: mpsc::Sender<Outgoing>,
-    tag: &str,
-    ctx: &Arc<Context>,
-    scheme: &super::anytls_padding::Scheme,
-    user: String,
-    idle_session_timeout: Option<Duration>,
-    stop: CancellationToken,
-    force: CancellationToken,
+    params: SessionParams<'_>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
+    let SessionParams {
+        tag,
+        ctx,
+        scheme,
+        user,
+        idle_session_timeout,
+        stop,
+        force,
+    } = params;
     let mut streams: HashMap<u32, StreamHandle> = HashMap::new();
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut rx_slab = bytes::BytesMut::new();
@@ -614,7 +616,18 @@ where
                     let user_for_scope = user.clone();
                     forward::with_connection_user(
                         user_for_scope,
-                        serve_stream(id, incoming, frames, tag, ctx, synack, peer_closed, user),
+                        serve_stream(
+                            incoming,
+                            frames,
+                            StreamParams {
+                                id,
+                                tag,
+                                ctx,
+                                synack,
+                                peer_closed,
+                                user,
+                            },
+                        ),
                     )
                     .await;
                 }));
@@ -777,18 +790,19 @@ where
 }
 
 /// 单个流：先读目标地址，拨号成功后再把剩余的上下行字节桥接到本地双工流。
-// 单条流的固定句柄集合；与其它入口一致，不合并成结构体。
-#[allow(clippy::too_many_arguments)]
 async fn serve_stream(
-    id: u32,
     incoming: mpsc::Receiver<bytes::Bytes>,
     frames: mpsc::Sender<Outgoing>,
-    tag: String,
-    ctx: Arc<Context>,
-    synack: bool,
-    peer_closed: CancellationToken,
-    user: String,
+    params: StreamParams,
 ) {
+    let StreamParams {
+        id,
+        tag,
+        ctx,
+        synack,
+        peer_closed,
+        user,
+    } = params;
     let mut incoming = Incoming::new(incoming);
     let target_timeout = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let target = match tokio::time::timeout(target_timeout, read_target(&mut incoming)).await {
@@ -1544,13 +1558,15 @@ mod tests {
             read_loop(
                 &mut server_read,
                 frames_tx,
-                "anytls",
-                &loop_ctx,
-                &scheme,
-                "alice".into(),
-                None,
-                loop_stop,
-                loop_force,
+                SessionParams {
+                    tag: "anytls",
+                    ctx: &loop_ctx,
+                    scheme: &scheme,
+                    user: "alice".into(),
+                    idle_session_timeout: None,
+                    stop: loop_stop,
+                    force: loop_force,
+                },
             )
             .await
         });

@@ -34,13 +34,57 @@ pub(super) fn load_and_register_ech(
     Ok(Some(ech))
 }
 
+fn prepare_tcp_tls(
+    state: &mut BindState<'_>,
+    inbound: &Inbound,
+) -> Result<(
+    Option<tls::ServerTls>,
+    Option<Arc<rustls::server::ech::ServerEchConfig>>,
+)> {
+    let Some(tls_cfg) = inbound.tls_server() else {
+        return Ok((None, None));
+    };
+    let (certificate, private_key) = (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
+    let alpn = match (&inbound.spec, &inbound.transport) {
+        (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_)))
+        | (InboundSpec::Sudoku(_), _) => vec![b"http/1.1".to_vec()],
+        (_, Some(InboundTransport::Grpc(_))) | (InboundSpec::TrustTunnel(_), _) => {
+            vec![b"h2".to_vec()]
+        }
+        (_, Some(InboundTransport::Xhttp(_) | InboundTransport::Http(_)))
+        | (InboundSpec::Http(_) | InboundSpec::Naive(_), _) => {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        }
+        _ => Vec::new(),
+    };
+    let ktls = tls::KtlsOptions {
+        kernel_tx: tls_cfg.kernel_tx,
+        kernel_rx: tls_cfg.kernel_rx,
+    };
+    let ech = load_and_register_ech(state, tls_cfg, inbound.tag())?;
+    let server_tls = tls::ServerTls::new_with_options(
+        tls::load(certificate, private_key)?,
+        alpn,
+        ktls,
+        ech.clone(),
+    );
+    state.cert_reloads.push((
+        certificate.to_path_buf(),
+        private_key.to_path_buf(),
+        server_tls.clone(),
+    ));
+    Ok((Some(server_tls), ech))
+}
+
 #[cfg(any(feature = "naive", feature = "trusttunnel"))]
-fn prepare_h3_tls(
+fn prepare_h3_setup(
     state: &mut BindState<'_>,
     inbound: &Inbound,
     tcp_ech: Option<&Arc<rustls::server::ech::ServerEchConfig>>,
+    bound_udp: &mut Option<UdpSocket>,
     label: &str,
-) -> Result<Arc<rustls::ServerConfig>> {
+    missing_udp_msg: &str,
+) -> Result<(UdpSocket, Arc<rustls::ServerConfig>)> {
     let tls_cfg = inbound
         .tls_server()
         .ok_or_else(|| anyhow::anyhow!("入口 {} {label} H3 缺少 TLS 证书", inbound.tag))?;
@@ -52,7 +96,215 @@ fn prepare_h3_tls(
     state
         .cert_slots
         .push((certificate.to_path_buf(), private_key.to_path_buf(), slot));
-    Ok(loaded_h3)
+    let udp = bound_udp
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("{missing_udp_msg}"))?;
+    Ok((udp, loaded_h3))
+}
+
+fn trusted_proxies(inbound: &Inbound) -> Option<Arc<proxy_protocol::TrustedProxies>> {
+    inbound
+        .proxy_protocol
+        .as_ref()
+        .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies)))
+}
+
+struct TcpInboundParams {
+    tag: String,
+    address: SocketAddr,
+    socket: TcpListener,
+    handshakes: Arc<Semaphore>,
+    route_classified: bool,
+    proxy_protocol: Option<Arc<proxy_protocol::TrustedProxies>>,
+    handler: Arc<dyn crate::plugin::TcpHandler>,
+    detour: Option<Arc<dyn crate::plugin::StreamHandler>>,
+}
+
+fn push_tcp_inbound(state: &mut BindState<'_>, params: TcpInboundParams) {
+    let instance = TcpInbound {
+        tag: params.tag,
+        address: params.address,
+        socket: params.socket,
+        handshakes: params.handshakes,
+        per_ip_handshakes: state.config.limits.per_ip_handshakes,
+        max_handshakes: state.config.limits.max_handshakes,
+        route_classified: params.route_classified,
+        proxy_protocol: params.proxy_protocol,
+        handler: params.handler,
+        detour: params.detour,
+    };
+    if let Some(detour) = instance.as_detour() {
+        state.detours.insert(instance.tag().to_owned(), detour);
+    }
+    state.instances.push(Box::new(instance));
+}
+
+#[cfg(feature = "transport-http")]
+fn build_http_transport_handler(
+    config: &Arc<Inbound>,
+    security: Option<tls::InboundSecurity>,
+    vmess: Option<Arc<vmess::Prepared>>,
+    xhttp: Option<Arc<crate::transport::xhttp::Pool>>,
+) -> Result<Option<Arc<dyn crate::plugin::TcpHandler>>> {
+    let handler: Arc<dyn crate::plugin::TcpHandler> = match &config.transport {
+        Some(InboundTransport::Grpc(_)) => Arc::new(GrpcTcpHandler {
+            config: config.clone(),
+            security,
+            vmess,
+        }),
+        Some(InboundTransport::HttpUpgrade(_)) => Arc::new(HttpUpgradeTcpHandler {
+            config: config.clone(),
+            security,
+            vmess,
+        }),
+        Some(InboundTransport::Xhttp(_)) => Arc::new(XhttpTcpHandler {
+            config: config.clone(),
+            security,
+            vmess,
+            pool: xhttp.ok_or_else(|| anyhow::anyhow!("XHTTP 会话表未准备"))?,
+        }),
+        Some(InboundTransport::Ws(_)) => Arc::new(WsTcpHandler {
+            config: config.clone(),
+            security,
+            vmess,
+        }),
+        _ => return Ok(None),
+    };
+    Ok(Some(handler))
+}
+
+fn build_detour(
+    inbound: &Inbound,
+    tls: Option<&tls::ServerTls>,
+    #[cfg(feature = "shadowsocks")] shadowsocks: Option<&Arc<shadowsocks::Prepared>>,
+    #[cfg(feature = "snell")] snell: Option<&Arc<crate::protocol::snell::Prepared>>,
+    #[cfg(feature = "vmess")] vmess: Option<&Arc<vmess::Prepared>>,
+) -> Option<Arc<dyn crate::plugin::StreamHandler>> {
+    if inbound.transport.is_some() {
+        return None;
+    }
+    match &inbound.spec {
+        #[cfg(feature = "shadowsocks")]
+        InboundSpec::Shadowsocks(_) => shadowsocks.map(|prepared| {
+            Arc::new(ShadowsocksStreamHandler {
+                tag: inbound.tag.clone(),
+                prepared: prepared.clone(),
+            }) as Arc<dyn crate::plugin::StreamHandler>
+        }),
+        #[cfg(feature = "snell")]
+        InboundSpec::Snell(_) => snell.map(|prepared| {
+            Arc::new(SnellStreamHandler {
+                tag: inbound.tag.clone(),
+                prepared: prepared.clone(),
+            }) as Arc<dyn crate::plugin::StreamHandler>
+        }),
+        InboundSpec::Socks5(v) => Some(Arc::new(Socks5StreamHandler {
+            tag: inbound.tag.clone(),
+            users: v.users.clone(),
+        })),
+        InboundSpec::Http(v) => Some(Arc::new(HttpStreamHandler {
+            tag: inbound.tag.clone(),
+            users: v.users.clone(),
+        })),
+        InboundSpec::Mixed(v) => Some(Arc::new(MixedStreamHandler {
+            tag: inbound.tag.clone(),
+            users: v.users.clone(),
+        })),
+        #[cfg(feature = "vmess")]
+        InboundSpec::Vmess(_) if tls.is_none() => vmess.map(|prepared| {
+            Arc::new(PlainVmessStreamHandler {
+                tag: inbound.tag.clone(),
+                prepared: prepared.clone(),
+            }) as Arc<dyn crate::plugin::StreamHandler>
+        }),
+        _ => {
+            let _ = tls;
+            None
+        }
+    }
+}
+
+#[cfg(feature = "snell")]
+fn prepare_snell_inbound(
+    state: &BindState<'_>,
+    inbound: &Inbound,
+) -> Result<Option<Arc<crate::protocol::snell::Prepared>>> {
+    let InboundSpec::Snell(snell) = &inbound.spec else {
+        return Ok(None);
+    };
+    let snell_mode = if snell.version == 6 {
+        match snell.mode.as_deref() {
+            None | Some("default") => crate::protocol::snell::Mode::Default,
+            Some("unshaped") => crate::protocol::snell::Mode::Unshaped,
+            Some("unsafe-raw") => crate::protocol::snell::Mode::UnsafeRaw,
+            _ => return Err(anyhow::anyhow!("Snell v6 mode 无效")),
+        }
+    } else {
+        crate::protocol::snell::Mode::Shaped
+    };
+    let prepared = crate::protocol::snell::Prepared::new(
+        snell.psk.0.clone().into_bytes(),
+        snell
+            .users
+            .iter()
+            .map(|user| crate::protocol::snell::SnellUser {
+                name: user.name.clone(),
+                user_key: user.userkey.0.clone().into_bytes(),
+            })
+            .collect(),
+        snell.version,
+        snell_mode,
+        state.config.limits.max_replay_entries,
+    )
+    .and_then(|prepared| prepared.with_obfs(snell.obfs_mode.as_deref()))
+    .map_err(|error| anyhow::anyhow!("入口 {} Snell 配置无效: {error}", inbound.tag()))?;
+    Ok(Some(Arc::new(prepared)))
+}
+
+#[cfg(feature = "shadowtls")]
+fn push_shadowtls_pending(
+    state: &mut BindState<'_>,
+    inbound: &Inbound,
+    stls: &crate::config::ShadowTlsInbound,
+    socket: TcpListener,
+    address: SocketAddr,
+    handshakes: Arc<Semaphore>,
+) -> Result<()> {
+    let mut server_targets = Vec::with_capacity(stls.handshake_for_server_name.len());
+    for (name, target) in &stls.handshake_for_server_name {
+        server_targets.push((name.clone(), target.target()?));
+    }
+    let wildcard = match stls.wildcard_sni {
+        None => crate::transport::shadowtls::WildcardSni::Off,
+        Some(crate::config::ShadowTlsWildcardSni::Authed) => {
+            crate::transport::shadowtls::WildcardSni::Authed
+        }
+        Some(crate::config::ShadowTlsWildcardSni::All) => {
+            crate::transport::shadowtls::WildcardSni::All
+        }
+    };
+    let prepared = Arc::new(
+        crate::transport::shadowtls::Prepared::new(
+            inbound.tag.clone(),
+            &stls.users,
+            stls.handshake.target()?,
+            server_targets,
+            stls.strict_mode,
+            wildcard,
+        )
+        .map_err(|error| anyhow::anyhow!("入口 {} ShadowTLS 配置无效: {error}", inbound.tag()))?,
+    );
+    state.addresses.insert(inbound.tag().to_owned(), address);
+    state.shadowtls_pending.push(ShadowTlsPending {
+        socket,
+        address,
+        tag: inbound.tag.clone(),
+        handshakes,
+        proxy_protocol: trusted_proxies(inbound),
+        prepared,
+        detour_tag: stls.detour.clone(),
+    });
+    Ok(())
 }
 
 pub(super) async fn bind_tcp_inbound(
@@ -67,43 +319,7 @@ pub(super) async fn bind_tcp_inbound(
         not(any(feature = "naive", feature = "trusttunnel")),
         allow(unused_variables)
     )]
-    let (tls, tcp_ech) = if let Some(tls_cfg) = inbound.tls_server() {
-        let (certificate, private_key) =
-            (tls_cfg.certificate.as_path(), tls_cfg.private_key.as_path());
-        let alpn = match (&inbound.spec, &inbound.transport) {
-            (_, Some(InboundTransport::Ws(_) | InboundTransport::HttpUpgrade(_)))
-            | (InboundSpec::Sudoku(_), _) => {
-                vec![b"http/1.1".to_vec()]
-            }
-            (_, Some(InboundTransport::Grpc(_))) | (InboundSpec::TrustTunnel(_), _) => {
-                vec![b"h2".to_vec()]
-            }
-            (_, Some(InboundTransport::Xhttp(_) | InboundTransport::Http(_)))
-            | (InboundSpec::Http(_) | InboundSpec::Naive(_), _) => {
-                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-            }
-            _ => Vec::new(),
-        };
-        let ktls = tls::KtlsOptions {
-            kernel_tx: tls_cfg.kernel_tx,
-            kernel_rx: tls_cfg.kernel_rx,
-        };
-        let ech = load_and_register_ech(state, tls_cfg, inbound.tag())?;
-        let server_tls = tls::ServerTls::new_with_options(
-            tls::load(certificate, private_key)?,
-            alpn,
-            ktls,
-            ech.clone(),
-        );
-        state.cert_reloads.push((
-            certificate.to_path_buf(),
-            private_key.to_path_buf(),
-            server_tls.clone(),
-        ));
-        (Some(server_tls), ech)
-    } else {
-        (None, None)
-    };
+    let (tls, tcp_ech) = prepare_tcp_tls(state, inbound)?;
     let paired_udp = matches!(inbound.spec, InboundSpec::Shadowsocks(_))
         || matches!(&inbound.spec, InboundSpec::Naive(naive) if naive.h3)
         || matches!(&inbound.spec, InboundSpec::TrustTunnel(tt) if tt.h3)
@@ -139,10 +355,14 @@ pub(super) async fn bind_tcp_inbound(
     if let InboundSpec::Naive(naive) = &inbound.spec
         && naive.h3
     {
-        let loaded_h3 = prepare_h3_tls(state, inbound, tcp_ech.as_ref(), "Naive")?;
-        let udp = bound_udp
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Naive H3 UDP未联合准备"))?;
+        let (udp, loaded_h3) = prepare_h3_setup(
+            state,
+            inbound,
+            tcp_ech.as_ref(),
+            &mut bound_udp,
+            "Naive",
+            "Naive H3 UDP未联合准备",
+        )?;
         state.instances.push(Box::new(NaiveH3Inbound {
             tag: inbound.tag.clone(),
             address,
@@ -156,10 +376,14 @@ pub(super) async fn bind_tcp_inbound(
     if let InboundSpec::TrustTunnel(tt) = &inbound.spec
         && tt.h3
     {
-        let loaded_h3 = prepare_h3_tls(state, inbound, tcp_ech.as_ref(), "TrustTunnel")?;
-        let udp = bound_udp
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("TrustTunnel H3 UDP 未联合准备"))?;
+        let (udp, loaded_h3) = prepare_h3_setup(
+            state,
+            inbound,
+            tcp_ech.as_ref(),
+            &mut bound_udp,
+            "TrustTunnel",
+            "TrustTunnel H3 UDP 未联合准备",
+        )?;
         state.instances.push(Box::new(TrustTunnelH3Inbound {
             tag: inbound.tag.clone(),
             address,
@@ -178,14 +402,13 @@ pub(super) async fn bind_tcp_inbound(
             index,
         )?;
         if ss.method.is_2022() {
-            let probe = probe().map_err(|error| {
+            drop(probe().map_err(|error| {
                 anyhow::anyhow!(
                     "入口 {} 双栈UDP能力不可用: {:?}",
                     inbound.tag(),
                     error.kind()
                 )
-            })?;
-            drop(probe);
+            })?);
         }
         let udp = bound_udp
             .take()
@@ -228,8 +451,8 @@ pub(super) async fn bind_tcp_inbound(
         _ => None,
     };
     #[cfg(feature = "vless")]
-    let vless_encryption = if let Some(value) = inbound.decryption() {
-        match crate::config::vless_encryption::parse(value)? {
+    let vless_encryption = match inbound.decryption() {
+        Some(value) => match crate::config::vless_encryption::parse(value)? {
             Some(decryption) => Some(Arc::new(
                 crate::transport::vless_encryption::Prepared::new(
                     &decryption,
@@ -240,9 +463,8 @@ pub(super) async fn bind_tcp_inbound(
                 })?,
             )),
             None => None,
-        }
-    } else {
-        None
+        },
+        None => None,
     };
     if let Some(reality) = inbound.reality() {
         let imported = reality.prepare()?;
@@ -268,46 +490,7 @@ pub(super) async fn bind_tcp_inbound(
     }
     #[cfg(feature = "shadowtls")]
     if let InboundSpec::ShadowTls(stls) = &inbound.spec {
-        let mut server_targets = Vec::with_capacity(stls.handshake_for_server_name.len());
-        for (name, target) in &stls.handshake_for_server_name {
-            server_targets.push((name.clone(), target.target()?));
-        }
-        let wildcard = match stls.wildcard_sni {
-            None => crate::transport::shadowtls::WildcardSni::Off,
-            Some(crate::config::ShadowTlsWildcardSni::Authed) => {
-                crate::transport::shadowtls::WildcardSni::Authed
-            }
-            Some(crate::config::ShadowTlsWildcardSni::All) => {
-                crate::transport::shadowtls::WildcardSni::All
-            }
-        };
-        let prepared = Arc::new(
-            crate::transport::shadowtls::Prepared::new(
-                inbound.tag.clone(),
-                &stls.users,
-                stls.handshake.target()?,
-                server_targets,
-                stls.strict_mode,
-                wildcard,
-            )
-            .map_err(|error| {
-                anyhow::anyhow!("入口 {} ShadowTLS 配置无效: {error}", inbound.tag())
-            })?,
-        );
-        state.addresses.insert(inbound.tag().to_owned(), address);
-        state.shadowtls_pending.push(ShadowTlsPending {
-            socket,
-            address,
-            tag: inbound.tag.clone(),
-            handshakes,
-            proxy_protocol: inbound
-                .proxy_protocol
-                .as_ref()
-                .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
-            prepared,
-            detour_tag: stls.detour.clone(),
-        });
-        return Ok(());
+        return push_shadowtls_pending(state, inbound, stls, socket, address, handshakes);
     }
     if let InboundSpec::DokodemoDoor(dokodemo) = &inbound.spec
         && crate::config::dokodemo_networks(&dokodemo.network).is_some_and(|(_, udp)| udp)
@@ -323,221 +506,139 @@ pub(super) async fn bind_tcp_inbound(
         }));
     }
     #[cfg(feature = "snell")]
-    let snell = if let InboundSpec::Snell(snell) = &inbound.spec {
-        let snell_mode = if snell.version == 6 {
-            match snell.mode.as_deref() {
-                None | Some("default") => crate::protocol::snell::Mode::Default,
-                Some("unshaped") => crate::protocol::snell::Mode::Unshaped,
-                Some("unsafe-raw") => crate::protocol::snell::Mode::UnsafeRaw,
-                _ => return Err(anyhow::anyhow!("Snell v6 mode 无效")),
-            }
-        } else {
-            crate::protocol::snell::Mode::Shaped
-        };
-        Some(Arc::new(
-            crate::protocol::snell::Prepared::new(
-                snell.psk.0.clone().into_bytes(),
-                snell
-                    .users
-                    .iter()
-                    .map(|user| crate::protocol::snell::SnellUser {
-                        name: user.name.clone(),
-                        user_key: user.userkey.0.clone().into_bytes(),
-                    })
-                    .collect(),
-                snell.version,
-                snell_mode,
-                state.config.limits.max_replay_entries,
-            )
-            .and_then(|prepared| prepared.with_obfs(snell.obfs_mode.as_deref()))
-            .map_err(|error| anyhow::anyhow!("入口 {} Snell 配置无效: {error}", inbound.tag()))?,
-        ))
-    } else {
-        None
-    };
+    let snell = prepare_snell_inbound(state, inbound)?;
     let inbound_arc = Arc::new(inbound.clone());
+    let detour = build_detour(
+        inbound,
+        tls.as_ref(),
+        #[cfg(feature = "shadowsocks")]
+        shadowsocks.as_ref(),
+        #[cfg(feature = "snell")]
+        snell.as_ref(),
+        #[cfg(feature = "vmess")]
+        vmess.as_ref(),
+    );
     #[cfg(feature = "transport-http")]
     let security = tls
         .as_ref()
         .filter(|_| uses_security(inbound))
         .map(|tls| tls::InboundSecurity::Tls(tls.clone()));
-    let detour: Option<Arc<dyn crate::plugin::StreamHandler>> = if inbound.transport.is_none() {
-        match &inbound.spec {
-            #[cfg(feature = "shadowsocks")]
-            InboundSpec::Shadowsocks(_) => shadowsocks.as_ref().map(|prepared| {
-                Arc::new(ShadowsocksStreamHandler {
-                    tag: inbound.tag.clone(),
-                    prepared: prepared.clone(),
-                }) as Arc<dyn crate::plugin::StreamHandler>
+    #[cfg(feature = "transport-http")]
+    let transport_handler =
+        build_http_transport_handler(&inbound_arc, security, vmess.clone(), xhttp)?;
+    #[cfg(not(feature = "transport-http"))]
+    let transport_handler: Option<Arc<dyn crate::plugin::TcpHandler>> = None;
+    let handler: Arc<dyn crate::plugin::TcpHandler> = match transport_handler {
+        Some(handler) => handler,
+        None => match (&inbound.spec, &inbound.transport) {
+            #[cfg(feature = "naive")]
+            (InboundSpec::Naive(_), _) => Arc::new(NaiveTcpHandler {
+                config: inbound_arc.clone(),
+                tls,
+            }),
+            #[cfg(feature = "trusttunnel")]
+            (InboundSpec::TrustTunnel(_), _) => Arc::new(TrustTunnelTcpHandler {
+                config: inbound_arc.clone(),
+                tls,
+            }),
+            #[cfg(feature = "sudoku")]
+            (InboundSpec::Sudoku(sudoku_cfg), _) => Arc::new(SudokuTcpHandler {
+                prepared: Arc::new(
+                    crate::protocol::sudoku::PreparedInbound::from_config_with_lifecycle(
+                        &inbound.tag,
+                        sudoku_cfg,
+                        state.context.shutdown.clone(),
+                        Some(state.context.children.clone()),
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("Sudoku 入站 {} 初始化失败: {error}", inbound.tag())
+                    })?,
+                ),
+                tls,
+            }),
+            #[cfg(feature = "anytls")]
+            (InboundSpec::AnyTls(_), _) => Arc::new(AnyTlsTcpHandler {
+                prepared: Arc::new(
+                    crate::transport::anytls::Prepared::from_inbound(&inbound_arc).map_err(
+                        |error| {
+                            anyhow::anyhow!("AnyTLS 入站 {} 初始化失败: {error}", inbound.tag())
+                        },
+                    )?,
+                ),
+                tls,
+            }),
+            (InboundSpec::DokodemoDoor(_), _) => Arc::new(DokodemoTcpHandler {
+                config: inbound_arc.clone(),
+            }),
+            #[cfg(feature = "transport-http")]
+            (_, Some(InboundTransport::Http(_))) => Arc::new(V2rayHttpTcpHandler {
+                config: inbound_arc.clone(),
+                tls,
+                vmess,
             }),
             #[cfg(feature = "snell")]
-            InboundSpec::Snell(_) => snell.as_ref().map(|prepared| {
-                Arc::new(SnellStreamHandler {
-                    tag: inbound.tag.clone(),
-                    prepared: prepared.clone(),
-                }) as Arc<dyn crate::plugin::StreamHandler>
+            (InboundSpec::Snell(_), _) => Arc::new(SnellTcpHandler {
+                tag: inbound.tag.clone(),
+                prepared: snell.ok_or_else(|| anyhow::anyhow!("Snell 状态未准备"))?,
             }),
-            InboundSpec::Socks5(v) => Some(Arc::new(Socks5StreamHandler {
-                tag: inbound.tag.clone(),
-                users: v.users.clone(),
-            })),
-            InboundSpec::Http(v) => Some(Arc::new(HttpStreamHandler {
-                tag: inbound.tag.clone(),
-                users: v.users.clone(),
-            })),
-            InboundSpec::Mixed(v) => Some(Arc::new(MixedStreamHandler {
-                tag: inbound.tag.clone(),
-                users: v.users.clone(),
-            })),
             #[cfg(feature = "vmess")]
-            InboundSpec::Vmess(_) if tls.is_none() => vmess.as_ref().map(|prepared| {
-                Arc::new(PlainVmessStreamHandler {
-                    tag: inbound.tag.clone(),
-                    prepared: prepared.clone(),
-                }) as Arc<dyn crate::plugin::StreamHandler>
+            (InboundSpec::Vmess(_), None) => Arc::new(VmessTcpHandler {
+                tag: inbound.tag.clone(),
+                tls,
+                vmess: vmess.ok_or_else(|| anyhow::anyhow!("VMess 状态未准备"))?,
             }),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let handler: Arc<dyn crate::plugin::TcpHandler> = match (&inbound.spec, &inbound.transport) {
-        #[cfg(feature = "transport-http")]
-        (_, Some(InboundTransport::Grpc(_))) => Arc::new(GrpcTcpHandler {
-            config: inbound_arc.clone(),
-            security,
-            vmess,
-        }),
-        #[cfg(feature = "naive")]
-        (InboundSpec::Naive(_), _) => Arc::new(NaiveTcpHandler {
-            config: inbound_arc.clone(),
-            tls,
-        }),
-        #[cfg(feature = "trusttunnel")]
-        (InboundSpec::TrustTunnel(_), _) => Arc::new(TrustTunnelTcpHandler {
-            config: inbound_arc.clone(),
-            tls,
-        }),
-        #[cfg(feature = "sudoku")]
-        (InboundSpec::Sudoku(sudoku_cfg), _) => Arc::new(SudokuTcpHandler {
-            prepared: Arc::new(
-                crate::protocol::sudoku::PreparedInbound::from_config_with_lifecycle(
-                    &inbound.tag,
-                    sudoku_cfg,
-                    state.context.shutdown.clone(),
-                    Some(state.context.children.clone()),
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!("Sudoku 入站 {} 初始化失败: {error}", inbound.tag())
-                })?,
-            ),
-            tls,
-        }),
-        #[cfg(feature = "anytls")]
-        (InboundSpec::AnyTls(_), _) => Arc::new(AnyTlsTcpHandler {
-            prepared: Arc::new(
-                crate::transport::anytls::Prepared::from_inbound(&inbound_arc).map_err(
-                    |error| anyhow::anyhow!("AnyTLS 入站 {} 初始化失败: {error}", inbound.tag()),
-                )?,
-            ),
-            tls,
-        }),
-        #[cfg(feature = "transport-http")]
-        (_, Some(InboundTransport::HttpUpgrade(_))) => Arc::new(HttpUpgradeTcpHandler {
-            config: inbound_arc.clone(),
-            security,
-            vmess,
-        }),
-        (InboundSpec::DokodemoDoor(_), _) => Arc::new(DokodemoTcpHandler {
-            config: inbound_arc.clone(),
-        }),
-        #[cfg(feature = "transport-http")]
-        (_, Some(InboundTransport::Http(_))) => Arc::new(V2rayHttpTcpHandler {
-            config: inbound_arc.clone(),
-            tls,
-            vmess,
-        }),
-        #[cfg(feature = "transport-http")]
-        (_, Some(InboundTransport::Xhttp(_))) => Arc::new(XhttpTcpHandler {
-            config: inbound_arc.clone(),
-            security,
-            vmess,
-            pool: xhttp.ok_or_else(|| anyhow::anyhow!("XHTTP 会话表未准备"))?,
-        }),
-        #[cfg(feature = "transport-http")]
-        (_, Some(InboundTransport::Ws(_))) => Arc::new(WsTcpHandler {
-            config: inbound_arc.clone(),
-            security,
-            vmess,
-        }),
-        #[cfg(feature = "snell")]
-        (InboundSpec::Snell(_), _) => Arc::new(SnellTcpHandler {
-            tag: inbound.tag.clone(),
-            prepared: snell.ok_or_else(|| anyhow::anyhow!("Snell 状态未准备"))?,
-        }),
-        #[cfg(feature = "vmess")]
-        (InboundSpec::Vmess(_), None) => Arc::new(VmessTcpHandler {
-            tag: inbound.tag.clone(),
-            tls,
-            vmess: vmess.ok_or_else(|| anyhow::anyhow!("VMess 状态未准备"))?,
-        }),
-        (InboundSpec::Socks5(s), None) => Arc::new(Socks5TcpHandler {
-            tag: inbound.tag.clone(),
-            users: s.users.clone(),
-        }),
-        (InboundSpec::Http(h), None) => Arc::new(HttpTcpHandler {
-            tag: inbound.tag.clone(),
-            users: h.users.clone(),
-            tls,
-        }),
-        (InboundSpec::Mixed(m), None) => Arc::new(MixedTcpHandler {
-            tag: inbound.tag.clone(),
-            users: m.users.clone(),
-            tls,
-        }),
-        #[cfg(feature = "shadowsocks")]
-        (InboundSpec::Shadowsocks(_), None) => Arc::new(ShadowsocksTcpHandler {
-            tag: inbound.tag.clone(),
-            prepared: shadowsocks.ok_or_else(|| anyhow::anyhow!("Shadowsocks 状态未准备"))?,
-        }),
-        #[cfg(feature = "trojan")]
-        (InboundSpec::Trojan(t), None) => Arc::new(TrojanTcpHandler {
-            tag: inbound.tag.clone(),
-            users: Arc::new(crate::protocol::trojan::PreparedUsers::new(&t.users)),
-            fallbacks: t.fallbacks.clone(),
-            tls: tls.ok_or_else(|| anyhow::anyhow!("Trojan 缺少 TLS 配置"))?,
-        }),
-        #[cfg(feature = "vless")]
-        (InboundSpec::Vless(v), None) => Arc::new(VlessTcpHandler {
-            tag: inbound.tag.clone(),
-            users: Arc::new(crate::protocol::vless::PreparedUsers::new(&v.users)),
-            xudp: v.xudp,
-            fallbacks: v.fallbacks.clone(),
-            tls,
-            vless_encryption,
-        }),
-        _ => anyhow::bail!("入站 {} 缺少受支持的 TCP 处理器", inbound.tag()),
+            (InboundSpec::Socks5(s), None) => Arc::new(Socks5TcpHandler {
+                tag: inbound.tag.clone(),
+                users: s.users.clone(),
+            }),
+            (InboundSpec::Http(h), None) => Arc::new(HttpTcpHandler {
+                tag: inbound.tag.clone(),
+                users: h.users.clone(),
+                tls,
+            }),
+            (InboundSpec::Mixed(m), None) => Arc::new(MixedTcpHandler {
+                tag: inbound.tag.clone(),
+                users: m.users.clone(),
+                tls,
+            }),
+            #[cfg(feature = "shadowsocks")]
+            (InboundSpec::Shadowsocks(_), None) => Arc::new(ShadowsocksTcpHandler {
+                tag: inbound.tag.clone(),
+                prepared: shadowsocks.ok_or_else(|| anyhow::anyhow!("Shadowsocks 状态未准备"))?,
+            }),
+            #[cfg(feature = "trojan")]
+            (InboundSpec::Trojan(t), None) => Arc::new(TrojanTcpHandler {
+                tag: inbound.tag.clone(),
+                users: Arc::new(crate::protocol::trojan::PreparedUsers::new(&t.users)),
+                fallbacks: t.fallbacks.clone(),
+                tls: tls.ok_or_else(|| anyhow::anyhow!("Trojan 缺少 TLS 配置"))?,
+            }),
+            #[cfg(feature = "vless")]
+            (InboundSpec::Vless(v), None) => Arc::new(VlessTcpHandler {
+                tag: inbound.tag.clone(),
+                users: Arc::new(crate::protocol::vless::PreparedUsers::new(&v.users)),
+                xudp: v.xudp,
+                fallbacks: v.fallbacks.clone(),
+                tls,
+                vless_encryption,
+            }),
+            _ => anyhow::bail!("入站 {} 缺少受支持的 TCP 处理器", inbound.tag()),
+        },
     };
     state.addresses.insert(inbound.tag().to_owned(), address);
-    let instance = TcpInbound {
-        tag: inbound.tag.clone(),
-        address,
-        socket,
-        handshakes,
-        per_ip_handshakes: state.config.limits.per_ip_handshakes,
-        max_handshakes: state.config.limits.max_handshakes,
-        route_classified: is_route_classified(inbound),
-        proxy_protocol: inbound
-            .proxy_protocol
-            .as_ref()
-            .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
-        handler,
-        detour,
-    };
-    if let Some(detour) = instance.as_detour() {
-        state.detours.insert(instance.tag().to_owned(), detour);
-    }
-    state.instances.push(Box::new(instance));
+    push_tcp_inbound(
+        state,
+        TcpInboundParams {
+            tag: inbound.tag.clone(),
+            address,
+            socket,
+            handshakes,
+            route_classified: is_route_classified(inbound),
+            proxy_protocol: trusted_proxies(inbound),
+            handler,
+            detour,
+        },
+    );
     Ok(())
 }
 
@@ -576,37 +677,18 @@ pub(super) fn finalize_reality(state: &mut BindState<'_>) -> Result<()> {
             #[cfg(feature = "transport-http")]
             let security = uses_security(&pending.config)
                 .then(|| tls::InboundSecurity::Reality(prepared.clone()));
-            let handler: Arc<dyn crate::plugin::TcpHandler> =
-                match (&pending.config.spec, &pending.config.transport) {
-                    #[cfg(feature = "transport-http")]
-                    (_, Some(InboundTransport::Grpc(_))) => Arc::new(GrpcTcpHandler {
-                        config: pending.config.clone(),
-                        security,
-                        vmess: pending.vmess,
-                    }),
-                    #[cfg(feature = "transport-http")]
-                    (_, Some(InboundTransport::HttpUpgrade(_))) => {
-                        Arc::new(HttpUpgradeTcpHandler {
-                            config: pending.config.clone(),
-                            security,
-                            vmess: pending.vmess,
-                        })
-                    }
-                    #[cfg(feature = "transport-http")]
-                    (_, Some(InboundTransport::Xhttp(_))) => Arc::new(XhttpTcpHandler {
-                        config: pending.config.clone(),
-                        security,
-                        vmess: pending.vmess,
-                        pool: pending
-                            .xhttp
-                            .ok_or_else(|| anyhow::anyhow!("XHTTP 会话表未准备"))?,
-                    }),
-                    #[cfg(feature = "transport-http")]
-                    (_, Some(InboundTransport::Ws(_))) => Arc::new(WsTcpHandler {
-                        config: pending.config.clone(),
-                        security,
-                        vmess: pending.vmess,
-                    }),
+            #[cfg(feature = "transport-http")]
+            let transport_handler = build_http_transport_handler(
+                &pending.config,
+                security,
+                pending.vmess.clone(),
+                pending.xhttp,
+            )?;
+            #[cfg(not(feature = "transport-http"))]
+            let transport_handler: Option<Arc<dyn crate::plugin::TcpHandler>> = None;
+            let handler: Arc<dyn crate::plugin::TcpHandler> = match transport_handler {
+                Some(handler) => handler,
+                None => match (&pending.config.spec, &pending.config.transport) {
                     #[cfg(feature = "vmess")]
                     (InboundSpec::Vmess(_), None) => Arc::new(VmessRealityTcpHandler {
                         tag: pending.config.tag.clone(),
@@ -632,23 +714,21 @@ pub(super) fn finalize_reality(state: &mut BindState<'_>) -> Result<()> {
                         "REALITY 入站 {} 缺少受支持的 TCP 处理器",
                         pending.config.tag()
                     ),
-                };
-            state.instances.push(Box::new(TcpInbound {
-                tag: pending.config.tag.clone(),
-                address: pending.address,
-                socket: pending.socket,
-                handshakes: pending.handshakes,
-                per_ip_handshakes: state.config.limits.per_ip_handshakes,
-                max_handshakes: state.config.limits.max_handshakes,
-                route_classified: is_route_classified(&pending.config),
-                proxy_protocol: pending
-                    .config
-                    .proxy_protocol
-                    .as_ref()
-                    .map(|pp| Arc::new(proxy_protocol::TrustedProxies::new(&pp.trusted_proxies))),
-                handler,
-                detour: None,
-            }));
+                },
+            };
+            push_tcp_inbound(
+                state,
+                TcpInboundParams {
+                    tag: pending.config.tag.clone(),
+                    address: pending.address,
+                    socket: pending.socket,
+                    handshakes: pending.handshakes,
+                    route_classified: is_route_classified(&pending.config),
+                    proxy_protocol: trusted_proxies(&pending.config),
+                    handler,
+                    detour: None,
+                },
+            );
         }
     }
     Ok(())
@@ -668,21 +748,22 @@ pub(super) fn finalize_shadowtls(state: &mut BindState<'_>) -> Result<()> {
                     pending.detour_tag
                 )
             })?;
-        state.instances.push(Box::new(TcpInbound {
-            tag: pending.tag,
-            address: pending.address,
-            socket: pending.socket,
-            handshakes: pending.handshakes,
-            per_ip_handshakes: state.config.limits.per_ip_handshakes,
-            max_handshakes: state.config.limits.max_handshakes,
-            route_classified: true,
-            proxy_protocol: pending.proxy_protocol,
-            handler: Arc::new(ShadowTlsTcpHandler {
-                prepared: pending.prepared,
-                detour,
-            }),
-            detour: None,
-        }));
+        push_tcp_inbound(
+            state,
+            TcpInboundParams {
+                tag: pending.tag,
+                address: pending.address,
+                socket: pending.socket,
+                handshakes: pending.handshakes,
+                route_classified: true,
+                proxy_protocol: pending.proxy_protocol,
+                handler: Arc::new(ShadowTlsTcpHandler {
+                    prepared: pending.prepared,
+                    detour,
+                }),
+                detour: None,
+            },
+        );
     }
     Ok(())
 }

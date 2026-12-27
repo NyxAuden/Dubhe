@@ -8,8 +8,8 @@ use crate::config::TuicUdpRelayMode;
 use crate::session::Host;
 use crate::{
     forward::{Context, Upstream},
+    outbound::ProxyOutbound,
     plugin::{BoxFuture, OutboundDriver},
-    route::ProxyOutbound,
     session::Target,
 };
 

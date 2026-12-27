@@ -13,11 +13,8 @@ impl Config {
             );
             let kind = outbound.kind();
             if let Some(endpoint) = outbound.endpoint() {
-                // 未加方括号时只允许一个冒号；否则 `::1:1080` 会被误当成域名。
-                let ambiguous_ipv6 =
-                    !endpoint.starts_with('[') && endpoint.matches(':').count() > 1;
                 ensure!(
-                    !ambiguous_ipv6 && dubhe_core::session::parse_endpoint(endpoint).is_some(),
+                    dubhe_core::session::parse_endpoint(endpoint).is_some(),
                     "outbounds[{index}].endpoint 必须是 HOST:PORT 或 [IPv6]:PORT"
                 );
             }
@@ -91,62 +88,9 @@ impl Config {
                             )),
                             "outbounds[{index}] REALITY 仅支持 RAW、XHTTP、gRPC 传输"
                         );
-                        let key = base64::engine::general_purpose::STANDARD
-                            .decode(&reality.public_key)
-                            .or_else(|_| {
-                                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                    .decode(&reality.public_key)
-                            })
-                            .ok();
-                        ensure!(
-                            key.is_some_and(|key| key.len() == 32),
-                            "outbounds[{index}].security.public_key 必须是 32 字节 base64"
-                        );
-                        ensure!(
-                            reality.short_id.len() <= 16
-                                && reality.short_id.len().is_multiple_of(2)
-                                && reality
-                                    .short_id
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_hexdigit()),
-                            "outbounds[{index}].security.short_id 必须是最多16个十六进制字符"
-                        );
-                        ensure!(
-                            !reality.server_name.is_empty()
-                                && reality.server_name.len() <= 253
-                                && reality.server_name.is_ascii()
-                                && reality.server_name.parse::<std::net::IpAddr>().is_err()
-                                && !reality.server_name.chars().any(char::is_whitespace),
-                            "outbounds[{index}].security.server_name 必须是 DNS 名"
-                        );
-                        if let Some(version) = &reality.version {
-                            let parts: Vec<_> = version.split('.').collect();
-                            ensure!(
-                                parts.len() == 3
-                                    && parts.iter().all(|part| {
-                                        !part.is_empty()
-                                            && part.len() <= 3
-                                            && part.parse::<u8>().is_ok()
-                                    }),
-                                "outbounds[{index}].security.version 必须是三段十进制版本"
-                            );
-                        }
-                        if let Some(value) = &reality.mldsa65_verify {
-                            let decoded = base64::engine::general_purpose::STANDARD
-                                .decode(value)
-                                .or_else(|_| {
-                                    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value)
-                                })
-                                .map_err(|_| {
-                                    anyhow::anyhow!(
-                                        "outbounds[{index}].security.mldsa65Verify 必须是 base64"
-                                    )
-                                })?;
-                            ensure!(
-                                decoded.len() == 1952,
-                                "outbounds[{index}].security.mldsa65Verify 必须是1952字节 ML-DSA-65 公钥"
-                            );
-                        }
+                        reality
+                            .parse_verified()
+                            .map_err(|err| anyhow!("outbounds[{index}].security {err}"))?;
                     }
                 }
             }
@@ -449,12 +393,8 @@ impl Config {
                         let mut seen_keys = HashSet::new();
                         let mut seen_cidrs = HashSet::new();
                         for (peer_idx, peer) in s.peers.iter().enumerate() {
-                            let ambiguous_ipv6 = !peer.endpoint.starts_with('[')
-                                && peer.endpoint.matches(':').count() > 1;
                             ensure!(
-                                !ambiguous_ipv6
-                                    && dubhe_core::session::parse_endpoint(&peer.endpoint)
-                                        .is_some(),
+                                dubhe_core::session::parse_endpoint(&peer.endpoint).is_some(),
                                 "outbounds[{index}].peers[{peer_idx}].endpoint 无效"
                             );
                             let pubkey = parse_wireguard_key(&peer.peer_public_key).ok_or_else(
@@ -560,10 +500,8 @@ impl Config {
                             "outbounds[{index}].outbounds 不得重复"
                         );
                     }
-                    let ambiguous_ipv6 =
-                        !s.probe.starts_with('[') && s.probe.matches(':').count() > 1;
                     ensure!(
-                        !ambiguous_ipv6 && dubhe_core::session::parse_endpoint(&s.probe).is_some(),
+                        dubhe_core::session::parse_endpoint(&s.probe).is_some(),
                         "outbounds[{index}].probe 必须是 HOST:PORT 或 [IPv6]:PORT"
                     );
                     if let Some(value) = s.interval_ms {

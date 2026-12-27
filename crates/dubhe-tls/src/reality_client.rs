@@ -35,7 +35,6 @@ use crate::config::OutboundReality;
 use crate::controlled::Controlled;
 
 const REALITY_INFO: &[u8] = b"REALITY";
-const DEFAULT_VERSION: [u8; 3] = [26, 12, 22];
 const X25519_LEN: usize = 32;
 const MLKEM_PUBLIC_LEN: usize = 1184;
 const MLKEM_CIPHERTEXT_LEN: usize = 1088;
@@ -468,62 +467,13 @@ impl fmt::Debug for RealityClient {
 
 impl RealityClient {
     pub fn from_config(options: &OutboundReality) -> anyhow::Result<Arc<Self>> {
-        use base64::Engine as _;
-        let public_key = base64::engine::general_purpose::STANDARD
-            .decode(&options.public_key)
-            .or_else(|_| {
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&options.public_key)
-            })
-            .map_err(|_| anyhow::anyhow!("REALITY public_key 不是 base64"))?;
-        let public_key: [u8; 32] = public_key
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("REALITY public_key 必须是32字节"))?;
-        let short_bytes = decode_hex(&options.short_id)?;
-        let mut short_id = [0u8; 8];
-        short_id[..short_bytes.len()].copy_from_slice(&short_bytes);
-        let version = match &options.version {
-            None => DEFAULT_VERSION,
-            Some(version) => {
-                let parts: Vec<_> = version.split('.').collect();
-                if parts.len() != 3 {
-                    anyhow::bail!("REALITY version 必须是三段十进制");
-                }
-                let mut out = [0u8; 3];
-                for (index, part) in parts.iter().enumerate() {
-                    out[index] = part
-                        .parse::<u8>()
-                        .map_err(|_| anyhow::anyhow!("REALITY version 段越界"))?;
-                }
-                out
-            }
-        };
-        let server_name = ServerName::try_from(options.server_name.clone())
-            .map_err(|_| anyhow::anyhow!("REALITY server_name 无效"))?;
-        if matches!(server_name, ServerName::IpAddress(_)) {
-            anyhow::bail!("REALITY server_name 必须是 DNS 名");
-        }
-        let mldsa65_public_key = options
-            .mldsa65_verify
-            .as_deref()
-            .map(|value| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(value)
-                    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value))
-                    .map_err(|_| anyhow::anyhow!("REALITY mldsa65Verify 不是 base64"))
-            })
-            .transpose()?;
-        if mldsa65_public_key
-            .as_ref()
-            .is_some_and(|key| key.len() != 1952)
-        {
-            anyhow::bail!("REALITY mldsa65Verify 必须是1952字节 ML-DSA-65 公钥");
-        }
+        let parsed = options.parse_verified()?;
         Ok(Arc::new(Self {
-            server_name,
-            public_key,
-            short_id,
-            version,
-            mldsa65_public_key,
+            server_name: parsed.server_name,
+            public_key: parsed.public_key,
+            short_id: parsed.short_id,
+            version: parsed.version,
+            mldsa65_public_key: parsed.mldsa65_public_key,
         }))
     }
 
@@ -611,11 +561,4 @@ fn ensure_alpn(negotiated: Option<&[u8]>, expected: Option<&[u8]>) -> io::Result
         ));
     }
     Ok(())
-}
-
-fn decode_hex(value: &str) -> anyhow::Result<Vec<u8>> {
-    if !value.len().is_multiple_of(2) || value.len() > 16 {
-        anyhow::bail!("REALITY short_id 必须是偶数个十六进制字符");
-    }
-    dubhe_core::util::decode_hex(value).ok_or_else(|| anyhow::anyhow!("REALITY short_id 无效"))
 }

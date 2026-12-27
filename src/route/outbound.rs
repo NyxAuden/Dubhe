@@ -1,7 +1,6 @@
 //! 路由出站解析、代理快照、选路结果与 `urltest` 延迟探测组。
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, ensure};
 
 use crate::config::{Config, Outbound, OutboundKind};
+use crate::outbound::ProxyOutbound;
 use crate::session::Target;
 
 /// 直连出站的源地址绑定选项。
@@ -127,149 +127,6 @@ impl UrltestGroup {
         if index < self.members.len() {
             self.current.store(index, Ordering::Relaxed);
         }
-    }
-}
-
-/// 已准备好的 XHTTP `download_settings` 独立下行目标与安全层。
-#[derive(Clone)]
-#[cfg_attr(not(feature = "transport-http"), allow(dead_code))]
-pub(crate) struct XhttpDownloadPrepared {
-    pub endpoint: Target,
-    pub http_version: crate::config::OutboundHttpVersion,
-    pub path: String,
-    pub host: String,
-    pub headers: std::collections::BTreeMap<String, String>,
-    pub x_padding: Option<crate::config::XhttpPadding>,
-    pub tls: Option<Arc<crate::tls::ClientTls>>,
-    pub(crate) tls_connector: Option<tokio_rustls::TlsConnector>,
-    pub reality: Option<Arc<crate::tls::reality_client::RealityClient>>,
-    #[cfg(feature = "quic")]
-    pub quic: Option<Arc<crate::transport::v2ray_quic_client::ClientPrepared>>,
-}
-
-/// 已解析的上游代理出站。认证信息与协议专属状态由 `driver` 自持并脱敏。
-#[derive(Clone)]
-pub struct ProxyOutbound {
-    pub kind: OutboundKind,
-    pub endpoint: Target,
-    /// 已校验的传输参数；HTTP 包装与 UDP 底层承载分别接线。
-    pub transport: Option<crate::config::OutboundTransport>,
-    /// XHTTP `download_settings` 独立下行配置（可选）。
-    pub(crate) xhttp_download: Option<Arc<XhttpDownloadPrepared>>,
-    #[cfg(feature = "transport-kcp")]
-    pub(crate) kcp: Option<Arc<crate::transport::kcp_client::Client>>,
-    #[cfg(feature = "quic")]
-    pub(crate) quic: Option<Arc<crate::transport::v2ray_quic_client::ClientPrepared>>,
-    /// 到上游的 TLS；配置在启动时构建，连接只克隆 `Arc`。
-    pub tls: Option<Arc<crate::tls::ClientTls>>,
-    /// 预烘焙 ALPN 的上游 TLS 连接器；避免每次拨号克隆 `ClientConfig` 与根证书池。
-    pub(crate) tls_connector: Option<tokio_rustls::TlsConnector>,
-    /// REALITY 客户端；与 `tls` 互斥。
-    pub(crate) reality: Option<Arc<crate::tls::reality_client::RealityClient>>,
-    /// 链式出站的上一跳；先经它建立到本跳的连接。
-    pub via: Option<Arc<ProxyOutbound>>,
-    /// 协议专属出站驱动（自持凭据、连接池与客户端状态）。
-    pub(crate) driver: Arc<dyn crate::plugin::OutboundDriver>,
-}
-
-impl ProxyOutbound {
-    pub(crate) fn driver<T: 'static>(&self) -> Option<&T> {
-        self.driver.as_any().downcast_ref::<T>()
-    }
-}
-
-impl PartialEq for ProxyOutbound {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.endpoint == other.endpoint
-            && self.transport == other.transport
-            && match (&self.xhttp_download, &other.xhttp_download) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-            && {
-                #[cfg(feature = "transport-kcp")]
-                {
-                    match (&self.kcp, &other.kcp) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                        _ => false,
-                    }
-                }
-                #[cfg(not(feature = "transport-kcp"))]
-                {
-                    true
-                }
-            }
-            && {
-                #[cfg(feature = "quic")]
-                {
-                    match (&self.quic, &other.quic) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                        _ => false,
-                    }
-                }
-                #[cfg(not(feature = "quic"))]
-                {
-                    true
-                }
-            }
-            && match (&self.tls, &other.tls) {
-                (None, None) => true,
-                // 同一出站共享同一个 ClientTls；不同出站即使参数相同也不混用。
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-            && match (&self.reality, &other.reality) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-            && match (&self.via, &other.via) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-            && Arc::ptr_eq(&self.driver, &other.driver)
-    }
-}
-
-impl Eq for ProxyOutbound {}
-
-impl fmt::Debug for ProxyOutbound {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ProxyOutbound")
-            .field("kind", &self.kind)
-            .field("endpoint", &self.endpoint)
-            .field("xhttp_download", &self.xhttp_download.is_some())
-            .field("tls", &self.tls.is_some())
-            .field("reality", &self.reality.is_some())
-            .field("kcp", &{
-                #[cfg(feature = "transport-kcp")]
-                {
-                    self.kcp.is_some()
-                }
-                #[cfg(not(feature = "transport-kcp"))]
-                {
-                    false
-                }
-            })
-            .field("quic", &{
-                #[cfg(feature = "quic")]
-                {
-                    self.quic.is_some()
-                }
-                #[cfg(not(feature = "quic"))]
-                {
-                    false
-                }
-            })
-            .field("chained", &self.via.is_some())
-            .field("driver", &self.driver)
-            .finish()
     }
 }
 

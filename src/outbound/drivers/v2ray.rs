@@ -10,8 +10,8 @@ use crate::config::VlessFlow;
 use crate::protocol::vmess::{body as vmess_body, client as vmess_client};
 use crate::{
     forward::Upstream,
+    outbound::ProxyOutbound,
     plugin::{BoxFuture, OutboundDriver},
-    route::ProxyOutbound,
     session::Target,
 };
 
