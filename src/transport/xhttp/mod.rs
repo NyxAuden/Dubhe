@@ -403,6 +403,10 @@ async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         write_status(&mut conn.io, xhttp, "404 Not Found").await?;
         return Ok(None);
     }
+    if is_cors_preflight(&head.method, &head.headers) {
+        write_cors_preflight(&mut conn.io, xhttp).await?;
+        return Ok(None);
+    }
     if padding(xhttp, &query, &head.headers).is_err() {
         write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
         return Ok(None);
@@ -452,7 +456,7 @@ async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         result?;
         return Ok(None);
     }
-    if head.method != Method::POST {
+    if !is_uplink_method(&head.method, &head.headers) {
         write_status(&mut conn.io, xhttp, "405 Method Not Allowed").await?;
         return Ok(None);
     }
@@ -508,20 +512,58 @@ async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             write_status(&mut conn.io, xhttp, "409 Conflict").await?;
             return Ok(None);
         }
-        drive_upload(&lane, absolute, async {
-            write_stream_headers(&mut conn.io, xhttp).await?;
-            conn.stream_body(&head.body, &lane).await
-        })
-        .await?;
-        timeout_at(
-            Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms),
-            async {
-                conn.io.write_all(b"0\r\n\r\n").await?;
-                conn.io.flush().await
-            },
-        )
-        .await
-        .map_err(|_| auth_timeout())??;
+        if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
+            let (read, mut write) = tokio::io::split(conn.io);
+            let mut read_conn = Conn {
+                io: read,
+                buffer: conn.buffer,
+            };
+            drive_upload(&lane, absolute, async {
+                write_stream_headers(&mut write, xhttp).await?;
+                let keepalive = async {
+                    loop {
+                        let delay = random_stream_up_interval(secs_range)?;
+                        tokio::time::sleep(delay).await;
+                        let pad = random_padding_bytes(xhttp)?;
+                        let mut frame = format!("{:x}\r\n", pad.len()).into_bytes();
+                        frame.extend_from_slice(&pad);
+                        frame.extend_from_slice(b"\r\n");
+                        write.write_all(&frame).await?;
+                        write.flush().await?;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    result = keepalive => result,
+                    result = read_conn.stream_body(&head.body, &lane) => result,
+                }
+            })
+            .await?;
+            timeout_at(
+                Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms),
+                async {
+                    write.write_all(b"0\r\n\r\n").await?;
+                    write.flush().await
+                },
+            )
+            .await
+            .map_err(|_| auth_timeout())??;
+        } else {
+            drive_upload(&lane, absolute, async {
+                write_stream_headers(&mut conn.io, xhttp).await?;
+                conn.stream_body(&head.body, &lane).await
+            })
+            .await?;
+            timeout_at(
+                Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms),
+                async {
+                    conn.io.write_all(b"0\r\n\r\n").await?;
+                    conn.io.flush().await
+                },
+            )
+            .await
+            .map_err(|_| auth_timeout())??;
+        }
         return Ok(None);
     }
     // packet-up：有界读取后按 seq 入队。
@@ -653,6 +695,11 @@ async fn handle_h2(
             .authority()
             .map(|authority| authority.as_str()),
     )?;
+    if is_cors_preflight(request.method(), request.headers()) {
+        let head = cors_preflight_head(xhttp)?;
+        let _ = respond.send_response(head, true);
+        return Ok(());
+    }
     padding(xhttp, &query, request.headers())?;
     if !mode_allows(xhttp, request.method(), session.is_some(), seq.is_some()) {
         reject_h2(&mut respond, xhttp, StatusCode::BAD_REQUEST).await;
@@ -684,7 +731,7 @@ async fn handle_h2(
             Some(auth),
         )
         .await
-    } else if *request.method() == Method::POST {
+    } else if is_uplink_method(request.method(), request.headers()) {
         if session.is_none() {
             let send = stream_h2_response(&mut respond, xhttp)?;
             return dispatch_h2(
@@ -726,24 +773,51 @@ async fn handle_h2(
                 }
             };
             let mut body = request.into_body();
-            drive_upload(&lane, absolute, async {
-                let upload = async {
-                    while let Some(chunk) = body.data().await {
-                        let chunk = chunk.map_err(io::Error::other)?;
-                        lane.push_with_budget(&chunk).await?;
-                        body.flow_control()
-                            .release_capacity(chunk.len())
-                            .map_err(io::Error::other)?;
-                    }
-                    Ok(())
-                };
-                tokio::select! {
-                    biased;
-                    _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => Err(closed()),
-                    result = upload => result,
+            let upload = async {
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.map_err(io::Error::other)?;
+                    lane.push_with_budget(&chunk).await?;
+                    body.flow_control()
+                        .release_capacity(chunk.len())
+                        .map_err(io::Error::other)?;
                 }
-            })
-            .await?;
+                Ok(())
+            };
+            if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
+                drive_upload(&lane, absolute, async {
+                    let keepalive = async {
+                        loop {
+                            let delay = random_stream_up_interval(secs_range)?;
+                            let sleep = tokio::time::sleep(delay);
+                            tokio::pin!(sleep);
+                            tokio::select! {
+                                biased;
+                                _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                                    return Err(closed());
+                                }
+                                () = &mut sleep => {}
+                            }
+                            let pad = random_padding_bytes(xhttp)?;
+                            send_h2_all(&mut send, &pad).await?;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        result = keepalive => result,
+                        result = upload => result,
+                    }
+                })
+                .await?;
+            } else {
+                drive_upload(&lane, absolute, async {
+                    tokio::select! {
+                        biased;
+                        _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => Err(closed()),
+                        result = upload => result,
+                    }
+                })
+                .await?;
+            }
             send.send_data(Bytes::new(), true)
                 .map_err(io::Error::other)?;
             return Ok(());
@@ -797,6 +871,24 @@ fn stream_h2_response(
     respond
         .send_response(response_head(xhttp)?, false)
         .map_err(io::Error::other)
+}
+
+async fn send_h2_all(send: &mut h2::SendStream<Bytes>, data: &[u8]) -> io::Result<()> {
+    let mut remaining = Bytes::copy_from_slice(data);
+    while !remaining.is_empty() {
+        send.reserve_capacity(remaining.len());
+        let granted = std::future::poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .ok_or_else(closed)?
+            .map_err(io::Error::other)?;
+        if granted == 0 {
+            return Err(closed());
+        }
+        let take = granted.min(remaining.len());
+        send.send_data(remaining.split_to(take), false)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// 下行成功响应头；HTTP/1.1、HTTP/2 与 HTTP/3 共用。

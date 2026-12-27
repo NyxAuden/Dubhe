@@ -230,6 +230,16 @@ pub(super) async fn handle_h3(
             .authority()
             .map(|authority| authority.as_str()),
     )?;
+    if is_cors_preflight(request.method(), request.headers()) {
+        if let Ok(head) = cors_preflight_head(xhttp) {
+            let _ = timeout_at(absolute, async {
+                stream.send_response(head).await?;
+                stream.finish().await
+            })
+            .await;
+        }
+        return Ok(());
+    }
     padding(xhttp, &query, request.headers())?;
     if !mode_allows(xhttp, request.method(), session.is_some(), seq.is_some()) {
         reject_h3(&mut stream, xhttp, StatusCode::BAD_REQUEST, absolute).await;
@@ -283,7 +293,7 @@ pub(super) async fn handle_h3(
         .await
         .map_err(|_| auth_timeout())?
         .map_err(io::Error::other)?
-    } else if *request.method() == Method::POST {
+    } else if is_uplink_method(request.method(), request.headers()) {
         if session.is_none() {
             timeout_at(absolute, stream.send_response(response_head(xhttp)?))
                 .await
@@ -321,10 +331,16 @@ pub(super) async fn handle_h3(
                 reject_h3(&mut stream, xhttp, StatusCode::CONFLICT, absolute).await;
                 return Ok(());
             }
-            let cancelled = h3_cancelled(stream.quic_stream().stopped());
-            drive_upload(&lane, absolute, async {
+            if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
+                let response = status_head(xhttp, StatusCode::OK)?;
+                timeout_at(absolute, stream.send_response(response))
+                    .await
+                    .map_err(|_| auth_timeout())?
+                    .map_err(h3_error)?;
+                let (mut send, mut recv) = stream.split();
+                let cancelled = h3_cancelled(send.quic_stream().stopped());
                 let upload = async {
-                    while let Some(mut chunk) = stream.recv_data().await.map_err(h3_error)? {
+                    while let Some(mut chunk) = recv.recv_data().await.map_err(h3_error)? {
                         while chunk.has_remaining() {
                             let bytes = chunk.chunk();
                             let take = bytes.len().min(STREAM_CHUNK);
@@ -334,17 +350,53 @@ pub(super) async fn handle_h3(
                     }
                     Ok(())
                 };
-                tokio::select! {
-                    biased;
-                    _ = cancelled => Err(closed()),
-                    result = upload => result,
-                }
-            })
-            .await?;
-            let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
-            timeout_at(deadline, finish_h3(&mut stream, xhttp))
-                .await
-                .map_err(|_| auth_timeout())?;
+                let keepalive = async {
+                    loop {
+                        let delay = random_stream_up_interval(secs_range)?;
+                        tokio::time::sleep(delay).await;
+                        let pad = random_padding_bytes(xhttp)?;
+                        send.send_data(Bytes::from(pad)).await.map_err(h3_error)?;
+                    }
+                };
+                drive_upload(&lane, absolute, async {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => Err(closed()),
+                        result = keepalive => result,
+                        result = upload => result,
+                    }
+                })
+                .await?;
+                let deadline =
+                    Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
+                let _ = timeout_at(deadline, send.finish()).await;
+            } else {
+                let cancelled = h3_cancelled(stream.quic_stream().stopped());
+                drive_upload(&lane, absolute, async {
+                    let upload = async {
+                        while let Some(mut chunk) = stream.recv_data().await.map_err(h3_error)? {
+                            while chunk.has_remaining() {
+                                let bytes = chunk.chunk();
+                                let take = bytes.len().min(STREAM_CHUNK);
+                                lane.push_with_budget(&bytes[..take]).await?;
+                                chunk.advance(take);
+                            }
+                        }
+                        Ok(())
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => Err(closed()),
+                        result = upload => result,
+                    }
+                })
+                .await?;
+                let deadline =
+                    Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
+                timeout_at(deadline, finish_h3(&mut stream, xhttp))
+                    .await
+                    .map_err(|_| auth_timeout())?;
+            }
             return Ok(());
         }
         let Some(seq) = seq else {

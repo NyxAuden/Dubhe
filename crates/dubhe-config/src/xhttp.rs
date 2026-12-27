@@ -40,6 +40,10 @@ pub struct Xhttp {
     pub session_ttl_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_padding: Option<Padding>,
+    /// `stream-up` 服务端向 POST 响应体写入 `'X'` 保活填充的间隔秒数范围。
+    /// `0`/`"0-0"` 表示显式禁用并归一化为 `None`；正范围需满足 `1<=from<=to<=3600`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sc_stream_up_server_secs: Option<Range>,
     /// 混淆 padding 模式：请求/响应按 `x_padding_placement` 放置。
     #[serde(default)]
     pub x_padding_obfs_mode: bool,
@@ -83,6 +87,38 @@ pub struct Xhttp {
 pub struct Padding {
     pub from: usize,
     pub to: usize,
+}
+
+/// 秒数范围（如 `sc_stream_up_server_secs`）；JSON 支持整数或 `"from-to"` 字符串。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub from: u32,
+    pub to: u32,
+}
+
+impl Serialize for Range {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&format!("{}-{}", self.from, self.to))
+    }
+}
+
+impl<'de> Deserialize<'de> for Range {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = XrayIntRange::deserialize(deserializer)?;
+        if raw.from < 0 || raw.to < 0 {
+            return Err(de::Error::custom("范围端点不能为负数"));
+        }
+        Ok(Self {
+            from: raw.from as u32,
+            to: raw.to as u32,
+        })
+    }
 }
 
 const fn default_post_bytes() -> u32 {
@@ -215,6 +251,8 @@ struct XhttpRaw {
     #[serde(default)]
     x_padding: Option<Padding>,
     #[serde(default)]
+    sc_stream_up_server_secs: Option<XrayIntRange>,
+    #[serde(default)]
     x_padding_obfs_mode: Option<bool>,
     #[serde(default)]
     x_padding_key: Option<String>,
@@ -263,6 +301,7 @@ impl XhttpRaw {
             sc_max_each_post_bytes: self.sc_max_each_post_bytes.is_some(),
             sc_max_buffered_posts: self.sc_max_buffered_posts.is_some(),
             x_padding: self.x_padding.is_some(),
+            sc_stream_up_server_secs: self.sc_stream_up_server_secs.is_some(),
             x_padding_obfs_mode: self.x_padding_obfs_mode.is_some(),
             x_padding_key: self.x_padding_key.is_some(),
             x_padding_header: self.x_padding_header.is_some(),
@@ -290,6 +329,11 @@ impl XhttpRaw {
                 .unwrap_or_else(default_buffered_posts),
             session_ttl_ms: self.session_ttl_ms.unwrap_or_else(default_session_ttl),
             x_padding: self.x_padding,
+            sc_stream_up_server_secs: self
+                .sc_stream_up_server_secs
+                .map(stream_up_secs_from_xray)
+                .transpose()?
+                .flatten(),
             x_padding_obfs_mode: self.x_padding_obfs_mode.unwrap_or(false),
             x_padding_key: self.x_padding_key.unwrap_or_else(default_padding_key),
             x_padding_header: self.x_padding_header.unwrap_or_else(default_padding_header),
@@ -325,6 +369,7 @@ struct TopLevelPresence {
     sc_max_each_post_bytes: bool,
     sc_max_buffered_posts: bool,
     x_padding: bool,
+    sc_stream_up_server_secs: bool,
     x_padding_obfs_mode: bool,
     x_padding_key: bool,
     x_padding_header: bool,
@@ -339,7 +384,7 @@ struct TopLevelPresence {
     server_max_header_bytes: bool,
 }
 
-/// Xray v26.10.31 `SplitHTTPConfig.extra` 的严格子集。
+/// Xray v26.12.22 `SplitHTTPConfig.extra` 的严格子集。
 ///
 /// 可映射字段沿用上游 JSON 名称与值形状；其余已知字段显式声明后拒绝，
 /// 未知字段由 `deny_unknown_fields` 拒绝。这里不使用 `flatten`，避免破坏
@@ -380,7 +425,7 @@ struct XhttpExtra {
     #[serde(rename = "uplinkDataKey")]
     uplink_data_key: Option<String>,
     #[serde(rename = "scStreamUpServerSecs")]
-    sc_stream_up_server_secs: Option<serde_json::Value>,
+    sc_stream_up_server_secs: Option<XrayIntRange>,
     #[serde(rename = "serverMaxHeaderBytes")]
     server_max_header_bytes: Option<i64>,
 
@@ -421,6 +466,12 @@ impl XhttpExtra {
         if self.x_padding_bytes.is_some() && top_level.x_padding {
             return Err(
                 "xhttp.extra.xPaddingBytes 与顶层 xhttp.x_padding 语义冲突，拒绝静默覆盖".into(),
+            );
+        }
+        if self.sc_stream_up_server_secs.is_some() && top_level.sc_stream_up_server_secs {
+            return Err(
+                "xhttp.extra.scStreamUpServerSecs 与顶层 xhttp.sc_stream_up_server_secs 语义冲突，拒绝静默覆盖"
+                    .into(),
             );
         }
         if self.sc_max_each_post_bytes.is_some() && top_level.sc_max_each_post_bytes {
@@ -497,6 +548,9 @@ impl XhttpExtra {
         if let Some(range) = self.x_padding_bytes {
             xhttp.x_padding = Some(padding_from_xray(range)?);
         }
+        if let Some(range) = self.sc_stream_up_server_secs {
+            xhttp.sc_stream_up_server_secs = stream_up_secs_from_xray(range)?;
+        }
         if let Some(range) = self.sc_max_each_post_bytes {
             xhttp.sc_max_each_post_bytes = post_bytes_from_xray(range)?;
         }
@@ -548,7 +602,7 @@ impl XhttpExtra {
     fn reject_unsupported(&self) -> std::result::Result<(), String> {
         if self.download_settings.is_some() {
             return Err(
-                "xhttp.extra.downloadSettings 不受支持：这是客户端独立下行连接配置（含独立目标/TLS/路径），本内核出站 XHTTP 参数不接受该对象，入站也无下行连接可配置"
+                "xhttp.extra.downloadSettings 不受支持：这是客户端独立下行连接配置（含独立目标/TLS/路径），入站不支持下行分离配置，出站请使用 transport.download_settings"
                     .into(),
             );
         }
@@ -600,12 +654,6 @@ impl XhttpExtra {
         if self.sc_min_posts_interval_ms.is_some() {
             return Err(
                 "xhttp.extra.scMinPostsIntervalMs 不受支持：这是客户端 POST 发送间隔，服务端无对应行为"
-                    .into(),
-            );
-        }
-        if self.sc_stream_up_server_secs.is_some() {
-            return Err(
-                "xhttp.extra.scStreamUpServerSecs 不受支持：需要 stream-up 服务端定时向 POST 响应体写入保活填充，本内核当前未实现该定时器"
                     .into(),
             );
         }
@@ -742,6 +790,26 @@ fn padding_from_xray(range: XrayIntRange) -> std::result::Result<Padding, String
     })
 }
 
+fn stream_up_secs_from_xray(range: XrayIntRange) -> std::result::Result<Option<Range>, String> {
+    if range.is_zero() {
+        // 0 或 "0-0" 表示显式禁用 stream-up 服务端保活填充。
+        return Ok(None);
+    }
+    if range.from < 0 || range.to < 0 {
+        return Err("scStreamUpServerSecs 不能为负数（0 表示禁用）".into());
+    }
+    if range.from == 0 {
+        return Err("scStreamUpServerSecs 非零范围的 from 必须大于等于 1（0 表示禁用）".into());
+    }
+    if range.to > 3_600 {
+        return Err("scStreamUpServerSecs 不能超过 3600 秒".into());
+    }
+    Ok(Some(Range {
+        from: range.from as u32,
+        to: range.to as u32,
+    }))
+}
+
 fn post_bytes_from_xray(range: XrayIntRange) -> std::result::Result<u32, String> {
     if range.is_zero() {
         // Xray GetNormalizedScMaxEachPostBytes 对零值返回 1,000,000。
@@ -836,6 +904,12 @@ pub(super) fn validate(xhttp: &Xhttp, inbound_index: usize) -> Result<()> {
         ensure!(
             padding.from <= padding.to && padding.to <= 16_384,
             "inbounds[{inbound_index}].xhttp.x_padding 必须满足 from<=to<=16384"
+        );
+    }
+    if let Some(secs) = xhttp.sc_stream_up_server_secs {
+        ensure!(
+            secs.from >= 1 && secs.from <= secs.to && secs.to <= 3_600,
+            "inbounds[{inbound_index}].xhttp.sc_stream_up_server_secs 必须满足 1<=from<=to<=3600"
         );
     }
     ensure!(
@@ -1134,7 +1208,6 @@ mod tests {
         let x = value(r#"{"path":"/x","extra":{"xPaddingMethod":"unknown"}}"#);
         assert!(x.validate(0).is_err());
         assert!(error(r#"{"path":"/x","extra":{"serverMaxHeaderBytes":-1}}"#).contains("负数"));
-        assert!(error(r#"{"path":"/x","extra":{"scStreamUpServerSecs":5}}"#).contains("不受支持"));
         let x = value(r#"{"path":"/x","x_padding_method":"tokenish"}"#);
         assert!(x.validate(0).is_err());
         // 顶层也会被统一 validate 拒绝。
@@ -1189,5 +1262,57 @@ mod tests {
         assert_eq!(value(r#"{"path":"/x","extra":{}}"#).path, "/x");
         let x = value(r#"{"path":"/x","extra":{"xPaddingBytes":null}}"#);
         assert!(x.x_padding.is_none());
+    }
+
+    #[test]
+    fn sc_stream_up_server_secs_parsing_validation_and_conflicts() {
+        // 缺省为 None；0 / "0-0" 显式禁用并归一化为 None。
+        assert_eq!(value(r#"{"path":"/x"}"#).sc_stream_up_server_secs, None);
+        assert_eq!(
+            value(r#"{"path":"/x","sc_stream_up_server_secs":0}"#).sc_stream_up_server_secs,
+            None
+        );
+        assert_eq!(
+            value(r#"{"path":"/x","extra":{"scStreamUpServerSecs":"0-0"}}"#)
+                .sc_stream_up_server_secs,
+            None
+        );
+
+        // 合法整数与范围（顶层与 extra 均支持，from > to 按上游交换）。
+        let top_single = value(r#"{"path":"/x","sc_stream_up_server_secs":5}"#);
+        assert_eq!(
+            top_single.sc_stream_up_server_secs,
+            Some(Range { from: 5, to: 5 })
+        );
+        top_single.validate(0).unwrap();
+
+        let extra_range = value(r#"{"path":"/x","extra":{"scStreamUpServerSecs":"20-10"}}"#);
+        assert_eq!(
+            extra_range.sc_stream_up_server_secs,
+            Some(Range { from: 10, to: 20 })
+        );
+        extra_range.validate(0).unwrap();
+
+        // 序列化往返保持一致。
+        let serialized = serde_json::to_string(&extra_range).unwrap();
+        let reparsed: Xhttp = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            reparsed.sc_stream_up_server_secs,
+            Some(Range { from: 10, to: 20 })
+        );
+
+        // 非法值：负数、from==0 且 to>0、超过 3600 秒。
+        assert!(error(r#"{"path":"/x","sc_stream_up_server_secs":-1}"#).contains("负数"));
+        assert!(error(r#"{"path":"/x","extra":{"scStreamUpServerSecs":"0-10"}}"#).contains("from"));
+        assert!(
+            error(r#"{"path":"/x","extra":{"scStreamUpServerSecs":"1-3601"}}"#).contains("3600")
+        );
+
+        // 顶层与 extra 同时指定（包括顶层显式 0）拒绝冲突。
+        let conflict = error(
+            r#"{"path":"/x","sc_stream_up_server_secs":0,"extra":{"scStreamUpServerSecs":5}}"#,
+        );
+        assert!(conflict.contains("scStreamUpServerSecs"), "{conflict}");
+        assert!(conflict.contains("冲突"), "{conflict}");
     }
 }

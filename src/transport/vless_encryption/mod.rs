@@ -1,6 +1,6 @@
 //! VLESS Encryption（Xray `mlkem768x25519plus`）服务端记录层。
 //!
-//! 线格式与 Xray-core v26.10.31 `proxy/vless/encryption` 对齐：
+//! 线格式与 Xray-core v26.12.22 `proxy/vless/encryption` 对齐：
 //!
 //! 1. 客户端发送 `iv(16) || relays`，其中每个认证密钥贡献 32（X25519）或 1088（ML-KEM-768）
 //!    字节，非最后一个密钥后还跟随 32 字节的下一公钥 BLAKE3 摘要。

@@ -10,7 +10,7 @@
 - `xhttp.mode`：`auto`（默认，接受任一合法请求形状）、`stream-one`、`stream-up`、`packet-up`。
 - `xhttp.no_sse_header: true` 时下行不发送 `text/event-stream` 提示头，只保留原始字节。
 - `xhttp.headers`：可选静态下行头，最多 16 项；名称≤64 字节 ASCII 且不得为 `content-length`/`transfer-encoding`/`connection`/`host`，值≤1024 字节且不含 CR/LF。
-- 新增顶层字段：`x_padding_obfs_mode`、`x_padding_key`、`x_padding_header`、`x_padding_placement`、`x_padding_method`、`session_id_placement`、`session_id_key`、`seq_placement`、`seq_key`、`uplink_data_placement`、`uplink_data_key`、`server_max_header_bytes`；语义与下表 `extra` 映射一致，顶层与 `extra` 同义字段同时出现会拒绝加载。
+- 新增顶层字段：`x_padding_obfs_mode`、`x_padding_key`、`x_padding_header`、`x_padding_placement`、`x_padding_method`、`session_id_placement`、`session_id_key`、`seq_placement`、`seq_key`、`uplink_data_placement`、`uplink_data_key`、`sc_stream_up_server_secs`、`server_max_header_bytes`；语义与下表 `extra` 映射一致，顶层与 `extra` 同义字段同时出现会拒绝加载。
 - VLESS XHTTP 不接受 `flow`（Vision 不组合；REALITY 可以组合，见 REALITY 说明）；命令 3/`v1.mux.cool` 进入完整 Mux，TCP 会话始终允许，`xudp`（默认开启）控制 Mux 内的 UDP 会话，见 [Mux 说明](mux.md)。命令 3 在认证成功后先发送唯一成功响应，再进入 Mux。
 - VMess XHTTP 必须提供真实 TLS 证书/私钥，或配置 `reality`（`xhttp.h3` 除外）；明文入口不提供（VMess 只信真实 TLS/REALITY）。
 - VLESS/Trojan XHTTP 可选 TLS；无证书时必须显式 `"allow_insecure_transport": true`，只接受 HTTP/2 prior-knowledge 或明文 HTTP/1.1。
@@ -20,7 +20,7 @@
 
 ## Xray `extra` 兼容（配置子集）
 
-入站 `xhttp` 可额外出现 Xray 风格的 `extra` 对象。仅以下字段被映射到现有服务端线格式/行为；范围类字段的值形状按 Xray v26.10.31 的 `Int32Range`（整数或 `"from-to"` 字符串）：
+入站 `xhttp` 可额外出现 Xray 风格的 `extra` 对象。仅以下字段被映射到现有服务端线格式/行为；范围类字段的值形状按 Xray v26.12.22 的 `Int32Range`（整数或 `"from-to"` 字符串）：
 
 | `extra` 字段 | 映射到 | 语义 |
 |---|---|---|
@@ -39,12 +39,13 @@
 | `seqKey` | `seq_key` | 非 `path` 放置时的键名；缺省 `x_seq`（query/cookie）或 `X-Seq`（header） |
 | `uplinkDataPlacement` | `uplink_data_placement` | `body`（默认）、`header`、`cookie`、`auto`；packet-up 上行数据来源 |
 | `uplinkDataKey` | `uplink_data_key` | 头块前缀/Cookie 前缀；缺省 `X-Data`（header/auto）或 `x_data`（cookie） |
+| `scStreamUpServerSecs` | `sc_stream_up_server_secs` | 整数或 `"from-to"` 范围；`0`/`"0-0"` 显式禁用并归一化为 `None`；正范围要求 `1<=from<=to<=3600`（`from>to` 时交换）；启用后在 `stream-up` 上行响应流中按随机间隔写入全 `'X'` 保活填充块 |
 | `serverMaxHeaderBytes` | `server_max_header_bytes` | HTTP/1.1 与 HTTP/2 请求头上限；`0`/缺省为上游默认 8192，允许 `128..=16MiB`；HTTP/3 与上游一致不受该项控制 |
 
 加载规则：
 
 - **冲突拒绝**：同一语义同时出现在顶层与 `extra`（顶层显式出现即算，即使值等于默认值）时，配置加载失败并说明冲突字段，不做静默覆盖。Xray 在存在 `extra` 时会丢弃顶层除 `host`/`path`/`mode` 外的字段；本内核有意更严格，未在 `extra` 中出现的顶层字段继续生效。
-- **显式拒绝客户端专用/无法等价承接的入站字段**：入站 `extra.downloadSettings`（属于客户端独立下行配置；**出站侧已在 `transport.download_settings` 完整实现并由 `dubhe convert` 自动转换**，支持跨端点/TLS/REALITY/HTTP 版本分离上行 POST 与下行 GET）、`host`/`path`/`mode`/`headers`（重复表达或客户端请求头语义）、`uplinkHTTPMethod`（客户端上行方法；服务端仍只接受 POST/GET 形状）、`sessionIDTable`/`sessionIDLength`（仅客户端生成会话 ID）、`uplinkChunkSize`（仅客户端切块，服务端解码不依赖）、`noGRPCHeader`（客户端 Content-Type 形状）、`scMinPostsIntervalMs`（客户端发送间隔）、`scStreamUpServerSecs`（需要 stream-up 服务端定时向 POST 响应体写保活填充，当前未实现）、`xmux`（客户端连接复用配额）、`h2Params`（无法与 tokio h2/h3 的 SETTINGS、流控和超时逐项等价映射）以及嵌套 `extra`。
+- **显式拒绝客户端专用/无法等价承接的入站字段**：入站 `extra.downloadSettings`（属于客户端独立下行配置；**出站侧已在 `transport.download_settings` 完整实现并由 `dubhe convert` 自动转换**，支持跨端点/TLS/REALITY/HTTP 版本分离上行 POST 与下行 GET）、`host`/`path`/`mode`/`headers`（重复表达或客户端请求头语义）、`uplinkHTTPMethod`（客户端上行方法；服务端按请求形状接收 `POST` 及非 CORS 预检的 `OPTIONS`）、`sessionIDTable`/`sessionIDLength`（仅客户端生成会话 ID）、`uplinkChunkSize`（仅客户端切块，服务端解码不依赖）、`noGRPCHeader`（客户端 Content-Type 形状）、`scMinPostsIntervalMs`（客户端发送间隔）、`xmux`（客户端连接复用配额）、`h2Params`（无法与 tokio h2/h3 的 SETTINGS、流控和超时逐项等价映射）以及嵌套 `extra`。
 - `xPaddingMethod: "tokenish"` 在加载时拒绝：其校验/生成依赖逐字节 HPACK Huffman 长度表，本仓库当前未引入；配置可解析不等于支持。
 - 未知键仍由 `deny_unknown_fields` 拒绝；映射后的数值继续受本页资源上限约束（padding `to<=16384`、单 POST `64..16MiB`、缓冲 `1..1024`）。
 - `extra` 在加载时规范化合并到顶层字段，序列化回写不保留 `extra`。上述服务端可承接字段是真实生效于入站解析/响应，不做“只解析不执行”的占位支持。
@@ -59,6 +60,7 @@
 | `auto` | 接受以上任一形状 | 按实际形状选择 |
 
 - 路径与 Host 精确匹配（Host 配置为缺省时通配）；不匹配返回 404。
+- 上行方法支持 `POST` 以及不携带非空 `Access-Control-Request-Method` 头的 `OPTIONS`（对齐 Xray `#7290`）；携带非空 `Access-Control-Request-Method` 的 `OPTIONS` 在通过路径/Host/Padding 校验后作为 CORS 预检直接返回 `200 OK` 与 `access-control-allow-origin: *`、`access-control-allow-methods: GET, POST, OPTIONS`、`access-control-allow-headers: *` 及 padding 响应头。
 - 会话/序号的默认放置都是 `path`：stream-one 使用 `path/`，stream-up 使用 `path/session`，packet-up 使用 `path/session/seq`。配置 `sessionIDPlacement`/`seqPlacement` 后改为从 query/header/Cookie 的对应键读取；两者都不是 `path` 时不接受额外路径段。默认 `path` 放置保留历史宽松回退：查询参数、`x-session` 头或 Cookie `x_session` 也可提供会话。
 - 每个会话标识要求 1..=128 字节 ASCII 可见字符，排除 `/`、`?`、`#`、`&`、`=`、`;`、`,`。
 - 与 Xray 一致，GET 下行可以先于 POST 到达，此时建立待上行会话。
@@ -88,7 +90,7 @@
 - 任意 CDN 语义推导（例如依据 `X-Forwarded-*` 放宽认证或 TLS 事实）。
 - VLESS Vision 与 XHTTP 组合；REALITY 与 XHTTP h1/h2 是上游支持的组合，本仓库已接入（h3 除外）。
 - 跨承载的会话续接、跨进程会话共享。
-- `xPaddingMethod: "tokenish"`；`scStreamUpServerSecs` 的 stream-up 定时响应体保活填充；入站 `extra.downloadSettings`（出站已通过 `transport.download_settings` 支持独立下行连接，但禁止与 `via` 链式出站组合）；`xmux` 客户端连接复用；`h2Params` 的 HTTP/2 参数覆盖；`sessionIDTable`/`sessionIDLength`/`uplinkChunkSize`/`noGRPCHeader`/`scMinPostsIntervalMs` 等客户端生成/节奏参数；`uplinkHTTPMethod` 尚不支持任意方法（服务端只接受 POST/GET）。
+- `xPaddingMethod: "tokenish"`；入站 `extra.downloadSettings`（出站已通过 `transport.download_settings` 支持独立下行连接，但禁止与 `via` 链式出站组合）；`xmux` 客户端连接复用；`h2Params` 的 HTTP/2 参数覆盖；`sessionIDTable`/`sessionIDLength`/`uplinkChunkSize`/`noGRPCHeader`/`scMinPostsIntervalMs` 等客户端生成/节奏参数；`uplinkHTTPMethod` 尚不支持任意方法（服务端仅接受 `POST`、非预检 `OPTIONS` 与 `GET`）。
 - 已执行 Xray v26.10.31 的有限官方组合；新承接的 `extra` 字段仅做本地解析与本地入站运行验证，未与官方 Xray 对应配置做端到端互通；sing-box、完整 XHTTP 设置/CDN 会话放置、三平台、MSRV 与 release 未验收，不得把本地回环或 HTTP 200 当作完整兼容。
 
 ## HTTP/3（QUIC）承载

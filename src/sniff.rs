@@ -204,6 +204,10 @@ fn server_name(data: &[u8]) -> Sniffed {
         let kind = data[offset];
         let name_len = u16::from_be_bytes([data[offset + 1], data[offset + 2]]) as usize;
         offset += 3;
+        // RFC 6066 §3：host_name 长度必须为正（对齐 Xray #7292）。
+        if kind == 0 && name_len == 0 {
+            return Sniffed::Invalid;
+        }
         let Some(name) = data.get(offset..offset + name_len) else {
             return Sniffed::Invalid;
         };
@@ -1160,5 +1164,95 @@ mod tests {
         assert_eq!(http_host(b"GET / HTTP/1.1\r\n\r\n"), Sniffed::Invalid);
         assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost: a"), Sniffed::NeedMore);
         assert_eq!(http_host(&[b'x'; MAX_SNIFF]), Sniffed::Invalid);
+    }
+
+    #[test]
+    fn http_host_ignores_host_header_in_body() {
+        // 请求头无 Host，正文含伪造 Host 时不得误嗅探（对齐 Xray #7609）。
+        let no_header_host = b"POST / HTTP/1.1\r\nContent-Length: 20\r\n\r\nHost: evil.example\r\n";
+        assert_eq!(http_host(no_header_host), Sniffed::Invalid);
+
+        // 请求头有 Host，正文也有 Host 时只返回请求头中的 Host。
+        let with_header_host =
+            b"POST / HTTP/1.1\r\nHost: real.example\r\nContent-Length: 20\r\n\r\nHost: evil.example\r\n";
+        assert_eq!(
+            http_host(with_header_host),
+            Sniffed::Domain("real.example".into())
+        );
+
+        // 非 CRLF 边界的裸 \nHost: 也不应被当作独立请求头提取。
+        let bare_lf = b"GET / HTTP/1.1\r\nX-A: 1\nHost: lf.example\r\n\r\n";
+        assert_eq!(http_host(bare_lf), Sniffed::Invalid);
+    }
+
+    #[test]
+    fn quic_crypto_frame_with_offset_gap_returns_none() {
+        let record = client_hello("gapped.example");
+        let handshake = &record[5..];
+
+        // 首帧偏移非 0（起始空洞）必须返回 None。
+        let mut leading_gap = vec![0x06];
+        put_varint(&mut leading_gap, 1);
+        put_varint(&mut leading_gap, handshake.len());
+        leading_gap.extend_from_slice(handshake);
+        let packet = quic_initial_with_payload(&leading_gap);
+        assert_eq!(quic_server_name(&packet), None);
+
+        // 两帧之间存在空洞必须返回 None。
+        let mut middle_gap = vec![0x06];
+        put_varint(&mut middle_gap, 0);
+        put_varint(&mut middle_gap, 6);
+        middle_gap.extend_from_slice(&handshake[..6]);
+        middle_gap.push(0x06);
+        put_varint(&mut middle_gap, 10);
+        put_varint(&mut middle_gap, handshake.len() - 10);
+        middle_gap.extend_from_slice(&handshake[10..]);
+        let packet = quic_initial_with_payload(&middle_gap);
+        assert_eq!(quic_server_name(&packet), None);
+    }
+
+    #[test]
+    fn tls_sni_empty_hostname_is_invalid() {
+        // 构造先空 host_name(name_len=0)、后合法 host_name 的 SNI 扩展，
+        // 必须立即返回 Invalid（RFC 6066 §3，对齐 Xray #7292）。
+        let valid = b"after.example";
+        let mut entries = Vec::new();
+        entries.push(0x00); // host_name
+        entries.extend_from_slice(&0u16.to_be_bytes()); // name_len = 0
+        entries.push(0x00); // host_name
+        entries.extend_from_slice(&(valid.len() as u16).to_be_bytes());
+        entries.extend_from_slice(valid);
+
+        let mut sni_data = Vec::new();
+        sni_data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(&entries);
+
+        let mut extension = Vec::new();
+        extension.extend_from_slice(&[0x00, 0x00]); // server_name
+        extension.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        extension.extend_from_slice(&sni_data);
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&[0x03, 0x03]);
+        hello.extend_from_slice(&[0x22; 32]);
+        hello.push(0); // session id
+        hello.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        hello.extend_from_slice(&[0x01, 0x00]); // compression
+        hello.extend_from_slice(&(extension.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&extension);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01);
+        let length = hello.len() as u32;
+        handshake.extend_from_slice(&length.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&hello);
+
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+
+        assert_eq!(tls_server_name(&record), Sniffed::Invalid);
     }
 }

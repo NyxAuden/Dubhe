@@ -220,3 +220,357 @@ fn padding_accepts_empty_and_rejects_oversize() {
     let large = URL_SAFE_NO_PAD.encode([0u8; 2_000]);
     assert!(padding(&config, &format!("x_padding={large}"), &HeaderMap::new()).is_err());
 }
+
+fn test_xhttp_config(transport_extra: &str) -> crate::config::Config {
+    let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let base = include_str!("../../../examples/vless-xhttp.json")
+        .replace("REPLACE_WITH_A_RANDOM_VLESS_XHTTP_UUID_BEFORE_USE", id);
+    let mut value: serde_json::Value = serde_json::from_str(&base).unwrap();
+    value["inbounds"][0]["transport"] = serde_json::from_str(transport_extra).unwrap();
+    value["dns"] = serde_json::json!({"servers": ["127.0.0.1:53"]});
+    crate::config::Config::from_json(&value.to_string()).unwrap()
+}
+
+fn test_auth() -> AuthSlot {
+    let slots = Arc::new(Semaphore::new(4));
+    AuthSlot::new(crate::admission::HandshakePermits::new(
+        slots.try_acquire_owned().unwrap(),
+        None,
+    ))
+}
+
+#[tokio::test]
+async fn cors_preflight_options_returns_cors_headers_on_h1_and_h2() {
+    let mut headers = HeaderMap::new();
+    headers.insert("Access-Control-Request-Method", "POST".parse().unwrap());
+    assert!(is_cors_preflight(&Method::OPTIONS, &headers));
+    assert!(!is_uplink_method(&Method::OPTIONS, &headers));
+    assert!(!is_cors_preflight(&Method::POST, &headers));
+
+    let mut empty = HeaderMap::new();
+    empty.insert("access-control-request-method", "".parse().unwrap());
+    assert!(!is_cors_preflight(&Method::OPTIONS, &empty));
+    assert!(is_uplink_method(&Method::OPTIONS, &empty));
+
+    let config = Arc::new(test_xhttp_config(
+        r#"{"type":"xhttp","path":"/x","mode":"stream-up"}"#,
+    ));
+    let inbound = Arc::new(config.inbounds[0].clone());
+    let xhttp = xhttp_config(&inbound).unwrap().clone();
+    let ctx = Arc::new(Context::new(&config).unwrap());
+
+    // H1 预检
+    let pool = Pool::new(
+        &xhttp,
+        &Limits::default(),
+        Arc::new(Semaphore::new(1024)),
+        ctx.stats.clone(),
+    );
+    let (server_io, mut client_io) = tokio::io::duplex(8192);
+    let server = tokio::spawn(serve_h1(
+        Conn {
+            io: server_io,
+            buffer: Vec::new(),
+        },
+        inbound.clone(),
+        None,
+        ctx.clone(),
+        pool,
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    client_io
+        .write_all(
+            b"OPTIONS /x HTTP/1.1\r\nHost: localhost\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    client_io.read_to_end(&mut resp).await.unwrap();
+    server.await.unwrap().unwrap();
+    let text = String::from_utf8(resp).unwrap();
+    let lower = text.to_ascii_lowercase();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{text}"
+    );
+    assert!(
+        lower.contains("access-control-allow-methods: get, post, options\r\n"),
+        "{text}"
+    );
+    assert!(
+        lower.contains("access-control-allow-headers: *\r\n"),
+        "{text}"
+    );
+    assert!(lower.contains("x-padding:"), "{text}");
+
+    // H2 预检
+    let pool = Pool::new(
+        &xhttp,
+        &Limits::default(),
+        Arc::new(Semaphore::new(1024)),
+        ctx.stats.clone(),
+    );
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(serve_h2(
+        server_io,
+        inbound,
+        None,
+        ctx,
+        pool,
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/x")
+        .header("access-control-request-method", "POST")
+        .body(())
+        .unwrap();
+    let (resp_fut, _) = client.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["access-control-allow-origin"], "*");
+    assert_eq!(
+        resp.headers()["access-control-allow-methods"],
+        "GET, POST, OPTIONS"
+    );
+    assert_eq!(resp.headers()["access-control-allow-headers"], "*");
+    assert!(resp.headers().contains_key("x-padding"));
+    drop(client);
+    let _ = driver.await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn options_without_acrm_works_as_packet_up_and_stream_up_uplink() {
+    let config = Arc::new(test_xhttp_config(
+        r#"{"type":"xhttp","path":"/x","mode":"auto"}"#,
+    ));
+    let inbound = Arc::new(config.inbounds[0].clone());
+    let xhttp = xhttp_config(&inbound).unwrap().clone();
+    assert!(mode_allows(
+        &serde_json::from_str(r#"{"path":"/x","mode":"stream-one"}"#).unwrap(),
+        &Method::OPTIONS,
+        false,
+        false
+    ));
+    assert!(mode_allows(
+        &serde_json::from_str(r#"{"path":"/x","mode":"stream-up"}"#).unwrap(),
+        &Method::OPTIONS,
+        true,
+        false
+    ));
+    assert!(mode_allows(
+        &serde_json::from_str(r#"{"path":"/x","mode":"packet-up"}"#).unwrap(),
+        &Method::OPTIONS,
+        true,
+        true
+    ));
+
+    let ctx = Arc::new(Context::new(&config).unwrap());
+    let pool = Pool::new(
+        &xhttp,
+        &Limits::default(),
+        Arc::new(Semaphore::new(4096)),
+        ctx.stats.clone(),
+    );
+
+    // packet-up OPTIONS 上行
+    let (server_io, mut client_io) = tokio::io::duplex(8192);
+    let server = tokio::spawn(serve_h1(
+        Conn {
+            io: server_io,
+            buffer: Vec::new(),
+        },
+        inbound.clone(),
+        None,
+        ctx.clone(),
+        pool.clone(),
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    client_io
+        .write_all(
+            b"OPTIONS /x/pkt1/0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    client_io.read_to_end(&mut resp).await.unwrap();
+    server.await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"));
+    let lane = pool.get("pkt1").expect("packet-up 会话应已创建");
+    let mut reader = ChannelReader::new(lane.take_reader().unwrap(), &lane);
+    let mut got = [0u8; 5];
+    reader.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hello");
+
+    // stream-up OPTIONS 上行
+    let (server_io, mut client_io) = tokio::io::duplex(8192);
+    let server = tokio::spawn(serve_h1(
+        Conn {
+            io: server_io,
+            buffer: Vec::new(),
+        },
+        inbound,
+        None,
+        ctx,
+        pool.clone(),
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    client_io
+        .write_all(
+            b"OPTIONS /x/strm1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nstream\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let lane = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(lane) = pool.get("strm1") {
+                return lane;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut reader = ChannelReader::new(lane.take_reader().unwrap(), &lane);
+    let mut got = [0u8; 6];
+    reader.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"stream");
+    let mut resp = Vec::new();
+    client_io.read_to_end(&mut resp).await.unwrap();
+    server.await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"));
+}
+
+#[tokio::test]
+async fn stream_up_server_secs_writes_keepalive_padding_and_finishes_cleanly() {
+    let config = Arc::new(test_xhttp_config(
+        r#"{"type":"xhttp","path":"/x","mode":"stream-up","x_padding":{"from":16,"to":16},"sc_stream_up_server_secs":"1-1"}"#,
+    ));
+    let inbound = Arc::new(config.inbounds[0].clone());
+    let xhttp = xhttp_config(&inbound).unwrap().clone();
+    let ctx = Arc::new(Context::new(&config).unwrap());
+
+    // H1 stream-up 保活块
+    let pool = Pool::new(
+        &xhttp,
+        &Limits::default(),
+        Arc::new(Semaphore::new(4096)),
+        ctx.stats.clone(),
+    );
+    let (server_io, mut client_io) = tokio::io::duplex(8192);
+    let server = tokio::spawn(serve_h1(
+        Conn {
+            io: server_io,
+            buffer: Vec::new(),
+        },
+        inbound.clone(),
+        None,
+        ctx.clone(),
+        pool,
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    client_io
+        .write_all(b"POST /x/ka1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    let head_end = loop {
+        let mut buf = [0u8; 512];
+        let n = timeout(Duration::from_secs(3), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(end) = find_head_end(&raw) {
+            break end;
+        }
+    };
+    let head_text = String::from_utf8_lossy(&raw[..head_end]);
+    assert!(head_text.starts_with("HTTP/1.1 200 OK\r\n"), "{head_text}");
+    let mut body_reader = ChunkedReader::new(raw[head_end..].to_vec(), &mut client_io);
+    let mut pad = [0u8; 16];
+    timeout(Duration::from_secs(3), body_reader.read_exact(&mut pad))
+        .await
+        .expect("应在 1 秒左右收到保活填充块")
+        .unwrap();
+    assert!(pad.iter().all(|&b| b == b'X'), "{pad:?}");
+    let _ = body_reader;
+    // 关闭上行后应正常收到 chunk 终止符并结束。
+    client_io.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut tail = Vec::new();
+    timeout(Duration::from_secs(3), client_io.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tail.ends_with(b"0\r\n\r\n"), "{tail:?}");
+    server.await.unwrap().unwrap();
+
+    // H2 stream-up 保活块
+    let pool = Pool::new(
+        &xhttp,
+        &Limits::default(),
+        Arc::new(Semaphore::new(4096)),
+        ctx.stats.clone(),
+    );
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(serve_h2(
+        server_io,
+        inbound,
+        None,
+        ctx,
+        pool,
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        test_auth(),
+    ));
+    let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri("/x/ka2")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut uplink) = client.send_request(req, false).unwrap();
+    let resp = timeout(Duration::from_secs(3), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let chunk = timeout(Duration::from_secs(3), body.data())
+        .await
+        .expect("H2 应在 1 秒左右收到保活填充块")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.len(), 16);
+    assert!(chunk.iter().all(|&b| b == b'X'), "{chunk:?}");
+    uplink.send_data(Bytes::new(), true).unwrap();
+    while let Some(next) = timeout(Duration::from_secs(3), body.data()).await.unwrap() {
+        let bytes = next.unwrap();
+        assert!(bytes.iter().all(|&b| b == b'X'));
+    }
+    drop(client);
+    let _ = driver.await;
+    let _ = server.await;
+}

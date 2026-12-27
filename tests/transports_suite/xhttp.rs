@@ -2002,7 +2002,6 @@ fn xray_extra_rejects_wire_changing_fields() {
         "uplinkChunkSize",
         "noGRPCHeader",
         "scMinPostsIntervalMs",
-        "scStreamUpServerSecs",
         "xmux",
         "h2Params",
         "extra",
@@ -2025,6 +2024,18 @@ fn xray_extra_rejects_wire_changing_fields() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown field"), "{error}");
+
+    // scStreamUpServerSecs 已支持映射与校验。
+    let enabled =
+        parse_xhttp(json!({"path": "/x", "extra": {"scStreamUpServerSecs": "10-20"}})).unwrap();
+    assert_eq!(
+        enabled.sc_stream_up_server_secs,
+        Some(dubhe_config::XhttpRange { from: 10, to: 20 })
+    );
+    enabled.validate(0).unwrap();
+    let disabled =
+        parse_xhttp(json!({"path": "/x", "extra": {"scStreamUpServerSecs": 0}})).unwrap();
+    assert_eq!(disabled.sc_stream_up_server_secs, None);
 }
 
 #[test]

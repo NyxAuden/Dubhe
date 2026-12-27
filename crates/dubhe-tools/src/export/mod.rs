@@ -400,13 +400,22 @@ fn export_xhttp_transport(xhttp: &dubhe_config::Xhttp) -> Transport {
         non_default_placements = true;
         extra.insert("xPaddingPlacement".into(), json!(xhttp.x_padding_placement));
     }
+    if let Some(secs) = xhttp.sc_stream_up_server_secs {
+        extra.insert(
+            "scStreamUpServerSecs".into(),
+            json!(format!("{}-{}", secs.from, secs.to)),
+        );
+    }
     if xhttp.session_id_placement != "path" {
         non_default_placements = true;
-        extra.insert("sessionPlacement".into(), json!(xhttp.session_id_placement));
+        extra.insert(
+            "sessionIDPlacement".into(),
+            json!(xhttp.session_id_placement),
+        );
     }
     if let Some(key) = &xhttp.session_id_key {
         non_default_placements = true;
-        extra.insert("sessionKey".into(), json!(key));
+        extra.insert("sessionIDKey".into(), json!(key));
     }
     if xhttp.seq_placement != "path" {
         non_default_placements = true;

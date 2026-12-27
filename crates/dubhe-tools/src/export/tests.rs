@@ -1589,6 +1589,7 @@ mod default_route_tests {
                 "type": "xhttp", "path": "/h3", "h3": true,
                 "headers": {"X-Test": "1"},
                 "x_padding_obfs_mode": true,
+                "sc_stream_up_server_secs": "10-20",
                 "session_id_placement": "header",
                 "session_id_key": "X-Session"
             },
@@ -1607,11 +1608,15 @@ mod default_route_tests {
             true
         );
         assert_eq!(
-            out["streamSettings"]["xhttpSettings"]["extra"]["sessionPlacement"],
+            out["streamSettings"]["xhttpSettings"]["extra"]["scStreamUpServerSecs"],
+            "10-20"
+        );
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["extra"]["sessionIDPlacement"],
             "header"
         );
         assert_eq!(
-            out["streamSettings"]["xhttpSettings"]["extra"]["sessionKey"],
+            out["streamSettings"]["xhttpSettings"]["extra"]["sessionIDKey"],
             "X-Session"
         );
 

@@ -7,7 +7,7 @@
 //! - `padding`：`概率-最小-最大` 的若干段，偶数段是长度、奇数段是发送间隔
 //! - `key`：base64url（无 padding）的 32 字节 X25519 私钥或 64 字节 ML-KEM-768 种子
 //!
-//! 解析规则与 Xray-core v26.10.31 `infra/conf/vless.go` 保持一致，包括
+//! 解析规则与 Xray-core v26.12.22 `infra/conf/vless.go` 保持一致，包括
 //! “长度小于 20 的字段都计入 padding 前缀”的既有行为。
 
 use std::fmt;

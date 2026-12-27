@@ -864,17 +864,39 @@ pub(super) fn validate_padding_value(xhttp: &Xhttp, value: &str) -> io::Result<(
     }
 }
 
+/// 生成 `xhttp.padding()` 范围内的随机长度。
+pub(super) fn random_padding_len(xhttp: &Xhttp) -> io::Result<usize> {
+    let range = xhttp.padding();
+    if range.from >= range.to {
+        return Ok(range.from);
+    }
+    let mut selector = [0u8; 4];
+    aws_lc_rs::rand::fill(&mut selector).map_err(|_| io::Error::other("随机数生成失败"))?;
+    Ok(range.from + u32::from_be_bytes(selector) as usize % (range.to - range.from + 1))
+}
+
+/// 生成一段随机长度的全 `'X'` 保活填充字节。
+pub(super) fn random_padding_bytes(xhttp: &Xhttp) -> io::Result<Vec<u8>> {
+    Ok(vec![b'X'; random_padding_len(xhttp)?])
+}
+
+/// 为 `scStreamUpServerSecs` 选择一次随机等待间隔（至少 1 秒）。
+pub(super) fn random_stream_up_interval(range: dubhe_config::XhttpRange) -> io::Result<Duration> {
+    let from = range.from.max(1);
+    let to = range.to.max(from);
+    let secs = if from >= to {
+        from
+    } else {
+        let mut selector = [0u8; 4];
+        aws_lc_rs::rand::fill(&mut selector).map_err(|_| io::Error::other("随机数生成失败"))?;
+        from + u32::from_be_bytes(selector) % (to - from + 1)
+    };
+    Ok(Duration::from_secs(u64::from(secs)))
+}
+
 /// 下行响应 padding；非混淆模式按上游固定发送 `X-Padding`。
 pub(super) fn padding_response_headers(xhttp: &Xhttp) -> io::Result<Vec<(String, String)>> {
-    let range = xhttp.padding();
-    let mut selector = [0u8; 4];
-    let length = if range.from >= range.to {
-        range.from
-    } else {
-        aws_lc_rs::rand::fill(&mut selector).map_err(|_| io::Error::other("随机数生成失败"))?;
-        range.from + u32::from_be_bytes(selector) as usize % (range.to - range.from + 1)
-    };
-    let value = "X".repeat(length);
+    let value = "X".repeat(random_padding_len(xhttp)?);
     if !xhttp.x_padding_obfs_mode {
         return Ok(vec![("X-Padding".to_owned(), value)]);
     }
@@ -892,6 +914,22 @@ pub(super) fn padding_response_headers(xhttp: &Xhttp) -> io::Result<Vec<(String,
     })
 }
 
+/// 是否为 CORS 预检请求（对齐 Xray `#7290` `e7a69fa`）。
+///
+/// 仅有非空 `Access-Control-Request-Method` 头时视为 CORS 预检；
+/// 其余 `OPTIONS` 请求按 `POST` 上行方法处理。
+pub(super) fn is_cors_preflight(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::OPTIONS
+        && headers
+            .get("access-control-request-method")
+            .is_some_and(|value| !value.as_bytes().is_empty())
+}
+
+/// 是否为 XHTTP 上行方法（`POST` 或非预检 `OPTIONS`）。
+pub(super) fn is_uplink_method(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::POST || (*method == Method::OPTIONS && !is_cors_preflight(method, headers))
+}
+
 pub(super) fn mode_allows(
     xhttp: &Xhttp,
     method: &Method,
@@ -899,14 +937,14 @@ pub(super) fn mode_allows(
     has_seq: bool,
 ) -> bool {
     use crate::config::Mode;
-    if *method != Method::POST && *method != Method::GET {
+    if *method != Method::POST && *method != Method::OPTIONS && *method != Method::GET {
         return false;
     }
     match xhttp.mode {
         Mode::Auto => true,
         Mode::StreamOne => !has_session && !has_seq,
         Mode::StreamUp => has_session && !has_seq,
-        // packet-up 的下行 GET 只带会话、不带序号；带序号的是上行 POST。
+        // packet-up 的下行 GET 只带会话、不带序号；带序号的是上行 POST/OPTIONS。
         Mode::PacketUp if *method == Method::GET => has_session && !has_seq,
         Mode::PacketUp => has_session && has_seq,
     }
@@ -914,6 +952,38 @@ pub(super) fn mode_allows(
 
 pub(super) fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "XHTTP请求体超限")
+}
+
+pub(super) fn cors_preflight_head(xhttp: &Xhttp) -> io::Result<Response<()>> {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-headers", "*");
+    for (name, value) in padding_response_headers(xhttp)? {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder
+        .body(())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XHTTP 响应头非法"))
+}
+
+pub(super) async fn write_cors_preflight<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    xhttp: &Xhttp,
+) -> io::Result<()> {
+    let mut response = String::from(
+        "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\naccess-control-allow-headers: *\r\ncontent-length: 0\r\nconnection: close\r\n",
+    );
+    for (name, value) in padding_response_headers(xhttp)? {
+        response.push_str(&name);
+        response.push_str(": ");
+        response.push_str(&value);
+        response.push_str("\r\n");
+    }
+    response.push_str("\r\n");
+    writer.write_all(response.as_bytes()).await?;
+    writer.flush().await
 }
 
 pub(super) async fn write_status<W: AsyncWrite + Unpin>(

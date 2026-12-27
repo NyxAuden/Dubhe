@@ -33,7 +33,7 @@ MAX_EXTRACTED = 512 * 1024 * 1024
 CLIENTS = (
     ("mihomo", "MetaCubeX/mihomo", "v1.19.35", "mihomo-{platform}-v1.19.35.gz", "mihomo", "-v"),
     ("sing-box", "SagerNet/sing-box", "v1.14.10", "sing-box-1.14.10-{platform}.tar.gz", "sing-box", "version"),
-    ("xray", "XTLS/Xray-core", "v26.11.9", "Xray-{xray_platform}.zip", "xray", "version"),
+    ("xray", "XTLS/Xray-core", "v26.12.22", "Xray-{xray_platform}.zip", "xray", "version"),
 )
 
 # 上游对同一平台的命名不一致：sing-box 用 linux-amd64，Xray 用 linux-64。

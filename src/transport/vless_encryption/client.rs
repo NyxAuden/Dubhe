@@ -6,7 +6,7 @@
 use std::{
     io,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
@@ -58,6 +58,14 @@ struct Session {
     pfs_key: [u8; 64],
     ticket: [u8; TICKET_LEN],
     expire: Instant,
+    expire_wall: SystemTime,
+}
+
+impl Session {
+    /// 联合校验单调时钟与墙钟（对齐 Xray `#7692`），避免系统休眠唤醒后误用过期 0-RTT 票据。
+    fn is_valid(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        now_mono < self.expire && now_wall < self.expire_wall
+    }
 }
 
 pub(crate) struct ClientPrepared {
@@ -108,13 +116,17 @@ impl ClientPrepared {
         let nfs = derive_aead(&iv, &nfs_key, use_aes)?;
 
         if self.zero_rtt {
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
             let cached = {
                 let session = self
                     .session
                     .lock()
                     .map_err(|_| io::Error::other("VLESS Encryption 会话锁失效"))?;
                 session.as_ref().and_then(|session| {
-                    (Instant::now() < session.expire).then_some((session.pfs_key, session.ticket))
+                    session
+                        .is_valid(now_mono, now_wall)
+                        .then_some((session.pfs_key, session.ticket))
                 })
             };
             if let Some((pfs_key, ticket)) = cached {
@@ -257,10 +269,12 @@ impl ClientPrepared {
         if seconds > 0
             && let Ok(mut session) = self.session.lock()
         {
+            let ttl = Duration::from_secs(u64::from(seconds));
             *session = Some(Session {
                 pfs_key,
                 ticket,
-                expire: Instant::now() + Duration::from_secs(u64::from(seconds)),
+                expire: Instant::now() + ttl,
+                expire_wall: SystemTime::now() + ttl,
             });
         }
 
@@ -522,5 +536,70 @@ mod tests {
             server_stream.read_exact(&mut buffer).await.unwrap();
             assert_eq!(&buffer, payload);
         }
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_ticket_falls_back_to_one_rtt_when_wall_clock_expired() {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let session = Session {
+            pfs_key: [0u8; 64],
+            ticket: [0u8; TICKET_LEN],
+            expire: now_mono + Duration::from_secs(60),
+            expire_wall: now_wall + Duration::from_secs(60),
+        };
+        assert!(session.is_valid(now_mono, now_wall));
+
+        let expired_wall = Session {
+            pfs_key: [0u8; 64],
+            ticket: [0u8; TICKET_LEN],
+            expire: now_mono + Duration::from_secs(60),
+            expire_wall: now_wall - Duration::from_secs(1),
+        };
+        assert!(!expired_wall.is_valid(now_mono, now_wall));
+
+        let expired_mono = Session {
+            pfs_key: [0u8; 64],
+            ticket: [0u8; TICKET_LEN],
+            expire: now_mono - Duration::from_secs(1),
+            expire_wall: now_wall + Duration::from_secs(60),
+        };
+        assert!(!expired_mono.is_valid(now_mono, now_wall));
+
+        // 端到端验证：单调时钟仍在未来但墙钟已过期时，不复用 0-RTT 并回退 1-RTT 刷新票据。
+        let (server_config, client_config) = configs();
+        let server = Prepared::new(&server_config, 16).unwrap();
+        let client = ClientPrepared::new(&client_config).unwrap();
+
+        let (a, b) = tokio::io::duplex(65536);
+        let (c1, s1) = tokio::join!(client.connect(b), server.accept(a));
+        let (mut c1, mut s1) = (c1.unwrap(), s1.unwrap());
+        c1.write_all(b"first").await.unwrap();
+        c1.flush().await.unwrap();
+        let mut buf = [0u8; 5];
+        s1.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"first");
+        drop((c1, s1));
+
+        let first_ticket = {
+            let mut guard = client.session.lock().unwrap();
+            let cached = guard.as_mut().expect("首次握手后应缓存票据");
+            cached.expire = Instant::now() + Duration::from_secs(600);
+            cached.expire_wall = SystemTime::now() - Duration::from_secs(1);
+            cached.ticket
+        };
+
+        let (a, b) = tokio::io::duplex(65536);
+        let (c2, s2) = tokio::join!(client.connect(b), server.accept(a));
+        let (mut c2, mut s2) = (c2.unwrap(), s2.unwrap());
+        c2.write_all(b"again").await.unwrap();
+        c2.flush().await.unwrap();
+        s2.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"again");
+
+        let guard = client.session.lock().unwrap();
+        let refreshed = guard.as_ref().expect("1-RTT 回退后应重新缓存票据");
+        assert!(refreshed.expire_wall > SystemTime::now());
+        assert_ne!(refreshed.ticket, first_ticket);
     }
 }

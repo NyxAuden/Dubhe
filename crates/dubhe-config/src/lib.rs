@@ -55,7 +55,7 @@ pub use v2ray_http::V2rayHttp;
 pub use v2ray_quic::V2rayQuic;
 pub use vmess::VmessUser;
 pub use websocket::{EarlyData, WebSocket};
-pub use xhttp::{Mode, Padding as XhttpPadding, Xhttp};
+pub use xhttp::{Mode, Padding as XhttpPadding, Range as XhttpRange, Xhttp};
 
 /// 当前用户态 WireGuard 接口（smoltcp）允许的最大地址数，由 `dubhe-wg` 编译期断言一致性。
 pub const MAX_WIREGUARD_IFACE_ADDRS: usize = 2;
