@@ -140,18 +140,7 @@ impl TcpHandler for HttpTcpHandler {
                 .as_deref()
                 .map(Vec::as_slice)
                 .unwrap_or(&self.users);
-            serve_http_tcp(
-                stream,
-                &self.tag,
-                users,
-                self.tls.clone(),
-                conn.ctx,
-                deadline,
-                conn.handshake,
-                conn.stop,
-                conn.force,
-            )
-            .await
+            serve_http_tcp(stream, &self.tag, users, self.tls.clone(), deadline, conn).await
         })
     }
 }

@@ -11,10 +11,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
-use tokio_util::sync::CancellationToken;
 
 use crate::config::{HttpUpgrade, Inbound};
-use crate::forward::Context;
+use crate::plugin::TcpConnectionContext;
 use crate::protocol::vmess;
 use crate::transport::xhttp::{self, PrefixReader};
 
@@ -23,24 +22,20 @@ const MAX_HEADERS: usize = 64;
 const READ_CHUNK: usize = 1_024;
 
 /// 入口驱动的唯一调用点：TLS（存在时）只接受 http/1.1 ALPN。
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<Inbound>,
     security: Option<crate::tls::InboundSecurity>,
     vmess: Option<std::sync::Arc<vmess::Prepared>>,
-    ctx: std::sync::Arc<Context>,
-    handshake: crate::admission::HandshakePermits,
-    _stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext { ctx, handshake, .. } = conn;
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let expected = config
         .httpupgrade()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "入口不是 HTTPUpgrade"))?
         .clone();
 
-    let _ = &force;
     match security {
         Some(security) => {
             let (accepted, alpn) = match security.accept(stream, &ctx, deadline).await? {

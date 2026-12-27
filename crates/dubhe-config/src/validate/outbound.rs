@@ -212,17 +212,18 @@ impl Config {
                     );
                 }
                 OutboundSpec::Sudoku(s) => {
-                    crate::sudoku::validate_sudoku_common(
-                        &format!("outbounds[{index}]"),
-                        &s.key.0,
-                        &s.aead_method,
-                        s.padding_min,
-                        s.padding_max,
-                        &s.table_type,
-                        s.custom_table.as_deref(),
-                        &s.custom_tables,
-                        s.httpmask.as_ref(),
-                    )?;
+                    let label = format!("outbounds[{index}]");
+                    crate::sudoku::validate_sudoku_common(crate::sudoku::SudokuCommonRef {
+                        label: &label,
+                        key: &s.key.0,
+                        aead_method: &s.aead_method,
+                        padding_min: s.padding_min,
+                        padding_max: s.padding_max,
+                        table_type: &s.table_type,
+                        custom_table: s.custom_table.as_deref(),
+                        custom_tables: &s.custom_tables,
+                        httpmask: s.httpmask.as_ref(),
+                    })?;
                     if let Some(mux) = &s.multiplex {
                         crate::sudoku::validate_sudoku_multiplex(
                             &format!("outbounds[{index}].multiplex"),

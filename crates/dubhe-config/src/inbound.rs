@@ -6,10 +6,6 @@
 
 use super::*;
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// 历史 ECH 密钥对（轮换平滑过渡期内继续接受旧公钥握手，但不进入 `retry_configs`）。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

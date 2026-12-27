@@ -16,7 +16,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -24,9 +23,10 @@ use quinn::{Connection, VarInt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::session::{Host, Target};
+use crate::session::Target;
 
 use super::tuic::wire::{self, WireAddress};
+use super::tuic_udp::{invalid, random_session_id, target_from_wire, wire_address, wire_error};
 
 /// 单条回包流的读取超时，避免半开流长期占用接收循环。
 pub(crate) const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -266,68 +266,6 @@ pub(crate) fn split(connection: Connection) -> io::Result<(StreamSender, StreamR
     let sender = StreamSender::new(connection.clone())?;
     let receiver = StreamReceiver::new(connection, sender.session_id());
     Ok((sender, receiver))
-}
-
-/// 生成随机的非零 session ID；零值保留给上游的 Empty/未指定语义。
-#[allow(dead_code)]
-fn random_session_id() -> io::Result<u16> {
-    let mut bytes = [0u8; 2];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| io::Error::other("TUIC UDP 会话 ID 生成失败"))?;
-    let id = u16::from_be_bytes(bytes);
-    Ok(if id == 0 { 1 } else { id })
-}
-
-/// 把本地目标转换为 TUIC 线格式地址。
-fn wire_address(target: &Target) -> io::Result<WireAddress> {
-    if target.port == 0 {
-        return Err(invalid("TUIC UDP 目标端口为 0"));
-    }
-    Ok(match &target.host {
-        Host::Ip(IpAddr::V4(ip)) => WireAddress::Ipv4 {
-            octets: ip.octets(),
-            port: target.port,
-        },
-        Host::Ip(IpAddr::V6(ip)) => WireAddress::Ipv6 {
-            octets: ip.octets(),
-            port: target.port,
-        },
-        Host::Domain(domain) => WireAddress::Domain {
-            name: domain.clone(),
-            port: target.port,
-        },
-    })
-}
-
-/// 把线格式地址转换为 [`Target`]；域名同样走 [`Host::parse`] 的严格校验。
-fn target_from_wire(address: &WireAddress) -> io::Result<Target> {
-    match address {
-        WireAddress::Empty => Err(invalid("TUIC UDP 目标地址为空")),
-        WireAddress::Ipv4 { octets, port } => {
-            target_from_parts(Host::Ip(IpAddr::V4(Ipv4Addr::from(*octets))), *port)
-        }
-        WireAddress::Ipv6 { octets, port } => {
-            target_from_parts(Host::Ip(IpAddr::V6(Ipv6Addr::from(*octets))), *port)
-        }
-        WireAddress::Domain { name, port } => {
-            let host = Host::parse(name).ok_or_else(|| invalid("TUIC UDP 目标域名无效"))?;
-            target_from_parts(host, *port)
-        }
-    }
-}
-
-fn target_from_parts(host: Host, port: u16) -> io::Result<Target> {
-    if port == 0 {
-        return Err(invalid("TUIC UDP 目标端口为 0"));
-    }
-    Ok(Target { host, port })
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn wire_error(error: wire::WireError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn closed() -> io::Error {

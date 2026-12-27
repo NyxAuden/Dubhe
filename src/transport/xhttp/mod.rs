@@ -161,18 +161,21 @@ pub(super) async fn run_stream_up_keepalive<T: KeepaliveSink>(
 }
 
 /// 下发入口：TLS 只接受 h2/http1.1；明文接受 h2c prior-knowledge 或 h1。
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     mut stream: TcpStream,
     config: Arc<Inbound>,
     security: Option<crate::tls::InboundSecurity>,
     vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
     pool: Arc<Pool>,
-    handshake: crate::admission::HandshakePermits,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: crate::plugin::TcpConnectionContext,
 ) -> io::Result<()> {
+    let crate::plugin::TcpConnectionContext {
+        ctx,
+        handshake,
+        stop,
+        force,
+        ..
+    } = conn;
     let timeout_ms = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let absolute = Instant::now() + timeout_ms;
     match security {

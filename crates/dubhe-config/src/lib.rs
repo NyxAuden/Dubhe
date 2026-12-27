@@ -65,7 +65,7 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 
@@ -1046,21 +1046,8 @@ pub fn parse_wireguard_key(value: &str) -> Option<[u8; 32]> {
 }
 
 /// WireGuard 服务端入站的静态校验；运行期 `WireguardServer::new` 会再次校验。
-#[allow(clippy::too_many_arguments)]
-fn validate_wireguard_server(
-    index: usize,
-    private_key: &str,
-    addresses: &[String],
-    peers: &[WireguardServerPeerOptions],
-    mtu: Option<u16>,
-    max_peers: Option<usize>,
-    max_tcp_connections: Option<usize>,
-    max_udp_associations: Option<usize>,
-    max_queued_datagrams: Option<usize>,
-    max_handshake_inits_per_sec: Option<u32>,
-    peer_idle_timeout_secs: Option<u64>,
-) -> Result<()> {
-    let key = parse_wireguard_key(private_key)
+fn validate_wireguard_server(index: usize, wg: &WireguardInbound) -> Result<()> {
+    let key = parse_wireguard_key(&wg.private_key)
         .ok_or_else(|| anyhow!("inbounds[{index}].private_key 必须是 32 字节 base64"))?;
     ensure!(
         key.iter().any(|byte| *byte != 0),
@@ -1068,10 +1055,10 @@ fn validate_wireguard_server(
     );
     let max_iface_addrs = MAX_WIREGUARD_IFACE_ADDRS;
     ensure!(
-        (1..=max_iface_addrs).contains(&addresses.len()),
+        (1..=max_iface_addrs).contains(&wg.address.len()),
         "inbounds[{index}].address 数量必须在 1-{max_iface_addrs} 之间（当前 smoltcp 接口容量）"
     );
-    for (address_index, value) in addresses.iter().enumerate() {
+    for (address_index, value) in wg.address.iter().enumerate() {
         let network = value
             .parse::<IpNet>()
             .map_err(|_| anyhow!("inbounds[{index}].address[{address_index}] 不是有效 CIDR"))?;
@@ -1081,12 +1068,12 @@ fn validate_wireguard_server(
         );
     }
     ensure!(
-        (1..=256).contains(&peers.len()),
+        (1..=256).contains(&wg.peers.len()),
         "inbounds[{index}].peers 数量必须在 1-256 之间"
     );
-    let mut public_keys = HashSet::with_capacity(peers.len());
+    let mut public_keys = HashSet::with_capacity(wg.peers.len());
     let mut networks: Vec<(usize, IpNet)> = Vec::new();
-    for (peer_index, peer) in peers.iter().enumerate() {
+    for (peer_index, peer) in wg.peers.iter().enumerate() {
         let public_key = parse_wireguard_key(&peer.public_key).ok_or_else(|| {
             anyhow!("inbounds[{index}].peers[{peer_index}].public_key 必须是 32 字节 base64")
         })?;
@@ -1147,24 +1134,24 @@ fn validate_wireguard_server(
             );
         }
     }
-    if let Some(mtu) = mtu {
+    if let Some(mtu) = wg.mtu {
         ensure!(
             (576..=1500).contains(&mtu),
             "inbounds[{index}].mtu 必须在 576-1500 之间"
         );
     }
-    let max_peers = max_peers.unwrap_or(256);
+    let max_peers = wg.max_peers.unwrap_or(256);
     ensure!(
         (1..=65_536).contains(&max_peers),
         "inbounds[{index}].max_peers 必须在 1-65536 之间"
     );
     ensure!(
-        peers.len() <= max_peers,
+        wg.peers.len() <= max_peers,
         "inbounds[{index}].peers 数量超过 max_peers"
     );
     for (name, value) in [
-        ("max_tcp_connections", max_tcp_connections),
-        ("max_udp_associations", max_udp_associations),
+        ("max_tcp_connections", wg.max_tcp_connections),
+        ("max_udp_associations", wg.max_udp_associations),
     ] {
         if let Some(value) = value {
             ensure!(
@@ -1173,19 +1160,19 @@ fn validate_wireguard_server(
             );
         }
     }
-    if let Some(value) = max_queued_datagrams {
+    if let Some(value) = wg.max_queued_datagrams {
         ensure!(
             (1..=1_000_000).contains(&value),
             "inbounds[{index}].max_queued_datagrams 必须在 1-1000000 之间"
         );
     }
-    if let Some(value) = max_handshake_inits_per_sec {
+    if let Some(value) = wg.max_handshake_inits_per_sec {
         ensure!(
             (1..=100_000).contains(&value),
             "inbounds[{index}].max_handshake_inits_per_sec 必须在 1-100000 之间"
         );
     }
-    if let Some(value) = peer_idle_timeout_secs {
+    if let Some(value) = wg.peer_idle_timeout_secs {
         ensure!(
             (1..=86_400).contains(&value),
             "inbounds[{index}].peer_idle_timeout_secs 必须在 1-86400 之间"

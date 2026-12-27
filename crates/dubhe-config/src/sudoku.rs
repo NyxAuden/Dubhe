@@ -45,19 +45,32 @@ pub struct SudokuHttpMask {
     pub multiplex: Option<String>,
 }
 
+/// Sudoku 入站与出站共用的校验参数窄视图。
+pub(crate) struct SudokuCommonRef<'a> {
+    pub label: &'a str,
+    pub key: &'a str,
+    pub aead_method: &'a str,
+    pub padding_min: u8,
+    pub padding_max: u8,
+    pub table_type: &'a str,
+    pub custom_table: Option<&'a str>,
+    pub custom_tables: &'a [String],
+    pub httpmask: Option<&'a SudokuHttpMask>,
+}
+
 /// 校验 Sudoku 共享参数（AEAD、padding、table_type、custom_table(s)、httpmask）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_sudoku_common(
-    label: &str,
-    key: &str,
-    aead_method: &str,
-    padding_min: u8,
-    padding_max: u8,
-    table_type: &str,
-    custom_table: Option<&str>,
-    custom_tables: &[String],
-    httpmask: Option<&SudokuHttpMask>,
-) -> Result<()> {
+pub(crate) fn validate_sudoku_common(params: SudokuCommonRef<'_>) -> Result<()> {
+    let SudokuCommonRef {
+        label,
+        key,
+        aead_method,
+        padding_min,
+        padding_max,
+        table_type,
+        custom_table,
+        custom_tables,
+        httpmask,
+    } = params;
     ensure!(!key.trim().is_empty(), "{label}.key 不得为空");
     ensure!(
         matches!(aead_method, "chacha20-poly1305" | "aes-128-gcm" | "none"),

@@ -16,20 +16,7 @@ pub(super) async fn try_bind_udp_inbound(
         let listen = inbound.listen;
         // 将新增入口的准备状态放到堆上，不扩大所有入口共用的 bind future。
         let (bound, server) = Box::pin(async {
-            let prepared = wireguard_server_config(
-                index,
-                &wg.private_key,
-                &wg.address,
-                &wg.peers,
-                wg.mtu,
-                wg.max_peers,
-                wg.max_tcp_connections,
-                wg.max_udp_associations,
-                wg.max_queued_datagrams,
-                wg.max_handshake_inits_per_sec,
-                wg.peer_idle_timeout_secs,
-                wg.amnezia.as_ref(),
-            )?;
+            let prepared = wireguard_server_config(index, wg)?;
             let socket = bind_udp_socket(listen, state.reuse_port).map_err(|error| {
                 anyhow::anyhow!("入口 {} UDP绑定失败: {:?}", inbound.tag(), error.kind())
             })?;

@@ -14,7 +14,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
-use tokio_util::sync::CancellationToken;
 
 mod codec;
 mod guard;
@@ -28,21 +27,24 @@ use guard::{
 use rpc::{accept_rpc, reject, rpc_deadline};
 
 use crate::config::Inbound;
-use crate::forward::Context;
+use crate::plugin::TcpConnectionContext;
 use crate::protocol::vmess;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
     inbound: Arc<Inbound>,
     security: Option<crate::tls::InboundSecurity>,
     vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
-    handshake: crate::admission::HandshakePermits,
-    slots: Arc<Semaphore>,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext {
+        ctx,
+        handshake,
+        grpc_slots: slots,
+        stop,
+        force,
+        ..
+    } = conn;
     let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let deadline = Instant::now() + duration;
     let per_connection = ctx.limits.max_grpc_streams_per_connection;

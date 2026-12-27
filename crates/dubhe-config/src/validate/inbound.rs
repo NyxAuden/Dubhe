@@ -34,25 +34,17 @@ impl Config {
                         "inbounds[{index}] 非回环无认证 SOCKS5 必须显式设置 allow_insecure"
                     );
                 }
-                InboundSpec::Http(http) => {
+                InboundSpec::Http(_) | InboundSpec::Mixed(_) => {
+                    let (users, allow_insecure) = match &inbound.spec {
+                        InboundSpec::Http(http) => (&http.users, http.allow_insecure),
+                        InboundSpec::Mixed(mixed) => (&mixed.users, mixed.allow_insecure),
+                        _ => unreachable!(),
+                    };
                     reject_transport(inbound, index)?;
                     reject_reality(inbound, index)?;
-                    validate_users(&http.users, false, index)?;
+                    validate_users(users, false, index)?;
                     ensure!(
-                        !http.users.is_empty()
-                            || inbound.listen.ip().is_loopback()
-                            || http.allow_insecure,
-                        "inbounds[{index}] 非回环无认证 HTTP/Mixed 必须显式设置 allow_insecure"
-                    );
-                }
-                InboundSpec::Mixed(mixed) => {
-                    reject_transport(inbound, index)?;
-                    reject_reality(inbound, index)?;
-                    validate_users(&mixed.users, false, index)?;
-                    ensure!(
-                        !mixed.users.is_empty()
-                            || inbound.listen.ip().is_loopback()
-                            || mixed.allow_insecure,
+                        !users.is_empty() || inbound.listen.ip().is_loopback() || allow_insecure,
                         "inbounds[{index}] 非回环无认证 HTTP/Mixed 必须显式设置 allow_insecure"
                     );
                 }
@@ -81,17 +73,18 @@ impl Config {
                 InboundSpec::Sudoku(sudoku) => {
                     reject_transport(inbound, index)?;
                     reject_reality(inbound, index)?;
-                    crate::sudoku::validate_sudoku_common(
-                        &format!("inbounds[{index}]"),
-                        &sudoku.key.0,
-                        &sudoku.aead_method,
-                        sudoku.padding_min,
-                        sudoku.padding_max,
-                        &sudoku.table_type,
-                        sudoku.custom_table.as_deref(),
-                        &sudoku.custom_tables,
-                        sudoku.httpmask.as_ref(),
-                    )?;
+                    let label = format!("inbounds[{index}]");
+                    crate::sudoku::validate_sudoku_common(crate::sudoku::SudokuCommonRef {
+                        label: &label,
+                        key: &sudoku.key.0,
+                        aead_method: &sudoku.aead_method,
+                        padding_min: sudoku.padding_min,
+                        padding_max: sudoku.padding_max,
+                        table_type: &sudoku.table_type,
+                        custom_table: sudoku.custom_table.as_deref(),
+                        custom_tables: &sudoku.custom_tables,
+                        httpmask: sudoku.httpmask.as_ref(),
+                    })?;
                     ensure!(
                         sudoku.handshake_timeout_secs != Some(0),
                         "inbounds[{index}].handshake_timeout_secs 不得为 0"
@@ -260,19 +253,7 @@ impl Config {
                 }
                 InboundSpec::Wireguard(wg) => {
                     reject_transport_and_security(inbound, index)?;
-                    validate_wireguard_server(
-                        index,
-                        &wg.private_key,
-                        &wg.address,
-                        &wg.peers,
-                        wg.mtu,
-                        wg.max_peers,
-                        wg.max_tcp_connections,
-                        wg.max_udp_associations,
-                        wg.max_queued_datagrams,
-                        wg.max_handshake_inits_per_sec,
-                        wg.peer_idle_timeout_secs,
-                    )?;
+                    validate_wireguard_server(index, wg)?;
                     if let Some(awg) = &wg.amnezia {
                         ensure!(awg.jc <= 128, "inbounds[{index}].amnezia.jc 不能超过 128");
                         ensure!(

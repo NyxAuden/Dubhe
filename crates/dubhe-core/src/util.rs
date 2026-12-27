@@ -94,6 +94,12 @@ pub fn prepare_quic_udp_buffers<'a>(socket: impl Into<socket2::SockRef<'a>>) {
     }
 }
 
+/// 终止 `JoinSet` 内所有未完成任务并真实等待其全部退出。
+pub async fn abort_and_join<T: 'static>(tasks: &mut tokio::task::JoinSet<T>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
 /// 在缓冲区内查找 `\r\n\r\n`，返回结束位置（含分隔符）。
 pub fn find_head_end(buffer: &[u8]) -> Option<usize> {
     buffer

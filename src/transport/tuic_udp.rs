@@ -331,7 +331,7 @@ pub(crate) fn random_session_id() -> io::Result<u16> {
 }
 
 /// 把本地目标转换为 TUIC 线格式地址。
-fn wire_address(target: &Target) -> io::Result<WireAddress> {
+pub(super) fn wire_address(target: &Target) -> io::Result<WireAddress> {
     if target.port == 0 {
         return Err(invalid("TUIC UDP 目标端口为 0"));
     }
@@ -352,7 +352,7 @@ fn wire_address(target: &Target) -> io::Result<WireAddress> {
 }
 
 /// 把线格式地址转换为 [`Target`]；域名同样走 [`Host::parse`] 的严格校验。
-fn target_from_wire(address: &WireAddress) -> io::Result<Target> {
+pub(super) fn target_from_wire(address: &WireAddress) -> io::Result<Target> {
     match address {
         WireAddress::Empty => Err(invalid("TUIC UDP 目标地址为空")),
         WireAddress::Ipv4 { octets, port } => {
@@ -542,11 +542,11 @@ impl Reassembly {
     }
 }
 
-fn invalid(message: &'static str) -> io::Error {
+pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn wire_error(error: wire::WireError) -> io::Error {
+pub(super) fn wire_error(error: wire::WireError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 

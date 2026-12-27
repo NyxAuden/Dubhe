@@ -21,11 +21,7 @@ impl TcpHandler for GrpcTcpHandler {
             self.config.clone(),
             self.security.clone(),
             self.vmess.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.grpc_slots,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -47,11 +43,7 @@ impl TcpHandler for NaiveTcpHandler {
             stream,
             self.config.clone(),
             self.tls.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.grpc_slots,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -73,11 +65,7 @@ impl TcpHandler for TrustTunnelTcpHandler {
             stream,
             self.config.clone(),
             self.tls.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.grpc_slots,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -97,13 +85,9 @@ impl TcpHandler for SudokuTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(crate::protocol::sudoku::server::serve(
             stream,
-            conn.peer,
             self.prepared.clone(),
             self.tls.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -123,13 +107,9 @@ impl TcpHandler for AnyTlsTcpHandler {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(crate::transport::anytls::serve(
             stream,
-            conn.peer,
             self.prepared.clone(),
             self.tls.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -153,10 +133,7 @@ impl TcpHandler for HttpUpgradeTcpHandler {
             self.config.clone(),
             self.security.clone(),
             self.vmess.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -205,10 +182,7 @@ impl TcpHandler for V2rayHttpTcpHandler {
             self.config.clone(),
             self.tls.clone(),
             self.vmess.clone(),
-            conn.ctx,
-            conn.handshake,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }
@@ -233,11 +207,8 @@ impl TcpHandler for XhttpTcpHandler {
             self.config.clone(),
             self.security.clone(),
             self.vmess.clone(),
-            conn.ctx,
             self.pool.clone(),
-            conn.handshake,
-            conn.stop,
-            conn.force,
+            conn,
         ))
     }
 }

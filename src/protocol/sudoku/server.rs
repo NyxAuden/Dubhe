@@ -14,6 +14,7 @@ use crate::{
     admission::HandshakePermits,
     fallback::{self, Recording},
     forward::{AsyncStream, Context},
+    plugin::TcpConnectionContext,
     protocol::sudoku::{
         PreparedInbound, PreparedUser,
         httpmask::{
@@ -27,17 +28,20 @@ use crate::{
     },
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     tcp: TcpStream,
-    peer: SocketAddr,
     prepared: Arc<PreparedInbound>,
     tls: Option<crate::tls::ServerTls>,
-    ctx: Arc<Context>,
-    handshake: HandshakePermits,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext {
+        ctx,
+        peer,
+        handshake,
+        stop,
+        force,
+        ..
+    } = conn;
     let local = tcp.local_addr()?;
     let hs_timeout = prepared.handshake_timeout;
 

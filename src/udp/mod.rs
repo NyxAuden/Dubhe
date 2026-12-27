@@ -956,6 +956,101 @@ impl Association {
         }
     }
 
+    #[cfg(feature = "vmess")]
+    async fn resolve_vmess_packetaddr_target(
+        selected: &Selected,
+        dns: &crate::dns::Dns,
+        target: &Target,
+    ) -> io::Result<Target> {
+        match &target.host {
+            Host::Ip(ip) => {
+                if !selected.allows_direct_ip(*ip) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "VMess packetaddr 目标 IP 被出口策略拒绝",
+                    ));
+                }
+                Ok(target.clone())
+            }
+            Host::Domain(_) => {
+                let first = if let Some(addresses) = selected.dial_addresses() {
+                    addresses.into_iter().next()
+                } else {
+                    dns.resolve(target)
+                        .await?
+                        .into_iter()
+                        .find(|address| selected.allows_direct_ip(address.ip()))
+                }
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "VMess packetaddr 目标域名无可用 IP",
+                    )
+                })?;
+                Ok(Target::from(first))
+            }
+        }
+    }
+
+    #[cfg(feature = "trusttunnel")]
+    async fn resolve_trusttunnel_udp_dst(
+        cache: &mut HashMap<String, (IpAddr, Instant)>,
+        selected: &Selected,
+        dns: &crate::dns::Dns,
+        target: &Target,
+    ) -> io::Result<SocketAddr> {
+        const TT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+        const TT_DNS_CACHE_MAX: usize = 64;
+        match &target.host {
+            Host::Ip(ip) => {
+                if !selected.allows_direct_ip(*ip) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "TrustTunnel _udp2 目标 IP 被出口策略拒绝",
+                    ));
+                }
+                Ok(SocketAddr::new(*ip, target.port))
+            }
+            Host::Domain(domain) => {
+                let now = Instant::now();
+                let cached = cache.get(domain).and_then(|(ip, at)| {
+                    (now.duration_since(*at) < TT_DNS_CACHE_TTL && selected.allows_direct_ip(*ip))
+                        .then_some(*ip)
+                });
+                if let Some(ip) = cached {
+                    return Ok(SocketAddr::new(ip, target.port));
+                }
+                let resolved = if let Some(addresses) = selected.dial_addresses() {
+                    addresses.into_iter().next()
+                } else {
+                    dns.resolve(target)
+                        .await?
+                        .into_iter()
+                        .find(|address| selected.allows_direct_ip(address.ip()))
+                }
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "TrustTunnel _udp2 目标域名无可用 IP",
+                    )
+                })?;
+                if cache.len() >= TT_DNS_CACHE_MAX {
+                    cache.retain(|_, (_, at)| now.duration_since(*at) < TT_DNS_CACHE_TTL);
+                }
+                if cache.len() >= TT_DNS_CACHE_MAX
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+                cache.insert(domain.clone(), (resolved.ip(), now));
+                Ok(SocketAddr::new(resolved.ip(), target.port))
+            }
+        }
+    }
+
     async fn send_proxy(
         &mut self,
         selected: &Selected,
@@ -1063,34 +1158,8 @@ impl Association {
             }
             #[cfg(feature = "vmess")]
             Uplink::VmessPacketAddr(writer) => {
-                let resolved_target = match &target.host {
-                    Host::Ip(ip) => {
-                        if !selected.allows_direct_ip(*ip) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "VMess packetaddr 目标 IP 被出口策略拒绝",
-                            ));
-                        }
-                        target.clone()
-                    }
-                    Host::Domain(_) => {
-                        let first = if let Some(addresses) = selected.dial_addresses() {
-                            addresses.into_iter().next()
-                        } else {
-                            dns.resolve(target)
-                                .await?
-                                .into_iter()
-                                .find(|address| selected.allows_direct_ip(address.ip()))
-                        }
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "VMess packetaddr 目标域名无可用 IP",
-                            )
-                        })?;
-                        Target::from(first)
-                    }
-                };
+                let resolved_target =
+                    Self::resolve_vmess_packetaddr_target(selected, &dns, target).await?;
                 let encoded = vmess::encode_packetaddr(&resolved_target, payload)?;
                 writer.packet(&encoded).await?;
                 if flush {
@@ -1150,62 +1219,13 @@ impl Association {
             Uplink::Tuic { sender, .. } => sender.send(target, payload).await?,
             #[cfg(feature = "trusttunnel")]
             Uplink::TrustTunnel(write) => {
-                const TT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
-                const TT_DNS_CACHE_MAX: usize = 64;
-                let dst_addr = match &target.host {
-                    Host::Ip(ip) => {
-                        if !selected.allows_direct_ip(*ip) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "TrustTunnel _udp2 目标 IP 被出口策略拒绝",
-                            ));
-                        }
-                        SocketAddr::new(*ip, target.port)
-                    }
-                    Host::Domain(domain) => {
-                        let now = Instant::now();
-                        let cached = self.tt_dns_cache.get(domain).and_then(|(ip, at)| {
-                            (now.duration_since(*at) < TT_DNS_CACHE_TTL
-                                && selected.allows_direct_ip(*ip))
-                            .then_some(*ip)
-                        });
-                        if let Some(ip) = cached {
-                            SocketAddr::new(ip, target.port)
-                        } else {
-                            let resolved = if let Some(addresses) = selected.dial_addresses() {
-                                addresses.into_iter().next()
-                            } else {
-                                dns.resolve(target)
-                                    .await?
-                                    .into_iter()
-                                    .find(|address| selected.allows_direct_ip(address.ip()))
-                            }
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::AddrNotAvailable,
-                                    "TrustTunnel _udp2 目标域名无可用 IP",
-                                )
-                            })?;
-                            if self.tt_dns_cache.len() >= TT_DNS_CACHE_MAX {
-                                self.tt_dns_cache.retain(|_, (_, at)| {
-                                    now.duration_since(*at) < TT_DNS_CACHE_TTL
-                                });
-                            }
-                            if self.tt_dns_cache.len() >= TT_DNS_CACHE_MAX
-                                && let Some(oldest) = self
-                                    .tt_dns_cache
-                                    .iter()
-                                    .min_by_key(|(_, (_, at))| *at)
-                                    .map(|(k, _)| k.clone())
-                            {
-                                self.tt_dns_cache.remove(&oldest);
-                            }
-                            self.tt_dns_cache
-                                .insert(domain.clone(), (resolved.ip(), now));
-                            SocketAddr::new(resolved.ip(), target.port)
-                        }
-                    }
-                };
+                let dst_addr = Self::resolve_trusttunnel_udp_dst(
+                    &mut self.tt_dns_cache,
+                    selected,
+                    &dns,
+                    target,
+                )
+                .await?;
                 let src_addr = SocketAddr::new(
                     if dst_addr.is_ipv6() {
                         IpAddr::V6(Ipv6Addr::UNSPECIFIED)

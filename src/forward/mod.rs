@@ -1123,31 +1123,22 @@ fn proxy_transport_factory(
                 if has_quic || !udp && proxy.driver.uses_controlled_tls() {
                     return Ok(stream);
                 }
-                if let Some(reality) = &proxy.reality {
-                    let local = stream.local_addr().ok();
-                    let wrapped = reality
-                        .connect_stream(stream, transport_alpn(&proxy))
-                        .await?;
-                    return Ok(Upstream::new(Box::new(wrapped), local));
-                }
-                let Some(tls) = &proxy.tls else {
+                if proxy.reality.is_none() && proxy.tls.is_none() {
                     return Ok(stream);
-                };
-                let local = stream.local_addr().ok();
-                let connector = upstream_tls_connector(tls, &proxy);
-                let wrapped = connector.connect(tls.server_name.clone(), stream).await?;
-                if let Some(expected) = transport_alpn(&proxy) {
-                    let negotiated = wrapped.get_ref().1.alpn_protocol();
-                    if negotiated.is_some_and(|protocol| protocol != expected)
-                        || expected == b"h2" && negotiated != Some(expected)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "上游 ALPN 与配置的传输不一致",
-                        ));
-                    }
                 }
-                Ok(Upstream::new(Box::new(wrapped), local))
+                let local = stream.local_addr().ok();
+                let tls = proxy
+                    .tls
+                    .as_deref()
+                    .map(|tls| (tls, upstream_tls_connector(tls, &proxy)));
+                secure_upstream_stream(
+                    stream,
+                    local,
+                    proxy.reality.as_deref(),
+                    tls,
+                    transport_alpn(&proxy),
+                )
+                .await
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "出站安全层握手超时"))?
@@ -1204,6 +1195,38 @@ fn proxy_transport_factory(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "出站传输握手超时"))?
         })
     })
+}
+
+async fn secure_upstream_stream<S>(
+    stream: S,
+    local: Option<SocketAddr>,
+    reality: Option<&crate::tls::reality_client::RealityClient>,
+    tls: Option<(&crate::tls::ClientTls, tokio_rustls::TlsConnector)>,
+    alpn: Option<&'static [u8]>,
+) -> io::Result<Upstream>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    if let Some(reality) = reality {
+        let wrapped = reality.connect_stream(stream, alpn).await?;
+        return Ok(Upstream::new(Box::new(wrapped), local));
+    }
+    let Some((tls, connector)) = tls else {
+        return Ok(Upstream::new(Box::new(stream), local));
+    };
+    let wrapped = connector.connect(tls.server_name.clone(), stream).await?;
+    if let Some(expected) = alpn {
+        let negotiated = wrapped.get_ref().1.alpn_protocol();
+        if negotiated.is_some_and(|protocol| protocol != expected)
+            || expected == b"h2" && negotiated != Some(expected)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "上游 ALPN 与配置的传输不一致",
+            ));
+        }
+    }
+    Ok(Upstream::new(Box::new(wrapped), local))
 }
 
 fn is_xhttp3(proxy: &ProxyOutbound) -> bool {
@@ -1304,30 +1327,17 @@ fn xhttp_downlink_starter(
                                 let addresses = dns.resolve(&dl.endpoint).await?;
                                 let tcp = dial_addresses(&addresses, attempt).await?;
                                 let local = tcp.local_addr().ok();
-                                if let Some(reality) = &dl.reality {
-                                    let wrapped = reality.connect_stream(tcp, alpn).await?;
-                                    return Ok(Upstream::new(Box::new(wrapped), local));
-                                }
-                                let Some(tls) = &dl.tls else {
+                                if dl.reality.is_none() && dl.tls.is_none() {
                                     return Ok(Upstream::new(Box::new(tcp), local));
-                                };
-                                let connector = dl.tls_connector.clone().unwrap_or_else(|| {
-                                    tokio_rustls::TlsConnector::from(tls.config.clone())
-                                });
-                                let wrapped =
-                                    connector.connect(tls.server_name.clone(), tcp).await?;
-                                if let Some(expected) = alpn {
-                                    let negotiated = wrapped.get_ref().1.alpn_protocol();
-                                    if negotiated.is_some_and(|p| p != expected)
-                                        || expected == b"h2" && negotiated != Some(expected)
-                                    {
-                                        return Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "XHTTP download_settings ALPN 与配置的传输不一致",
-                                        ));
-                                    }
                                 }
-                                Ok(Upstream::new(Box::new(wrapped), local))
+                                let tls = dl.tls.as_deref().map(|tls| {
+                                    let connector = dl.tls_connector.clone().unwrap_or_else(|| {
+                                        tokio_rustls::TlsConnector::from(tls.config.clone())
+                                    });
+                                    (tls, connector)
+                                });
+                                secure_upstream_stream(tcp, local, dl.reality.as_deref(), tls, alpn)
+                                    .await
                             })
                             .await
                             .map_err(|_| {

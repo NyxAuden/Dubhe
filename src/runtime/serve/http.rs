@@ -3,42 +3,39 @@
 use super::super::http;
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn serve_http_tcp(
     stream: TcpStream,
     tag: &str,
     users: &[crate::config::User],
     tls: Option<tls::ServerTls>,
-    ctx: Arc<Context>,
     deadline: Duration,
-    handshake: crate::admission::HandshakePermits,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: crate::plugin::TcpConnectionContext,
 ) -> io::Result<()> {
+    let crate::plugin::TcpConnectionContext {
+        ctx,
+        handshake,
+        stop,
+        force,
+        ..
+    } = conn;
+    let params = HttpH2Params {
+        tag,
+        users,
+        ctx,
+        deadline,
+        handshake,
+        stop,
+        force,
+    };
     match tls {
         Some(tls) => {
             let accepted = timeout(deadline, tls.accept_tcp(stream))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
             let alpn = accepted.alpn_protocol().map(<[u8]>::to_vec);
-            if alpn.as_deref() == Some(b"h2") {
-                return serve_http_h2(
-                    accepted,
-                    HttpH2Params {
-                        tag,
-                        users,
-                        ctx,
-                        deadline,
-                        handshake,
-                        stop,
-                        force,
-                    },
-                )
-                .await;
-            }
-            serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
+            serve_http_accepted(accepted, alpn.as_deref(), params).await
         }
-        None => serve_http_h1(stream, tag, users, ctx, deadline, handshake).await,
+        None => serve_http_accepted(stream, None, params).await,
     }
 }
 
@@ -57,31 +54,47 @@ pub(crate) async fn serve_http<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let params = HttpH2Params {
+        tag,
+        users,
+        ctx,
+        deadline,
+        handshake,
+        stop,
+        force,
+    };
     match tls {
         Some(tls) => {
             let accepted = timeout(deadline, tls.accept(stream))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS 握手超时"))??;
             let alpn = accepted.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-            if alpn.as_deref() == Some(b"h2") {
-                return serve_http_h2(
-                    accepted,
-                    HttpH2Params {
-                        tag,
-                        users,
-                        ctx,
-                        deadline,
-                        handshake,
-                        stop,
-                        force,
-                    },
-                )
-                .await;
-            }
-            serve_http_h1(accepted, tag, users, ctx, deadline, handshake).await
+            serve_http_accepted(accepted, alpn.as_deref(), params).await
         }
-        None => serve_http_h1(stream, tag, users, ctx, deadline, handshake).await,
+        None => serve_http_accepted(stream, None, params).await,
     }
+}
+
+async fn serve_http_accepted<S>(
+    stream: S,
+    alpn: Option<&[u8]>,
+    params: HttpH2Params<'_>,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if alpn == Some(b"h2") {
+        return serve_http_h2(stream, params).await;
+    }
+    serve_http_h1(
+        stream,
+        params.tag,
+        params.users,
+        params.ctx,
+        params.deadline,
+        params.handshake,
+    )
+    .await
 }
 
 pub(in crate::runtime) async fn serve_http_h1<S>(
@@ -158,6 +171,15 @@ where
     serve_http_h2_boxed(Box::new(io), params).await
 }
 
+fn send_empty_status(
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    status: ::http::StatusCode,
+) {
+    let mut response = ::http::Response::new(());
+    *response.status_mut() = status;
+    let _ = respond.send_response(response, true);
+}
+
 async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> io::Result<()> {
     let HttpH2Params {
         tag,
@@ -211,17 +233,11 @@ async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> 
                 let Some(accepted) = accepted else { break };
                 let (request, mut respond) = accepted.map_err(io::Error::other)?;
                 if draining {
-                    let _ = respond.send_response(
-                        Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(()).unwrap(),
-                        true,
-                    );
+                    send_empty_status(&mut respond, StatusCode::SERVICE_UNAVAILABLE);
                     continue;
                 }
                 if request.method() != Method::CONNECT {
-                    let _ = respond.send_response(
-                        Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(()).unwrap(),
-                        true,
-                    );
+                    send_empty_status(&mut respond, StatusCode::METHOD_NOT_ALLOWED);
                     continue;
                 }
                 let auth = request
@@ -239,21 +255,17 @@ async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> 
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                         // 与 H1 的 accept.rs 兜底保持一致：认证失败计入 rejected，并返回 Proxy-Authenticate。
                         ctx.stats.reject();
-                        let _ = respond.send_response(
-                            Response::builder()
-                                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-                                .header("proxy-authenticate", "Basic realm=\"proxy\"")
-                                .body(())
-                                .unwrap(),
-                            true,
+                        let mut response = Response::new(());
+                        *response.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+                        response.headers_mut().insert(
+                            ::http::header::PROXY_AUTHENTICATE,
+                            ::http::HeaderValue::from_static("Basic realm=\"proxy\""),
                         );
+                        let _ = respond.send_response(response, true);
                         continue;
                     }
                     Err(_) => {
-                        let _ = respond.send_response(
-                            Response::builder().status(StatusCode::BAD_REQUEST).body(()).unwrap(),
-                            true,
-                        );
+                        send_empty_status(&mut respond, StatusCode::BAD_REQUEST);
                         continue;
                     }
                 };
@@ -267,28 +279,19 @@ async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> 
                 let target = match authority.as_deref().map(http::authority_target) {
                     Some(Ok(target)) => target,
                     _ => {
-                        let _ = respond.send_response(
-                            Response::builder().status(StatusCode::BAD_REQUEST).body(()).unwrap(),
-                            true,
-                        );
+                        send_empty_status(&mut respond, StatusCode::BAD_REQUEST);
                         continue;
                     }
                 };
                 // 准入必须在**任何**最终响应之前：H2 已经发出的 200 无法被
                 // 后续 403 替代，客户端只会看到成功。
                 if !ctx.stats.admit_user(tag, user.as_deref()) {
-                    let _ = respond.send_response(
-                        Response::builder().status(StatusCode::FORBIDDEN).body(()).unwrap(),
-                        true,
-                    );
+                    send_empty_status(&mut respond, StatusCode::FORBIDDEN);
                     continue;
                 }
                 let Ok(stream_slot) = stream_slots.clone().try_acquire_owned() else {
                     ctx.stats.reject();
-                    let _ = respond.send_response(
-                        Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(()).unwrap(),
-                        true,
-                    );
+                    send_empty_status(&mut respond, StatusCode::SERVICE_UNAVAILABLE);
                     continue;
                 };
                 let tag = tag.to_owned();
@@ -302,20 +305,13 @@ async fn serve_http_h2_boxed(io: Box<dyn tls::Io>, params: HttpH2Params<'_>) -> 
                             let upstream = match ctx.connect(&tag, &target).await {
                                 Ok(upstream) => upstream,
                                 Err(_) => {
-                                    let _ = respond.send_response(
-                                        Response::builder()
-                                            .status(StatusCode::BAD_GATEWAY)
-                                            .body(())
-                                            .unwrap(),
-                                        true,
-                                    );
+                                    send_empty_status(&mut respond, StatusCode::BAD_GATEWAY);
                                     return Ok(());
                                 }
                             };
-                            let send = match respond.send_response(
-                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
-                                false,
-                            ) {
+                            let mut ok = Response::new(());
+                            *ok.status_mut() = StatusCode::OK;
+                            let send = match respond.send_response(ok, false) {
                                 Ok(send) => send,
                                 Err(_) => return Ok(()),
                             };

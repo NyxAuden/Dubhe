@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{Inbound, V2rayHttp},
     forward::Context,
+    plugin::TcpConnectionContext,
     protocol::vmess,
     transport::{
         httpupgrade::read_head,
@@ -33,18 +34,20 @@ use crate::{
 
 const MAX_HEADERS: usize = 64;
 
-// 入站入口的固定句柄集合；每个入口签名都保持一致。
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
     inbound: Arc<Inbound>,
     tls: Option<crate::tls::ServerTls>,
     vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
-    handshake: crate::admission::HandshakePermits,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext {
+        ctx,
+        handshake,
+        stop,
+        force,
+        ..
+    } = conn;
     let http = http_config(&inbound)?.clone();
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     match tls {

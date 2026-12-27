@@ -11,29 +11,33 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderValue, Response, StatusCode};
 use tokio::net::TcpStream;
+#[cfg(test)]
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
-use tokio_util::sync::CancellationToken;
 
 use crate::config::Inbound;
 use crate::forward::Context;
+use crate::plugin::TcpConnectionContext;
 use crate::protocol::http as proxy_http;
 use crate::transport::h2_stream::{H2Reader, H2Writer, Tunnel};
 use crate::transport::http_connect::h2_server::{H2ServerOptions, serve_h2};
 
 mod h1;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<Inbound>,
     tls: Option<crate::tls::ServerTls>,
-    ctx: Arc<Context>,
-    handshake: crate::admission::HandshakePermits,
-    global_streams: Arc<Semaphore>,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext {
+        ctx,
+        handshake,
+        grpc_slots: global_streams,
+        stop,
+        force,
+        ..
+    } = conn;
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let acceptor = tls.ok_or_else(|| io::Error::other("Naive 入口需要 TLS"))?;
     let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))

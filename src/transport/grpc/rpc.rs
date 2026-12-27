@@ -75,12 +75,6 @@ impl RpcScope {
         self.tasks.spawn(future);
     }
 
-    /// 失败/取消：终止局部任务并真实join，随后随scope drop归还许可与gauge。
-    async fn abort_and_join(&mut self) {
-        self.tasks.abort_all();
-        while self.tasks.join_next().await.is_some() {}
-    }
-
     /// 成功：有限等待局部任务自然结束。
     async fn finish(&mut self, grace: Duration) {
         let _ = timeout(grace, async {
@@ -307,7 +301,7 @@ async fn run_rpc(
             ctx.stats.reject();
         }
         // 认证或业务失败：终止并join局部任务，让对端看到显式失败而非成功trailers。
-        scope.abort_and_join().await;
+        crate::util::abort_and_join(&mut scope.tasks).await;
         return;
     }
     scope.finish(Duration::from_secs(5)).await;

@@ -13,11 +13,8 @@ use super::{
     ShadowsocksMethod, SnellClientOptions, SudokuHttpMask, TuicClientOptions, TuicUdpRelayMode,
     V2rayQuic, VlessFlow, XhttpPadding,
     inbound::{deserialize_unique_object, parse_spec, take_optional_non_null, take_required},
+    is_false,
 };
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0

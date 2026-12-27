@@ -7,7 +7,6 @@ use h2::server::SendResponse;
 use http::{Method, Response, StatusCode};
 use tokio::{
     net::TcpStream,
-    sync::Semaphore,
     time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -15,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{Inbound, InboundSpec},
     forward::Context,
+    plugin::TcpConnectionContext,
     transport::{
         h2_stream::{H2Reader, H2Writer, Tunnel},
         http_connect::h2_server::{H2ServerOptions, serve_h2},
@@ -31,17 +31,20 @@ use crate::{
 const INITIAL_STREAM_WINDOW: u32 = 1 << 20;
 const INITIAL_CONN_WINDOW: u32 = 4 << 20;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<Inbound>,
     tls: Option<crate::tls::ServerTls>,
-    ctx: Arc<Context>,
-    handshake: crate::admission::HandshakePermits,
-    global_streams: Arc<Semaphore>,
-    stop: CancellationToken,
-    force: CancellationToken,
+    conn: TcpConnectionContext,
 ) -> io::Result<()> {
+    let TcpConnectionContext {
+        ctx,
+        handshake,
+        grpc_slots: global_streams,
+        stop,
+        force,
+        ..
+    } = conn;
     let deadline = Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
     let acceptor = tls.ok_or_else(|| io::Error::other("TrustTunnel 入口需要 TLS"))?;
     let accepted = timeout_at(deadline, acceptor.accept_tcp(stream))

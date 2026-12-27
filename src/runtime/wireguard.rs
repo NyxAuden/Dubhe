@@ -91,33 +91,22 @@ impl crate::transport::wireguard_server::RelayUdp for WireguardRoutedUdp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn wireguard_server_config(
     index: usize,
-    private_key: &str,
-    addresses: &[String],
-    peers: &[crate::config::WireguardServerPeerOptions],
-    mtu: Option<u16>,
-    max_peers: Option<usize>,
-    max_tcp_connections: Option<usize>,
-    max_udp_associations: Option<usize>,
-    max_queued_datagrams: Option<usize>,
-    max_handshake_inits_per_sec: Option<u32>,
-    peer_idle_timeout_secs: Option<u64>,
-    amnezia: Option<&crate::config::AmneziaWgOptions>,
+    wg: &crate::config::WireguardInbound,
 ) -> Result<crate::transport::wireguard_server::WireguardServerConfig> {
     use crate::transport::wireguard_server::{WireguardPeerConfig, WireguardServerConfig};
 
-    let private_key = crate::config::parse_wireguard_key(private_key)
+    let private_key = crate::config::parse_wireguard_key(&wg.private_key)
         .ok_or_else(|| anyhow::anyhow!("入口 {index} WireGuard private_key 无效"))?;
-    let mut local_addresses = Vec::with_capacity(addresses.len());
-    for value in addresses {
+    let mut local_addresses = Vec::with_capacity(wg.address.len());
+    for value in &wg.address {
         local_addresses.push(value.parse::<IpNet>().map_err(|_| {
             anyhow::anyhow!("入口 {index} WireGuard address 不是有效 CIDR: {value}")
         })?);
     }
-    let mut parsed_peers = Vec::with_capacity(peers.len());
-    for (peer_index, peer) in peers.iter().enumerate() {
+    let mut parsed_peers = Vec::with_capacity(wg.peers.len());
+    for (peer_index, peer) in wg.peers.iter().enumerate() {
         let public_key = crate::config::parse_wireguard_key(&peer.public_key)
             .ok_or_else(|| anyhow::anyhow!("入口 {index} peers[{peer_index}] public_key 无效"))?;
         let preshared_key = match &peer.preshared_key {
@@ -142,14 +131,14 @@ pub(super) fn wireguard_server_config(
     }
     let mut config = WireguardServerConfig::new(private_key, local_addresses);
     config.peers = parsed_peers;
-    config.mtu = mtu.map(usize::from).unwrap_or(1420);
-    config.max_peers = max_peers.unwrap_or(256);
-    config.max_tcp_connections = max_tcp_connections.unwrap_or(256);
-    config.max_udp_associations = max_udp_associations.unwrap_or(256);
-    config.max_queued_datagrams = max_queued_datagrams.unwrap_or(1024);
-    config.max_handshake_inits_per_sec = max_handshake_inits_per_sec.unwrap_or(50);
-    config.peer_idle_timeout = Duration::from_secs(peer_idle_timeout_secs.unwrap_or(300));
-    config.amnezia = match amnezia {
+    config.mtu = wg.mtu.map(usize::from).unwrap_or(1420);
+    config.max_peers = wg.max_peers.unwrap_or(256);
+    config.max_tcp_connections = wg.max_tcp_connections.unwrap_or(256);
+    config.max_udp_associations = wg.max_udp_associations.unwrap_or(256);
+    config.max_queued_datagrams = wg.max_queued_datagrams.unwrap_or(1024);
+    config.max_handshake_inits_per_sec = wg.max_handshake_inits_per_sec.unwrap_or(50);
+    config.peer_idle_timeout = Duration::from_secs(wg.peer_idle_timeout_secs.unwrap_or(300));
+    config.amnezia = match wg.amnezia.as_ref() {
         Some(a) => {
             let (h1_min, h1_max) = a.h1.parse_range()?;
             let (h2_min, h2_max) = a.h2.parse_range()?;
