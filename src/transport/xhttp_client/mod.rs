@@ -319,7 +319,6 @@ pub(crate) async fn connect_h1_with_downlink_tracked(
                 &shared,
                 h1_stream_up_manager(
                     initial,
-                    opener,
                     options.clone(),
                     session,
                     rx,
@@ -380,24 +379,7 @@ where
     let mode = effective_mode(options.mode, downlink.is_some());
     let shared = Shared::new();
     let lifetime = Lifetime::new(&shared);
-    let progress = Arc::new(H2Progress::default());
-    let stream = FlushIo {
-        inner: stream,
-        progress: progress.clone(),
-    };
-    let (send_request, connection) = bounded(async {
-        h2::client::Builder::new()
-            .initial_window_size(H2_INITIAL_WINDOW)
-            .initial_connection_window_size(H2_INITIAL_WINDOW)
-            .max_frame_size(H2_MAX_FRAME)
-            .max_header_list_size(MAX_HEAD as u32)
-            .max_concurrent_streams(H2_MAX_CONCURRENT)
-            .handshake::<_, H2Data>(stream)
-            .await
-            .map_err(h2_error)
-    })
-    .await?;
-    let driver_progress = progress.clone();
+    let (client, connection, driver_progress) = h2_handshake(stream).await?;
     spawn_io(tracker, &shared, async move {
         tokio::pin!(connection);
         poll_fn(|cx| {
@@ -411,33 +393,7 @@ where
             "XHTTP/2连接已结束",
         ))
     });
-    match mode {
-        Mode::StreamOne => {
-            h2_stream_one(send_request, options, shared, lifetime, progress, tracker).await
-        }
-        Mode::StreamUp => {
-            h2_stream_up(
-                send_request,
-                options,
-                downlink,
-                shared,
-                lifetime,
-                progress,
-                tracker,
-            )
-            .await
-        }
-        Mode::PacketUp => h2_packet_up(
-            send_request,
-            options,
-            downlink,
-            shared,
-            lifetime,
-            progress,
-            tracker,
-        ),
-        Mode::Auto => unreachable!("auto已归一化"),
-    }
+    hx_connect(client, mode, options, downlink, shared, lifetime, tracker).await
 }
 
 pub(crate) async fn connect_h3_with_downlink_tracked(
@@ -451,37 +407,12 @@ pub(crate) async fn connect_h3_with_downlink_tracked(
     lifetime.quic = Some(connection.clone());
     validate_options(options)?;
     let mode = effective_mode(options.mode, downlink.is_some());
-    let handshake = connection
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "XHTTP/3缺少真实TLS握手信息"))?;
-    if handshake.protocol.as_deref() != Some(b"h3".as_slice()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP/3协商ALPN不是h3",
-        ));
-    }
-    let mut builder = h3::client::builder();
-    builder.max_field_section_size(MAX_HEAD as u64);
-    let (mut driver, send_request) = bounded(async {
-        builder
-            .build::<_, OpenStreams, Bytes>(h3_quinn::Connection::new(connection))
-            .await
-            .map_err(h3_error)
-    })
-    .await?;
+    let (mut driver, client) = h3_handshake(connection, "XHTTP/3").await?;
     spawn_io(tracker, &shared, async move {
         // 此vendor的poll_close/wait_idle返回ConnectionError，而非Result。
         Err(h3_error(driver.wait_idle().await))
     });
-    match mode {
-        Mode::StreamOne => h3_stream_one(send_request, options, shared, lifetime, tracker).await,
-        Mode::StreamUp => {
-            h3_stream_up(send_request, options, downlink, shared, lifetime, tracker).await
-        }
-        Mode::PacketUp => h3_packet_up(send_request, options, downlink, shared, lifetime, tracker),
-        Mode::Auto => unreachable!("auto已归一化"),
-    }
+    hx_connect(client, mode, options, downlink, shared, lifetime, tracker).await
 }
 
 /// 在独立连接上执行 HTTP/1.1 `GET {path}/{session}` 下行（供 `download_settings` 使用）。
@@ -507,24 +438,7 @@ pub(crate) async fn run_h2_downlink(
 ) -> io::Result<()> {
     validate_options(&options)?;
     let stream = bounded(opener()).await?;
-    let progress = Arc::new(H2Progress::default());
-    let stream = FlushIo {
-        inner: stream,
-        progress: progress.clone(),
-    };
-    let (send_request, connection) = bounded(async {
-        h2::client::Builder::new()
-            .initial_window_size(H2_INITIAL_WINDOW)
-            .initial_connection_window_size(H2_INITIAL_WINDOW)
-            .max_frame_size(H2_MAX_FRAME)
-            .max_header_list_size(MAX_HEAD as u32)
-            .max_concurrent_streams(H2_MAX_CONCURRENT)
-            .handshake::<_, H2Data>(stream)
-            .await
-            .map_err(h2_error)
-    })
-    .await?;
-    let driver_progress = progress.clone();
+    let (client, connection, driver_progress) = h2_handshake(stream).await?;
     let driver_cancel = CancellationToken::new();
     let cancel_driver = driver_cancel.clone();
     tracker.spawn(async move {
@@ -538,7 +452,7 @@ pub(crate) async fn run_h2_downlink(
             }) => {}
         }
     });
-    let result = h2_downlink_get(send_request, &options, &session, out, retry).await;
+    let result = hx_downlink_get(client, &options, &session, out, retry).await;
     driver_cancel.cancel();
     result
 }
@@ -553,27 +467,7 @@ pub(crate) async fn run_h3_downlink(
     tracker: TaskTracker,
 ) -> io::Result<()> {
     validate_options(&options)?;
-    let handshake = connection
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "XHTTP/3下行缺少真实TLS握手信息")
-        })?;
-    if handshake.protocol.as_deref() != Some(b"h3".as_slice()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP/3下行协商ALPN不是h3",
-        ));
-    }
-    let mut builder = h3::client::builder();
-    builder.max_field_section_size(MAX_HEAD as u64);
-    let (mut driver, send_request) = bounded(async {
-        builder
-            .build::<_, OpenStreams, Bytes>(h3_quinn::Connection::new(connection.clone()))
-            .await
-            .map_err(h3_error)
-    })
-    .await?;
+    let (mut driver, client) = h3_handshake(connection.clone(), "XHTTP/3下行").await?;
     let driver_cancel = CancellationToken::new();
     let cancel_driver = driver_cancel.clone();
     tracker.spawn(async move {
@@ -583,7 +477,7 @@ pub(crate) async fn run_h3_downlink(
             _ = driver.wait_idle() => {}
         }
     });
-    let result = h3_downlink_get(send_request, &options, &session, out, retry).await;
+    let result = hx_downlink_get(client, &options, &session, out, retry).await;
     driver_cancel.cancel();
     connection.close(0u32.into(), b"XHTTP downlink done");
     result
@@ -593,10 +487,12 @@ use crate::transport::h2_progress::{FlushIo, H2Data, H2Progress};
 mod http1;
 mod http2;
 mod http3;
+mod mux;
 
 use http1::*;
 use http2::*;
 use http3::*;
+use mux::*;
 
 // ---------------------------------------------------------------------------
 // 公共字节流适配
@@ -889,43 +785,26 @@ fn h1_request(
     Ok(head)
 }
 
-fn h2_request(
+fn http_request(
     method: Method,
     options: &ClientOptions,
     session: Option<&str>,
     seq: Option<u64>,
+    force_https: bool,
 ) -> io::Result<Request<()>> {
     let path = target_path(options, session, seq)?;
     let host = options.host.as_deref().unwrap_or("localhost");
-    let uri = format!(
-        "{}://{host}{path}",
-        if options.h3 { "https" } else { "http" }
-    );
+    let scheme = if force_https || options.h3 {
+        "https"
+    } else {
+        "http"
+    };
+    let uri = format!("{scheme}://{host}{path}");
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in &options.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
     builder.body(()).map_err(|_| invalid("XHTTP请求头非法"))
-}
-
-fn h3_request(
-    method: Method,
-    options: &ClientOptions,
-    session: Option<&str>,
-    seq: Option<u64>,
-) -> io::Result<Request<()>> {
-    let mut request = h2_request(method, options, session, seq)?;
-    let host = options.host.as_deref().unwrap_or("localhost");
-    let path = request
-        .uri()
-        .path_and_query()
-        .ok_or_else(|| invalid("XHTTP路径非法"))?
-        .as_str()
-        .to_owned();
-    *request.uri_mut() = format!("https://{host}{path}")
-        .parse()
-        .map_err(|_| invalid("XHTTP/3 URI非法"))?;
-    Ok(request)
 }
 
 fn validate_options(options: &ClientOptions) -> io::Result<()> {

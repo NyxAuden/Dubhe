@@ -69,7 +69,17 @@ pub(crate) async fn serve_quic(
                     let auth = crate::admission::AuthSlot::new(
                         crate::admission::HandshakePermits::new(handshake, Some(ip_guard)),
                     );
-                    let _ = serve_h3_connection(connection, config, vmess, ctx, shared, pool, stop, force, auth, deadline).await;
+                    let args = ServeConnArgs {
+                        config,
+                        vmess,
+                        ctx,
+                        pool,
+                        absolute: deadline,
+                        stop,
+                        force,
+                        auth,
+                    };
+                    let _ = serve_h3_connection(connection, args, shared).await;
                 }));
             }
             Some(_) = tasks.join_next() => {}
@@ -118,18 +128,10 @@ pub(super) fn quic_server_config(
 }
 
 /// 单个 QUIC 连接内的 HTTP/3 请求循环。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_h3_connection(
     connection: quinn::Connection,
-    config: Arc<Inbound>,
-    vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
+    args: ServeConnArgs,
     shared: Arc<crate::forward::SharedContext>,
-    pool: Arc<Pool>,
-    stop: CancellationToken,
-    force: CancellationToken,
-    auth: crate::admission::AuthSlot,
-    absolute: Instant,
 ) -> io::Result<()> {
     struct CloseQuic(quinn::Connection);
     impl Drop for CloseQuic {
@@ -138,7 +140,7 @@ pub(super) async fn serve_h3_connection(
         }
     }
     let _close = CloseQuic(connection.clone());
-    let max_header_bytes = match &config.transport {
+    let max_header_bytes = match &args.config.transport {
         Some(crate::config::InboundTransport::Xhttp(x)) => {
             (x.server_max_header_bytes() as u64).max(16 * 1024)
         }
@@ -147,41 +149,49 @@ pub(super) async fn serve_h3_connection(
     let mut h3_builder = h3::server::builder();
     h3_builder.max_field_section_size(max_header_bytes);
     let mut connection = timeout_at(
-        absolute,
+        args.absolute,
         h3_builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
     )
     .await
     .map_err(|_| auth_timeout())?
     .map_err(h3_error)?;
-    let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let duration = Duration::from_millis(args.ctx.limits.handshake_timeout_ms);
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
             biased;
-            _ = force.cancelled() => break,
-            _ = stop.cancelled() => break,
-            _ = tokio::time::sleep_until(absolute), if auth.pending() => {
-                if auth.pending() { return Err(auth_timeout()); }
+            _ = args.force.cancelled() => break,
+            _ = args.stop.cancelled() => break,
+            _ = tokio::time::sleep_until(args.absolute), if args.auth.pending() => {
+                if args.auth.pending() { return Err(auth_timeout()); }
             }
             Some(_) = streams.join_next() => {}
             accepted = connection.accept() => {
                 let Some(resolver) = accepted.map_err(h3_error)? else { break };
                 if streams.len() >= H3_MAX_BIDI_STREAMS as usize {
-                    metrics_reject(&ctx);
+                    metrics_reject(&args.ctx);
                     continue;
                 }
-                let deadline = if auth.pending() { absolute } else { Instant::now() + duration };
-                let config = config.clone();
-                let vmess = vmess.clone();
-                let ctx = shared.snapshot_or(&ctx);
-                let pool = pool.clone();
-                let auth = auth.clone();
+                let deadline = if args.auth.pending() { args.absolute } else { Instant::now() + duration };
+                let config = args.config.clone();
+                let vmess = args.vmess.clone();
+                let ctx = shared.snapshot_or(&args.ctx);
+                let pool = args.pool.clone();
+                let auth = args.auth.clone();
                 let tracker = ctx.children.clone();
                 streams.spawn(tracker.track_future(async move {
+                    let env = XhttpServeCtx {
+                        config: &config,
+                        vmess: &vmess,
+                        ctx: &ctx,
+                        pool: &pool,
+                        absolute: deadline,
+                        auth: &auth,
+                    };
                     let result = async {
                         let (request, stream) = timeout_at(deadline, resolver.resolve_request())
                             .await.map_err(|_| auth_timeout())?.map_err(h3_error)?;
-                        handle_h3(request, stream, &config, &vmess, &ctx, &pool, deadline, &auth).await
+                        handle_h3(request, stream, &env).await
                     }.await;
                     if let Err(error) = result {
                         metrics_reject(&ctx);
@@ -191,7 +201,7 @@ pub(super) async fn serve_h3_connection(
             }
         }
     }
-    let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+    let shutdown = Duration::from_millis(args.ctx.limits.shutdown_timeout_ms);
     let _ = timeout(shutdown, connection.shutdown(0)).await;
     let _ = timeout(shutdown, async {
         while streams.join_next().await.is_some() {}
@@ -207,231 +217,191 @@ pub(super) async fn serve_h3_connection(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn read_h3_upload<S: h3::quic::RecvStream>(
+    recv: &mut RequestStream<S, Bytes>,
+    lane: &Session,
+) -> io::Result<()> {
+    while let Some(mut chunk) = recv.recv_data().await.map_err(h3_error)? {
+        while chunk.has_remaining() {
+            let bytes = chunk.chunk();
+            let take = bytes.len().min(STREAM_CHUNK);
+            lane.push_with_budget(&bytes[..take]).await?;
+            chunk.advance(take);
+        }
+    }
+    Ok(())
+}
+
+impl KeepaliveSink for RequestStream<H3SendStream<Bytes>, Bytes> {
+    async fn send_keepalive(&mut self, delay: Duration, xhttp: &Xhttp) -> io::Result<()> {
+        tokio::time::sleep(delay).await;
+        let pad = random_padding_bytes(xhttp)?;
+        self.send_data(Bytes::from(pad)).await.map_err(h3_error)
+    }
+}
+
+async fn dispatch_h3<R: AsyncRead + Unpin + Send + 'static>(
+    mut stream: RequestStream<BidiStream<Bytes>, Bytes>,
+    xhttp: &Xhttp,
+    env: &XhttpServeCtx<'_>,
+    lane: Option<&Session>,
+    make_reader: impl FnOnce(RequestStream<h3_quinn::RecvStream, Bytes>) -> R,
+) -> io::Result<()> {
+    timeout_at(env.absolute, stream.send_response(response_head(xhttp)?))
+        .await
+        .map_err(|_| auth_timeout())?
+        .map_err(h3_error)?;
+    let (send, recv) = stream.split();
+    let (tx, out) = mpsc::channel::<Bytes>(8);
+    let cancelled = h3_cancelled(send.quic_stream().stopped());
+    let writer =
+        tokio_util::task::AbortOnDropHandle::new(env.ctx.children.spawn(pump_h3(send, out)));
+    let tunnel = Tunnel::new(make_reader(recv), H3Sender::new(tx));
+    tokio::select! {
+        biased;
+        _ = cancelled => return Err(closed()),
+        result = dispatch_ctx(tunnel, env, lane, Some(env.auth)) => result?,
+    }
+    timeout(
+        Duration::from_millis(env.ctx.limits.handshake_timeout_ms),
+        writer,
+    )
+    .await
+    .map_err(|_| auth_timeout())?
+    .map_err(io::Error::other)?
+}
+
 pub(super) async fn handle_h3(
     request: http::Request<()>,
     mut stream: RequestStream<BidiStream<Bytes>, Bytes>,
-    config: &Inbound,
-    vmess: &Option<Arc<vmess::Prepared>>,
-    ctx: &Arc<Context>,
-    pool: &Arc<Pool>,
-    absolute: Instant,
-    auth: &crate::admission::AuthSlot,
+    env: &XhttpServeCtx<'_>,
 ) -> io::Result<()> {
-    let xhttp = xhttp_config(config)?;
+    let xhttp = xhttp_config(env.config)?;
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
-    let (session, seq) = extract_meta(xhttp, &path, &query, request.headers())?;
-    validate_host(
+    let authority = request.uri().authority().map(|a| a.as_str());
+    let action = match classify_request(
         xhttp,
+        request.method(),
+        &path,
+        &query,
         request.headers(),
-        request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str()),
-    )?;
-    if is_cors_preflight(request.method(), request.headers()) {
-        if let Ok(head) = cors_preflight_head(xhttp) {
-            let _ = timeout_at(absolute, async {
-                stream.send_response(head).await?;
-                stream.finish().await
-            })
-            .await;
-        }
-        return Ok(());
-    }
-    padding(xhttp, &query, request.headers())?;
-    if !mode_allows(xhttp, request.method(), session.is_some(), seq.is_some()) {
-        reject_h3(&mut stream, xhttp, StatusCode::BAD_REQUEST, absolute).await;
-        return Ok(());
-    }
-    if *request.method() == Method::GET {
-        let (Some(session_id), None) = (session, seq) else {
-            reject_h3(&mut stream, xhttp, StatusCode::BAD_REQUEST, absolute).await;
+        authority,
+    ) {
+        Ok(action) => action,
+        Err(status) => {
+            metrics_reject(env.ctx);
+            reject_h3(&mut stream, xhttp, status, env.absolute).await;
             return Ok(());
-        };
-        let lane = match pool.get(&session_id) {
-            Some(lane) => lane,
-            None => pool.open(session_id.clone())?,
-        };
-        let Some(rx) = lane.take_reader() else {
-            reject_h3(&mut stream, xhttp, StatusCode::CONFLICT, absolute).await;
-            return Ok(());
-        };
-        let _session = lane.claim(pool)?;
-        timeout_at(absolute, stream.send_response(response_head(xhttp)?))
-            .await
-            .map_err(|_| auth_timeout())?
-            .map_err(h3_error)?;
-        let (send, recv) = stream.split();
-        let (tx, out) = mpsc::channel::<Bytes>(8);
-        let cancelled = h3_cancelled(send.quic_stream().stopped());
-        // recv 只用于保持请求句柄存活到下行结束，不读取客户端请求体。
-        let writer = tokio_util::task::AbortOnDropHandle::new(ctx.children.spawn(async move {
-            let _recv = recv;
-            pump_h3(send, out).await
-        }));
-        let tunnel = Tunnel::new(ChannelReader::new(rx, &lane), H3Sender::new(tx));
-        let relay = dispatch(
-            tunnel,
-            config,
-            vmess,
-            ctx,
-            absolute,
-            Some(&lane),
-            Some(auth),
-        );
-        tokio::select! {
-            biased;
-            _ = cancelled => return Err(closed()),
-            result = relay => result?,
         }
-        timeout(
-            Duration::from_millis(ctx.limits.handshake_timeout_ms),
-            writer,
-        )
-        .await
-        .map_err(|_| auth_timeout())?
-        .map_err(io::Error::other)?
-    } else if is_uplink_method(request.method(), request.headers()) {
-        if session.is_none() {
-            timeout_at(absolute, stream.send_response(response_head(xhttp)?))
-                .await
-                .map_err(|_| auth_timeout())?
-                .map_err(h3_error)?;
-            let (send, recv) = stream.split();
-            let (tx, out) = mpsc::channel::<Bytes>(8);
-            let cancelled = h3_cancelled(send.quic_stream().stopped());
-            let writer =
-                tokio_util::task::AbortOnDropHandle::new(ctx.children.spawn(pump_h3(send, out)));
-            let tunnel = Tunnel::new(H3Reader::new(recv), H3Sender::new(tx));
-            tokio::select! {
-                biased;
-                _ = cancelled => return Err(closed()),
-                result = dispatch(tunnel, config, vmess, ctx, absolute, None, Some(auth)) => result?,
+    };
+    match action {
+        XhttpAction::CorsPreflight => {
+            if let Ok(head) = cors_preflight_head(xhttp) {
+                let _ = timeout_at(env.absolute, async {
+                    stream.send_response(head).await?;
+                    stream.finish().await
+                })
+                .await;
             }
-            return timeout(
-                Duration::from_millis(ctx.limits.handshake_timeout_ms),
-                writer,
-            )
-            .await
-            .map_err(|_| auth_timeout())?
-            .map_err(io::Error::other)?;
+            Ok(())
         }
-        let Some(session_id) = session else {
-            reject_h3(&mut stream, xhttp, StatusCode::BAD_REQUEST, absolute).await;
-            return Ok(());
-        };
-        if seq.is_none() {
-            let lane = match pool.get(&session_id) {
-                Some(lane) => lane,
-                None => pool.open(session_id.clone())?,
-            };
-            if !lane.attach_upload(auth) {
-                reject_h3(&mut stream, xhttp, StatusCode::CONFLICT, absolute).await;
+        XhttpAction::DownlinkGet(session_id) => {
+            let Some((lane, rx)) = open_downlink_lane(env.pool, session_id)? else {
+                reject_h3(&mut stream, xhttp, StatusCode::CONFLICT, env.absolute).await;
                 return Ok(());
-            }
+            };
+            let _session = lane.claim(env.pool)?;
+            // recv 只用于保持请求句柄存活到下行结束，不读取客户端请求体。
+            let mut hold_recv = None;
+            dispatch_h3(stream, xhttp, env, Some(&lane), |recv| {
+                hold_recv = Some(recv);
+                ChannelReader::new(rx, &lane)
+            })
+            .await
+        }
+        XhttpAction::StreamOne => dispatch_h3(stream, xhttp, env, None, H3Reader::new).await,
+        XhttpAction::StreamUp(session_id) => {
+            let Some(lane) = open_stream_up_lane(env.pool, session_id, env.auth)? else {
+                reject_h3(&mut stream, xhttp, StatusCode::CONFLICT, env.absolute).await;
+                return Ok(());
+            };
+            let handshake_ms = Duration::from_millis(env.ctx.limits.handshake_timeout_ms);
             if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
-                let response = status_head(xhttp, StatusCode::OK)?;
-                timeout_at(absolute, stream.send_response(response))
-                    .await
-                    .map_err(|_| auth_timeout())?
-                    .map_err(h3_error)?;
+                let send_res = async {
+                    let response = status_head(xhttp, StatusCode::OK)?;
+                    timeout_at(env.absolute, stream.send_response(response))
+                        .await
+                        .map_err(|_| auth_timeout())?
+                        .map_err(h3_error)
+                }
+                .await;
+                if let Err(error) = send_res {
+                    lane.end_upload();
+                    return Err(error);
+                }
                 let (mut send, mut recv) = stream.split();
                 let cancelled = h3_cancelled(send.quic_stream().stopped());
-                let upload = async {
-                    while let Some(mut chunk) = recv.recv_data().await.map_err(h3_error)? {
-                        while chunk.has_remaining() {
-                            let bytes = chunk.chunk();
-                            let take = bytes.len().min(STREAM_CHUNK);
-                            lane.push_with_budget(&bytes[..take]).await?;
-                            chunk.advance(take);
-                        }
-                    }
-                    Ok(())
-                };
-                let keepalive = async {
-                    loop {
-                        let delay = random_stream_up_interval(secs_range)?;
-                        tokio::time::sleep(delay).await;
-                        let pad = random_padding_bytes(xhttp)?;
-                        send.send_data(Bytes::from(pad)).await.map_err(h3_error)?;
-                    }
-                };
-                drive_upload(&lane, absolute, async {
+                drive_upload(&lane, env.absolute, async {
                     tokio::select! {
                         biased;
                         _ = cancelled => Err(closed()),
-                        result = keepalive => result,
-                        result = upload => result,
+                        result = run_stream_up_keepalive(secs_range, xhttp, &mut send) => result,
+                        result = read_h3_upload(&mut recv, &lane) => result,
                     }
                 })
                 .await?;
-                let deadline =
-                    Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
-                let _ = timeout_at(deadline, send.finish()).await;
+                let _ = timeout_at(Instant::now() + handshake_ms, send.finish()).await;
             } else {
                 let cancelled = h3_cancelled(stream.quic_stream().stopped());
-                drive_upload(&lane, absolute, async {
-                    let upload = async {
-                        while let Some(mut chunk) = stream.recv_data().await.map_err(h3_error)? {
-                            while chunk.has_remaining() {
-                                let bytes = chunk.chunk();
-                                let take = bytes.len().min(STREAM_CHUNK);
-                                lane.push_with_budget(&bytes[..take]).await?;
-                                chunk.advance(take);
-                            }
-                        }
-                        Ok(())
-                    };
+                drive_upload(&lane, env.absolute, async {
                     tokio::select! {
                         biased;
                         _ = cancelled => Err(closed()),
-                        result = upload => result,
+                        result = read_h3_upload(&mut stream, &lane) => result,
                     }
                 })
                 .await?;
-                let deadline =
-                    Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms);
-                timeout_at(deadline, finish_h3(&mut stream, xhttp))
+                timeout_at(Instant::now() + handshake_ms, finish_h3(&mut stream, xhttp))
                     .await
                     .map_err(|_| auth_timeout())?;
             }
-            return Ok(());
+            Ok(())
         }
-        let Some(seq) = seq else {
-            reject_h3(&mut stream, xhttp, StatusCode::BAD_REQUEST, absolute).await;
-            return Ok(());
-        };
-        let cancelled = h3_cancelled(stream.quic_stream().stopped());
-        let upload = async {
-            let result = async {
-                let mut packet = PacketBody::new(&pool.buffer_bytes, xhttp, request.headers())?;
-                while let Some(chunk) = stream.recv_data().await.map_err(h3_error)? {
-                    packet.append(chunk)?;
+        XhttpAction::PacketUp { session, seq } => {
+            let cancelled = h3_cancelled(stream.quic_stream().stopped());
+            let upload = async {
+                let result = async {
+                    let mut packet =
+                        PacketBody::new(&env.pool.buffer_bytes, xhttp, request.headers())?;
+                    while let Some(chunk) = stream.recv_data().await.map_err(h3_error)? {
+                        packet.append(chunk)?;
+                    }
+                    let lane = env.pool.open(session)?;
+                    lane.push_seq(seq, packet.chunk, packet.limit, Some(env.auth))
+                        .await
                 }
-                let lane = pool.open(session_id)?;
-                lane.push_seq(seq, packet.chunk, packet.limit, Some(auth))
-                    .await
-            }
-            .await;
-            match result {
-                Ok(()) => finish_h3(&mut stream, xhttp).await,
-                Err(error) => {
-                    reject_h3(&mut stream, xhttp, packet_error_status(&error)?, absolute).await
+                .await;
+                match result {
+                    Ok(()) => finish_h3(&mut stream, xhttp).await,
+                    Err(error) => {
+                        reject_h3(
+                            &mut stream,
+                            xhttp,
+                            packet_error_status(&error)?,
+                            env.absolute,
+                        )
+                        .await
+                    }
                 }
+                Ok::<(), io::Error>(())
+            };
+            tokio::select! {
+                biased;
+                _ = cancelled => Err(closed()),
+                result = timeout_at(env.absolute, upload) => result.map_err(|_| auth_timeout())?,
             }
-            Ok::<(), io::Error>(())
-        };
-        tokio::select! {
-            biased;
-            _ = cancelled => return Err(closed()),
-            result = timeout_at(absolute, upload) => result.map_err(|_| auth_timeout())??,
         }
-        Ok(())
-    } else {
-        reject_h3(&mut stream, xhttp, StatusCode::METHOD_NOT_ALLOWED, absolute).await;
-        Ok(())
     }
 }
 

@@ -157,16 +157,16 @@ async fn failed_packet_enqueue_ends_paired_downlink() {
     let reader = ChannelReader::new(lane.take_reader().unwrap(), &lane);
     let relay = async {
         let _session = lane.claim(&pool).unwrap();
-        dispatch(
-            Tunnel::new(reader, writer),
-            inbound,
-            &None,
-            &ctx,
-            Instant::now() + Duration::from_secs(2),
-            Some(&lane),
-            None,
-        )
-        .await
+        let auth = test_auth();
+        let env = XhttpServeCtx {
+            config: inbound,
+            vmess: &None,
+            ctx: &ctx,
+            pool: &pool,
+            absolute: Instant::now() + Duration::from_secs(2),
+            auth: &auth,
+        };
+        dispatch_ctx(Tunnel::new(reader, writer), &env, Some(&lane), None).await
     };
     tokio::pin!(relay);
     let ready = async {
@@ -239,6 +239,19 @@ fn test_auth() -> AuthSlot {
     ))
 }
 
+fn test_serve_args(config: Arc<Inbound>, ctx: Arc<Context>, pool: Arc<Pool>) -> ServeConnArgs {
+    ServeConnArgs {
+        config,
+        vmess: None,
+        ctx,
+        pool,
+        absolute: Instant::now() + Duration::from_secs(5),
+        stop: CancellationToken::new(),
+        force: CancellationToken::new(),
+        auth: test_auth(),
+    }
+}
+
 #[tokio::test]
 async fn cors_preflight_options_returns_cors_headers_on_h1_and_h2() {
     let mut headers = HeaderMap::new();
@@ -272,14 +285,7 @@ async fn cors_preflight_options_returns_cors_headers_on_h1_and_h2() {
             io: server_io,
             buffer: Vec::new(),
         },
-        inbound.clone(),
-        None,
-        ctx.clone(),
-        pool,
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
+        test_serve_args(inbound.clone(), ctx.clone(), pool),
     ));
     client_io
         .write_all(
@@ -315,17 +321,7 @@ async fn cors_preflight_options_returns_cors_headers_on_h1_and_h2() {
         ctx.stats.clone(),
     );
     let (server_io, client_io) = tokio::io::duplex(65536);
-    let server = tokio::spawn(serve_h2(
-        server_io,
-        inbound,
-        None,
-        ctx,
-        pool,
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
-    ));
+    let server = tokio::spawn(serve_h2(server_io, test_serve_args(inbound, ctx, pool)));
     let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
     let driver = tokio::spawn(conn);
     let req = http::Request::builder()
@@ -390,14 +386,7 @@ async fn options_without_acrm_works_as_packet_up_and_stream_up_uplink() {
             io: server_io,
             buffer: Vec::new(),
         },
-        inbound.clone(),
-        None,
-        ctx.clone(),
-        pool.clone(),
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
+        test_serve_args(inbound.clone(), ctx.clone(), pool.clone()),
     ));
     client_io
         .write_all(
@@ -422,14 +411,7 @@ async fn options_without_acrm_works_as_packet_up_and_stream_up_uplink() {
             io: server_io,
             buffer: Vec::new(),
         },
-        inbound,
-        None,
-        ctx,
-        pool.clone(),
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
+        test_serve_args(inbound, ctx, pool.clone()),
     ));
     client_io
         .write_all(
@@ -479,14 +461,7 @@ async fn stream_up_server_secs_writes_keepalive_padding_and_finishes_cleanly() {
             io: server_io,
             buffer: Vec::new(),
         },
-        inbound.clone(),
-        None,
-        ctx.clone(),
-        pool,
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
+        test_serve_args(inbound.clone(), ctx.clone(), pool),
     ));
     client_io
         .write_all(b"POST /x/ka1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -533,17 +508,7 @@ async fn stream_up_server_secs_writes_keepalive_padding_and_finishes_cleanly() {
         ctx.stats.clone(),
     );
     let (server_io, client_io) = tokio::io::duplex(65536);
-    let server = tokio::spawn(serve_h2(
-        server_io,
-        inbound,
-        None,
-        ctx,
-        pool,
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        CancellationToken::new(),
-        test_auth(),
-    ));
+    let server = tokio::spawn(serve_h2(server_io, test_serve_args(inbound, ctx, pool)));
     let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
     let driver = tokio::spawn(conn);
     let req = http::Request::builder()

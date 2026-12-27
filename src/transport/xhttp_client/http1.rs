@@ -336,11 +336,8 @@ pub(super) async fn h1_start_upload(
     Ok((write, response, finished))
 }
 
-// 上行管理器的固定句柄集合；拆分只会让生命周期更难表达。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn h1_stream_up_manager(
     initial: Upstream,
-    _opener: OpenStream,
     options: ClientOptions,
     session: String,
     rx: mpsc::Receiver<Upload>,
@@ -482,6 +479,14 @@ impl<R: AsyncRead + Unpin> H1BodyReader<R> {
     }
 }
 
+fn invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn unexpected_eof(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for H1BodyReader<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -496,19 +501,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1BodyReader<R> {
             match this.state {
                 ChunkState::Size => {
                     if let Some(line) = this.take_line()? {
-                        let text = std::str::from_utf8(&line).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "chunk 长度非 ASCII")
-                        })?;
+                        let text = std::str::from_utf8(&line)
+                            .map_err(|_| invalid_data("chunk 长度非 ASCII"))?;
                         let size =
                             usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16)
-                                .map_err(|_| {
-                                    io::Error::new(io::ErrorKind::InvalidData, "非法 chunk 长度")
-                                })?;
+                                .map_err(|_| invalid_data("非法 chunk 长度"))?;
                         if size > MAX_DOWNLINK_CHUNK {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "XHTTP 下行块过大",
-                            )));
+                            return Poll::Ready(Err(invalid_data("XHTTP 下行块过大")));
                         }
                         if size == 0 {
                             this.state = ChunkState::Trailer;
@@ -519,16 +518,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1BodyReader<R> {
                         continue;
                     }
                     if this.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk 长度被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk 长度被截断")));
                     }
                     if this.buffer.len() - this.offset > MAX_HEAD {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunk 长度行过长",
-                        )));
+                        return Poll::Ready(Err(invalid_data("chunk 长度行过长")));
                     }
                     std::task::ready!(this.read_more(cx))?;
                 }
@@ -547,29 +540,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1BodyReader<R> {
                         return Poll::Ready(Ok(()));
                     }
                     if this.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk 正文被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk 正文被截断")));
                     }
                     std::task::ready!(this.read_more(cx))?;
                 }
                 ChunkState::DataCrlf => {
                     if this.buffer.len() - this.offset < 2 {
                         if this.eof {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "chunk 结尾被截断",
-                            )));
+                            return Poll::Ready(Err(unexpected_eof("chunk 结尾被截断")));
                         }
                         std::task::ready!(this.read_more(cx))?;
                         continue;
                     }
                     if &this.buffer[this.offset..this.offset + 2] != b"\r\n" {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunk 结尾非法",
-                        )));
+                        return Poll::Ready(Err(invalid_data("chunk 结尾非法")));
                     }
                     this.offset += 2;
                     this.compact();
@@ -589,16 +573,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1BodyReader<R> {
                         continue;
                     }
                     if this.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk trailer 被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk trailer 被截断")));
                     }
                     if this.buffer.len() - this.offset > MAX_HEAD {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunk trailer 过长",
-                        )));
+                        return Poll::Ready(Err(invalid_data("chunk trailer 过长")));
                     }
                     std::task::ready!(this.read_more(cx))?;
                 }

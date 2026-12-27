@@ -115,6 +115,14 @@ impl<R: AsyncRead + Unpin> ChunkedReader<R> {
     }
 }
 
+pub(super) fn invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+pub(super) fn unexpected_eof(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for ChunkedReader<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -125,14 +133,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkedReader<R> {
             match self.state {
                 ChunkState::Size => {
                     if let Some(line) = self.take_line()? {
-                        let text = std::str::from_utf8(&line).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "chunk长度非ASCII")
-                        })?;
+                        let text = std::str::from_utf8(&line)
+                            .map_err(|_| invalid_data("chunk长度非ASCII"))?;
                         let size =
                             usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16)
-                                .map_err(|_| {
-                                    io::Error::new(io::ErrorKind::InvalidData, "非法chunk长度")
-                                })?;
+                                .map_err(|_| invalid_data("非法chunk长度"))?;
                         if size == 0 {
                             self.state = ChunkState::Trailer;
                         } else {
@@ -142,16 +147,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkedReader<R> {
                         continue;
                     }
                     if self.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk长度被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk长度被截断")));
                     }
                     if self.buffer.len() - self.offset > MAX_HEAD {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunk长度行过长",
-                        )));
+                        return Poll::Ready(Err(invalid_data("chunk长度行过长")));
                     }
                     std::task::ready!(self.read_more(cx))?;
                 }
@@ -170,29 +169,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkedReader<R> {
                         return Poll::Ready(Ok(()));
                     }
                     if self.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk正文被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk正文被截断")));
                     }
                     std::task::ready!(self.read_more(cx))?;
                 }
                 ChunkState::DataCrlf => {
                     if self.buffer.len() - self.offset < 2 {
                         if self.eof {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "chunk结尾被截断",
-                            )));
+                            return Poll::Ready(Err(unexpected_eof("chunk结尾被截断")));
                         }
                         std::task::ready!(self.read_more(cx))?;
                         continue;
                     }
                     if &self.buffer[self.offset..self.offset + 2] != b"\r\n" {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunk结尾非法",
-                        )));
+                        return Poll::Ready(Err(invalid_data("chunk结尾非法")));
                     }
                     self.offset += 2;
                     self.compact();
@@ -206,10 +196,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkedReader<R> {
                         continue;
                     }
                     if self.eof {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunk trailer被截断",
-                        )));
+                        return Poll::Ready(Err(unexpected_eof("chunk trailer被截断")));
                     }
                     std::task::ready!(self.read_more(cx))?;
                 }
@@ -459,22 +446,17 @@ pub(super) fn parse_head(bytes: &[u8]) -> io::Result<Head> {
     let mut request = httparse::Request::new(&mut headers);
     match request.parse(bytes) {
         Ok(httparse::Status::Complete(_)) => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XHTTP请求头非法",
-            ));
-        }
+        _ => return Err(invalid_data("XHTTP请求头非法")),
     }
     let method = Method::from_bytes(request.method.unwrap_or("").as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP方法非法"))?;
+        .map_err(|_| invalid_data("XHTTP方法非法"))?;
     let target = request.path.unwrap_or("").to_owned();
     let mut map = HeaderMap::new();
     for header in request.headers {
         let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP头名非法"))?;
+            .map_err(|_| invalid_data("XHTTP头名非法"))?;
         let value = http::header::HeaderValue::from_bytes(header.value)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP头值非法"))?;
+            .map_err(|_| invalid_data("XHTTP头值非法"))?;
         map.append(name, value);
     }
     let body = body_kind(&map)?;
@@ -494,40 +476,28 @@ pub(super) fn body_kind(headers: &HeaderMap) -> io::Result<BodyKind> {
             .count()
             > 1
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP重复关键头",
-        ));
+        return Err(invalid_data("XHTTP重复关键头"));
     }
     let length = headers.get(http::header::CONTENT_LENGTH);
     let transfer = headers.get(http::header::TRANSFER_ENCODING);
     if length.is_some() && transfer.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP同时声明长度与分块",
-        ));
+        return Err(invalid_data("XHTTP同时声明长度与分块"));
     }
     if let Some(value) = transfer {
         let text = value
             .to_str()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP传输编码非法"))?;
+            .map_err(|_| invalid_data("XHTTP传输编码非法"))?;
         if !text.eq_ignore_ascii_case("chunked") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XHTTP不支持该传输编码",
-            ));
+            return Err(invalid_data("XHTTP不支持该传输编码"));
         }
         return Ok(BodyKind::Chunked);
     }
     match length {
         Some(value) => {
-            let text = value
-                .to_str()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP长度非法"))?;
-            let length: usize = text
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XHTTP长度非法"))?;
-            Ok(BodyKind::Length(length))
+            let text = value.to_str().map_err(|_| invalid_data("XHTTP长度非法"))?;
+            Ok(BodyKind::Length(
+                text.parse().map_err(|_| invalid_data("XHTTP长度非法"))?,
+            ))
         }
         None => Ok(BodyKind::None),
     }
@@ -547,6 +517,32 @@ pub(super) fn xhttp_config(config: &Inbound) -> io::Result<&Xhttp> {
     }
 }
 
+fn extract_meta_field(
+    placement: &str,
+    path_part: Option<&str>,
+    key: Option<&str>,
+    fallback_key: Option<&str>,
+    defaults: (&str, &str),
+    query: &str,
+    headers: &HeaderMap,
+) -> Option<String> {
+    match placement {
+        "path" => path_part.map(str::to_owned).or_else(|| {
+            // 默认 path 放置保留历史宽松回退，以兼容本内核既有客户端；
+            // 显式非 path 放置不跨位置回退。
+            let qk = fallback_key.unwrap_or(defaults.0);
+            let hk = fallback_key.unwrap_or(defaults.1);
+            query_value(query, qk)
+                .or_else(|| header_value(headers, hk).map(str::to_owned))
+                .or_else(|| cookie_value(headers, qk))
+        }),
+        "query" => query_value(query, key.unwrap_or(defaults.0)),
+        "header" => header_value(headers, key.unwrap_or(defaults.1)).map(str::to_owned),
+        "cookie" => cookie_value(headers, key.unwrap_or(defaults.0)),
+        _ => None,
+    }
+}
+
 pub(super) fn extract_meta(
     xhttp: &Xhttp,
     path: &str,
@@ -559,57 +555,36 @@ pub(super) fn extract_meta(
     }
     let suffix = path[base.len()..].trim_start_matches('/');
     let mut parts = suffix.split('/').filter(|part| !part.is_empty());
-    let mut session = match xhttp.session_id_placement.as_str() {
-        "path" => parts.next().map(str::to_owned),
-        "query" => query_value(query, xhttp.session_key().unwrap_or("x_session")),
-        "header" => {
-            header_value(headers, xhttp.session_key().unwrap_or("X-Session")).map(str::to_owned)
-        }
-        "cookie" => cookie_value(headers, xhttp.session_key().unwrap_or("x_session")),
-        _ => None,
-    };
-    let mut seq = match xhttp.seq_placement.as_str() {
-        "path" => parts.next().map(str::to_owned),
-        "query" => query_value(query, xhttp.seq_key().unwrap_or("x_seq")),
-        "header" => header_value(headers, xhttp.seq_key().unwrap_or("X-Seq")).map(str::to_owned),
-        "cookie" => cookie_value(headers, xhttp.seq_key().unwrap_or("x_seq")),
-        _ => None,
-    };
+    let session_part = (xhttp.session_id_placement == "path")
+        .then(|| parts.next())
+        .flatten();
+    let seq_part = (xhttp.seq_placement == "path")
+        .then(|| parts.next())
+        .flatten();
     if parts.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "XHTTP路径段过多",
         ));
     }
-    // 默认 path 放置保留历史宽松回退：查询/头/Cookie 也可提供会话，
-    // 以兼容本内核既有客户端；显式非 path 放置不跨位置回退。
-    if session.is_none() && xhttp.session_id_placement == "path" {
-        session = query_value(
-            query,
-            xhttp.session_id_key.as_deref().unwrap_or("x_session"),
-        )
-        .or_else(|| {
-            header_value(
-                headers,
-                xhttp.session_id_key.as_deref().unwrap_or("x-session"),
-            )
-            .map(str::to_owned)
-        })
-        .or_else(|| {
-            cookie_value(
-                headers,
-                xhttp.session_id_key.as_deref().unwrap_or("x_session"),
-            )
-        });
-    }
-    if seq.is_none() && xhttp.seq_placement == "path" {
-        seq = query_value(query, xhttp.seq_key.as_deref().unwrap_or("x_seq"))
-            .or_else(|| {
-                header_value(headers, xhttp.seq_key.as_deref().unwrap_or("x-seq"))
-                    .map(str::to_owned)
-            })
-            .or_else(|| cookie_value(headers, xhttp.seq_key.as_deref().unwrap_or("x_seq")));
-    }
+    let session = extract_meta_field(
+        xhttp.session_id_placement.as_str(),
+        session_part,
+        xhttp.session_key(),
+        xhttp.session_id_key.as_deref(),
+        ("x_session", "x-session"),
+        query,
+        headers,
+    );
+    let seq = extract_meta_field(
+        xhttp.seq_placement.as_str(),
+        seq_part,
+        xhttp.seq_key(),
+        xhttp.seq_key.as_deref(),
+        ("x_seq", "x-seq"),
+        query,
+        headers,
+    );
     if let Some(id) = &session
         && !valid_session_id(id)
     {
@@ -802,18 +777,9 @@ pub(super) fn padding(xhttp: &Xhttp, query: &str, headers: &HeaderMap) -> io::Re
                 }
             })
             .or_else(|| query_value(query, &xhttp.x_padding_key));
-        let Some(value) = value else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XHTTP混淆padding缺失",
-            ));
-        };
-        if value.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XHTTP混淆padding缺失",
-            ));
-        }
+        let value = value
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid_data("XHTTP混淆padding缺失"))?;
         return validate_padding_value(xhttp, &value);
     }
     // 非混淆模式保留上游 Referer 查询参数语义；Referer 存在时不再回退到
@@ -840,10 +806,7 @@ pub(super) fn padding(xhttp: &Xhttp, query: &str, headers: &HeaderMap) -> io::Re
     if raw_ok || decoded_ok {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP填充长度非法",
-        ))
+        Err(invalid_data("XHTTP填充长度非法"))
     }
 }
 
@@ -857,10 +820,7 @@ pub(super) fn validate_padding_value(xhttp: &Xhttp, value: &str) -> io::Result<(
     if valid {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XHTTP填充长度非法",
-        ))
+        Err(invalid_data("XHTTP填充长度非法"))
     }
 }
 
@@ -954,6 +914,52 @@ pub(super) fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "XHTTP请求体超限")
 }
 
+pub(super) enum XhttpAction {
+    CorsPreflight,
+    DownlinkGet(String),
+    StreamOne,
+    StreamUp(String),
+    PacketUp { session: String, seq: u64 },
+}
+
+/// 统一执行路径/元信息解析、Host 校验、CORS 预检、padding 与模式校验。
+/// HTTP/1.1、HTTP/2 与 HTTP/3 共用此单一真源，避免校验顺序漂移。
+pub(super) fn classify_request(
+    xhttp: &Xhttp,
+    method: &Method,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+    authority: Option<&str>,
+) -> Result<XhttpAction, StatusCode> {
+    let (session, seq) =
+        extract_meta(xhttp, path, query, headers).map_err(|_| StatusCode::NOT_FOUND)?;
+    validate_host(xhttp, headers, authority).map_err(|_| StatusCode::NOT_FOUND)?;
+    // CORS 预检必须早于 padding 校验（对齐 Xray #7290）。
+    if is_cors_preflight(method, headers) {
+        return Ok(XhttpAction::CorsPreflight);
+    }
+    padding(xhttp, query, headers).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !mode_allows(xhttp, method, session.is_some(), seq.is_some()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if *method == Method::GET {
+        return match (session, seq) {
+            (Some(session_id), None) => Ok(XhttpAction::DownlinkGet(session_id)),
+            _ => Err(StatusCode::BAD_REQUEST),
+        };
+    }
+    if !is_uplink_method(method, headers) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    match (session, seq) {
+        (None, None) => Ok(XhttpAction::StreamOne),
+        (None, Some(_)) => Err(StatusCode::BAD_REQUEST),
+        (Some(session_id), None) => Ok(XhttpAction::StreamUp(session_id)),
+        (Some(session), Some(seq)) => Ok(XhttpAction::PacketUp { session, seq }),
+    }
+}
+
 pub(super) fn cors_preflight_head(xhttp: &Xhttp) -> io::Result<Response<()>> {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -968,6 +974,17 @@ pub(super) fn cors_preflight_head(xhttp: &Xhttp) -> io::Result<Response<()>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XHTTP 响应头非法"))
 }
 
+fn append_padding_headers(response: &mut String, xhttp: &Xhttp) -> io::Result<()> {
+    for (name, value) in padding_response_headers(xhttp)? {
+        response.push_str(&name);
+        response.push_str(": ");
+        response.push_str(&value);
+        response.push_str("\r\n");
+    }
+    response.push_str("\r\n");
+    Ok(())
+}
+
 pub(super) async fn write_cors_preflight<W: AsyncWrite + Unpin>(
     writer: &mut W,
     xhttp: &Xhttp,
@@ -975,13 +992,7 @@ pub(super) async fn write_cors_preflight<W: AsyncWrite + Unpin>(
     let mut response = String::from(
         "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\naccess-control-allow-headers: *\r\ncontent-length: 0\r\nconnection: close\r\n",
     );
-    for (name, value) in padding_response_headers(xhttp)? {
-        response.push_str(&name);
-        response.push_str(": ");
-        response.push_str(&value);
-        response.push_str("\r\n");
-    }
-    response.push_str("\r\n");
+    append_padding_headers(&mut response, xhttp)?;
     writer.write_all(response.as_bytes()).await?;
     writer.flush().await
 }
@@ -989,16 +1000,14 @@ pub(super) async fn write_cors_preflight<W: AsyncWrite + Unpin>(
 pub(super) async fn write_status<W: AsyncWrite + Unpin>(
     writer: &mut W,
     xhttp: &Xhttp,
-    status: &str,
+    status: StatusCode,
 ) -> io::Result<()> {
-    let mut response = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n");
-    for (name, value) in padding_response_headers(xhttp)? {
-        response.push_str(&name);
-        response.push_str(": ");
-        response.push_str(&value);
-        response.push_str("\r\n");
-    }
-    response.push_str("\r\n");
+    let reason = status.canonical_reason().unwrap_or("Error");
+    let mut response = format!(
+        "HTTP/1.1 {} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n",
+        status.as_u16()
+    );
+    append_padding_headers(&mut response, xhttp)?;
     writer.write_all(response.as_bytes()).await?;
     writer.flush().await
 }
@@ -1021,13 +1030,7 @@ pub(super) async fn write_stream_headers<W: AsyncWrite + Unpin>(
         response.push_str(value);
         response.push_str("\r\n");
     }
-    for (name, value) in padding_response_headers(xhttp)? {
-        response.push_str(&name);
-        response.push_str(": ");
-        response.push_str(&value);
-        response.push_str("\r\n");
-    }
-    response.push_str("\r\n");
+    append_padding_headers(&mut response, xhttp)?;
     writer.write_all(response.as_bytes()).await?;
     writer.flush().await
 }

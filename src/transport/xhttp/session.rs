@@ -90,6 +90,7 @@ impl Pool {
         Ok(lane)
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, id: &str) -> Option<Arc<Session>> {
         crate::sync::locked(&self.sessions).get(id).cloned()
     }

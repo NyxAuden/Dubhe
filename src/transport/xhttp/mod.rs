@@ -53,6 +53,113 @@ pub(crate) use session::Pool;
 #[allow(unused_imports)]
 use session::*;
 
+pub(super) struct ServeConnArgs {
+    pub(super) config: Arc<Inbound>,
+    #[cfg(feature = "vmess")]
+    pub(super) vmess: Option<Arc<vmess::Prepared>>,
+    #[cfg(not(feature = "vmess"))]
+    pub(super) vmess: Option<Arc<()>>,
+    pub(super) ctx: Arc<Context>,
+    pub(super) pool: Arc<Pool>,
+    pub(super) absolute: Instant,
+    pub(super) stop: CancellationToken,
+    pub(super) force: CancellationToken,
+    pub(super) auth: AuthSlot,
+}
+
+impl ServeConnArgs {
+    pub(super) fn request_ctx<'a>(
+        &'a self,
+        ctx: &'a Arc<Context>,
+        absolute: Instant,
+    ) -> XhttpServeCtx<'a> {
+        XhttpServeCtx {
+            config: &self.config,
+            vmess: &self.vmess,
+            ctx,
+            pool: &self.pool,
+            absolute,
+            auth: &self.auth,
+        }
+    }
+}
+
+pub(super) struct XhttpServeCtx<'a> {
+    pub(super) config: &'a Inbound,
+    #[cfg(feature = "vmess")]
+    pub(super) vmess: &'a Option<Arc<vmess::Prepared>>,
+    #[cfg(not(feature = "vmess"))]
+    pub(super) vmess: &'a Option<Arc<()>>,
+    pub(super) ctx: &'a Arc<Context>,
+    pub(super) pool: &'a Arc<Pool>,
+    pub(super) absolute: Instant,
+    pub(super) auth: &'a AuthSlot,
+}
+
+pub(super) fn open_downlink_lane(
+    pool: &Arc<Pool>,
+    session_id: String,
+) -> io::Result<Option<(Arc<Session>, mpsc::Receiver<QueuedChunk>)>> {
+    let lane = pool.open(session_id)?;
+    Ok(lane.take_reader().map(|rx| (lane, rx)))
+}
+
+pub(super) fn open_stream_up_lane(
+    pool: &Arc<Pool>,
+    session_id: String,
+    auth: &AuthSlot,
+) -> io::Result<Option<Arc<Session>>> {
+    let lane = pool.open(session_id)?;
+    Ok(lane.attach_upload(auth).then_some(lane))
+}
+
+/// stream-up 服务端保活写入端（H1/H2/H3 静态分发）。
+pub(super) trait KeepaliveSink: Send {
+    fn send_keepalive(
+        &mut self,
+        delay: Duration,
+        xhttp: &Xhttp,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl<S: AsyncWrite + Unpin + Send> KeepaliveSink for tokio::io::WriteHalf<S> {
+    async fn send_keepalive(&mut self, delay: Duration, xhttp: &Xhttp) -> io::Result<()> {
+        tokio::time::sleep(delay).await;
+        let pad = random_padding_bytes(xhttp)?;
+        let mut frame = format!("{:x}\r\n", pad.len()).into_bytes();
+        frame.extend_from_slice(&pad);
+        frame.extend_from_slice(b"\r\n");
+        self.write_all(&frame).await?;
+        self.flush().await
+    }
+}
+
+impl KeepaliveSink for h2::SendStream<Bytes> {
+    async fn send_keepalive(&mut self, delay: Duration, xhttp: &Xhttp) -> io::Result<()> {
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            _ = std::future::poll_fn(|cx| self.poll_reset(cx)) => return Err(closed()),
+            () = &mut sleep => {}
+        }
+        let pad = random_padding_bytes(xhttp)?;
+        send_h2_all(self, &pad).await
+    }
+}
+
+/// stream-up 服务端保活循环：每次随机休眠后通过承载实现发送 `'X'` 填充块。
+pub(super) async fn run_stream_up_keepalive<T: KeepaliveSink>(
+    secs_range: dubhe_config::XhttpRange,
+    xhttp: &Xhttp,
+    sink: &mut T,
+) -> io::Result<()> {
+    loop {
+        sink.send_keepalive(random_stream_up_interval(secs_range)?, xhttp)
+            .await?;
+    }
+}
+
 /// 下发入口：TLS 只接受 h2/http1.1；明文接受 h2c prior-knowledge 或 h1。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
@@ -74,28 +181,25 @@ pub(crate) async fn serve(
                 crate::tls::AcceptedInbound::Fallback => return Ok(()),
                 crate::tls::AcceptedInbound::Stream { io, alpn } => (io, alpn),
             };
-            let auth = crate::admission::AuthSlot::new(handshake);
+            let args = ServeConnArgs {
+                config,
+                vmess,
+                ctx,
+                pool,
+                absolute,
+                stop,
+                force,
+                auth: AuthSlot::new(handshake),
+            };
             match alpn.as_deref() {
-                Some(b"h2") => {
-                    serve_h2(
-                        stream, config, vmess, ctx, pool, absolute, stop, force, auth,
-                    )
-                    .await
-                }
+                Some(b"h2") => serve_h2(stream, args).await,
                 Some(b"http/1.1") | None => {
                     serve_h1(
                         Conn {
                             io: stream,
                             buffer: Vec::new(),
                         },
-                        config,
-                        vmess,
-                        ctx,
-                        pool,
-                        absolute,
-                        stop,
-                        force,
-                        auth,
+                        args,
                     )
                     .await
                 }
@@ -124,34 +228,25 @@ pub(crate) async fn serve(
                     break;
                 }
             }
-            let auth = crate::admission::AuthSlot::new(handshake);
+            let args = ServeConnArgs {
+                config,
+                vmess,
+                ctx,
+                pool,
+                absolute,
+                stop,
+                force,
+                auth: AuthSlot::new(handshake),
+            };
             if read == H2_PREFACE.len() && prefix == H2_PREFACE {
-                serve_h2(
-                    PrefixReader::new(prefix.to_vec(), stream),
-                    config,
-                    vmess,
-                    ctx,
-                    pool,
-                    absolute,
-                    stop,
-                    force,
-                    auth,
-                )
-                .await
+                serve_h2(PrefixReader::new(prefix.to_vec(), stream), args).await
             } else {
                 serve_h1(
                     Conn {
                         io: stream,
                         buffer: prefix[..read].to_vec(),
                     },
-                    config,
-                    vmess,
-                    ctx,
-                    pool,
-                    absolute,
-                    stop,
-                    force,
-                    auth,
+                    args,
                 )
                 .await
             }
@@ -243,65 +338,60 @@ impl<S: AsyncRead + Unpin> Conn<S> {
         Ok(())
     }
 
-    async fn stream_body(&mut self, body: &BodyKind, session: &Session) -> io::Result<()> {
-        match body {
-            BodyKind::None => {}
-            BodyKind::Length(length) => {
-                let mut remaining = *length;
-                while remaining > 0 {
-                    let take = remaining.min(STREAM_CHUNK);
-                    let permit = reserve(&session.budget, take)?;
-                    let mut piece = vec![0u8; take];
-                    self.read_exact_into(&mut piece).await?;
-                    session.push_queued((piece, permit)).await?;
-                    remaining -= take;
-                }
-            }
-            BodyKind::Chunked => loop {
-                let line = self.read_line().await?;
-                let size_text = line.split(';').next().unwrap_or("").trim();
-                let size = usize::from_str_radix(size_text, 16)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "非法chunk长度"))?;
-                if size == 0 {
-                    while !self.read_line().await?.is_empty() {}
-                    break;
-                }
-                // 即使对端声明大chunk，也只按固定上限分块，不按声明长度分配。
-                let mut remaining = size;
-                while remaining > 0 {
-                    let take = remaining.min(STREAM_CHUNK);
-                    let permit = reserve(&session.budget, take)?;
-                    let mut piece = vec![0u8; take];
-                    self.read_exact_into(&mut piece).await?;
-                    session.push_queued((piece, permit)).await?;
-                    remaining -= take;
-                }
-                let mut crlf = [0u8; 2];
-                self.read_exact_into(&mut crlf).await?;
-                if crlf != *b"\r\n" {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk结尾非法"));
-                }
-            },
+    async fn stream_bytes(&mut self, mut remaining: usize, session: &Session) -> io::Result<()> {
+        while remaining > 0 {
+            let take = remaining.min(STREAM_CHUNK);
+            let permit = reserve(&session.budget, take)?;
+            let mut piece = vec![0u8; take];
+            self.read_exact_into(&mut piece).await?;
+            session.push_queued((piece, permit)).await?;
+            remaining -= take;
         }
         Ok(())
     }
 
+    async fn read_chunk_size(&mut self) -> io::Result<usize> {
+        let line = self.read_line().await?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        usize::from_str_radix(size_text, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "非法chunk长度"))
+    }
+
+    async fn expect_crlf(&mut self) -> io::Result<()> {
+        let mut crlf = [0u8; 2];
+        self.read_exact_into(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk结尾非法"));
+        }
+        Ok(())
+    }
+
+    async fn stream_body(&mut self, body: &BodyKind, session: &Session) -> io::Result<()> {
+        match body {
+            BodyKind::None => Ok(()),
+            BodyKind::Length(length) => self.stream_bytes(*length, session).await,
+            BodyKind::Chunked => loop {
+                let size = self.read_chunk_size().await?;
+                if size == 0 {
+                    while !self.read_line().await?.is_empty() {}
+                    return Ok(());
+                }
+                // 即使对端声明大chunk，也只按固定上限分块，不按声明长度分配。
+                self.stream_bytes(size, session).await?;
+                self.expect_crlf().await?;
+            },
+        }
+    }
+
     async fn read_chunked(&mut self, packet: &mut PacketBody<'_>) -> io::Result<()> {
         loop {
-            let line = self.read_line().await?;
-            let size_text = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_text, 16)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "非法chunk长度"))?;
+            let size = self.read_chunk_size().await?;
             if size == 0 {
                 while !self.read_line().await?.is_empty() {}
                 return Ok(());
             }
             self.read_packet_bytes(packet, size).await?;
-            let mut crlf = [0u8; 2];
-            self.read_exact_into(&mut crlf).await?;
-            if crlf != *b"\r\n" {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk结尾非法"));
-            }
+            self.expect_crlf().await?;
         }
     }
 
@@ -343,25 +433,18 @@ impl<S: AsyncRead + Unpin> Conn<S> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut conn: Conn<S>,
-    config: Arc<Inbound>,
-    vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
-    pool: Arc<Pool>,
-    absolute: Instant,
-    stop: CancellationToken,
-    force: CancellationToken,
-    auth: crate::admission::AuthSlot,
+    args: ServeConnArgs,
 ) -> io::Result<()> {
-    let head_limit = xhttp_config(&config)?.server_max_header_bytes();
+    let head_limit = xhttp_config(&args.config)?.server_max_header_bytes();
+    let env = args.request_ctx(&args.ctx, args.absolute);
     loop {
         let head = tokio::select! {
             biased;
-            _ = force.cancelled() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
-            head = conn.read_head(absolute, head_limit) => head?,
+            _ = args.force.cancelled() => return Ok(()),
+            _ = args.stop.cancelled() => return Ok(()),
+            head = conn.read_head(args.absolute, head_limit) => head?,
         };
         let Some(head) = head else {
             return Ok(());
@@ -371,7 +454,7 @@ async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .get(http::header::CONNECTION)
             .and_then(|v| v.to_str().ok())
             .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
-        match handle_h1(conn, head, &config, &vmess, &ctx, &pool, absolute, &auth).await {
+        match handle_h1(conn, head, &env).await {
             Ok(Some(next)) if keep => conn = next,
             Ok(_) => return Ok(()),
             Err(error) => return Err(error),
@@ -379,168 +462,84 @@ async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut conn: Conn<S>,
     head: Head,
-    config: &Inbound,
-    vmess: &Option<Arc<vmess::Prepared>>,
-    ctx: &Arc<Context>,
-    pool: &Arc<Pool>,
-    absolute: Instant,
-    auth: &crate::admission::AuthSlot,
+    env: &XhttpServeCtx<'_>,
 ) -> io::Result<Option<Conn<S>>> {
-    let xhttp = xhttp_config(config)?;
+    let xhttp = xhttp_config(env.config)?;
     let (path, query) = split_target(&head.target);
-    let (session, seq) = match extract_meta(xhttp, &path, &query, &head.headers) {
-        Ok(meta) => meta,
-        Err(_) => {
-            write_status(&mut conn.io, xhttp, "404 Not Found").await?;
+    let action = match classify_request(xhttp, &head.method, &path, &query, &head.headers, None) {
+        Ok(action) => action,
+        Err(status) => {
+            write_status(&mut conn.io, xhttp, status).await?;
             return Ok(None);
         }
     };
-    if validate_host(xhttp, &head.headers, None).is_err() {
-        write_status(&mut conn.io, xhttp, "404 Not Found").await?;
-        return Ok(None);
-    }
-    if is_cors_preflight(&head.method, &head.headers) {
-        write_cors_preflight(&mut conn.io, xhttp).await?;
-        return Ok(None);
-    }
-    if padding(xhttp, &query, &head.headers).is_err() {
-        write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-        return Ok(None);
-    }
-    if !mode_allows(xhttp, &head.method, session.is_some(), seq.is_some()) {
-        write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-        return Ok(None);
-    }
-    if head.method == Method::GET {
-        let Some(session_id) = session else {
-            write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-            return Ok(None);
-        };
-        if seq.is_some() {
-            write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-            return Ok(None);
+    match action {
+        XhttpAction::CorsPreflight => {
+            write_cors_preflight(&mut conn.io, xhttp).await?;
+            Ok(None)
         }
-        // Xray 的 GET 下行可以先于 POST 到达；无会话时创建待上行会话。
-        let lane = match pool.get(&session_id) {
-            Some(lane) => lane,
-            None => pool.open(session_id.clone())?,
-        };
-        let Some(rx) = lane.take_reader() else {
-            write_status(&mut conn.io, xhttp, "409 Conflict").await?;
-            return Ok(None);
-        };
-        let _session = lane.claim(pool)?;
-        timeout_at(absolute, write_stream_headers(&mut conn.io, xhttp))
-            .await
-            .map_err(|_| auth_timeout())??;
-        let (read, write) = tokio::io::split(conn.io);
-        drop(read);
-        let tunnel = Tunnel::new(
-            ChannelReader::new(rx, &lane),
-            FinishOnDrop::new(ChunkedWriter::new(write)),
-        );
-        let result = dispatch(
-            tunnel,
-            config,
-            vmess,
-            ctx,
-            absolute,
-            Some(&lane),
-            Some(auth),
-        )
-        .await;
-        result?;
-        return Ok(None);
-    }
-    if !is_uplink_method(&head.method, &head.headers) {
-        write_status(&mut conn.io, xhttp, "405 Method Not Allowed").await?;
-        return Ok(None);
-    }
-    if session.is_none() {
-        // stream-one：单个 POST 双向承载。
-        if !matches!(
-            xhttp.mode,
-            crate::config::Mode::Auto | crate::config::Mode::StreamOne
-        ) {
-            write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-            return Ok(None);
+        XhttpAction::DownlinkGet(session_id) => {
+            // Xray 的 GET 下行可以先于 POST 到达；无会话时创建待上行会话。
+            let Some((lane, rx)) = open_downlink_lane(env.pool, session_id)? else {
+                write_status(&mut conn.io, xhttp, StatusCode::CONFLICT).await?;
+                return Ok(None);
+            };
+            let _session = lane.claim(env.pool)?;
+            timeout_at(env.absolute, write_stream_headers(&mut conn.io, xhttp))
+                .await
+                .map_err(|_| auth_timeout())??;
+            let (read, write) = tokio::io::split(conn.io);
+            drop(read);
+            let tunnel = Tunnel::new(
+                ChannelReader::new(rx, &lane),
+                FinishOnDrop::new(ChunkedWriter::new(write)),
+            );
+            dispatch_ctx(tunnel, env, Some(&lane), Some(env.auth)).await?;
+            Ok(None)
         }
-        timeout_at(absolute, write_stream_headers(&mut conn.io, xhttp))
-            .await
-            .map_err(|_| auth_timeout())??;
-        let session_id = unique_session_id();
-        let lane = pool.open(session_id.clone())?;
-        let _session = lane.claim(pool)?;
-        let (read, write) = tokio::io::split(conn.io);
-        let input = match head.body {
-            BodyKind::Chunked => BodyReader::Chunked(ChunkedReader::new(conn.buffer, read)),
-            _ => BodyReader::Raw(PrefixReader::new(conn.buffer, read)),
-        };
-        let tunnel = Tunnel::new(input, FinishOnDrop::new(ChunkedWriter::new(write)));
-        let result = dispatch(
-            tunnel,
-            config,
-            vmess,
-            ctx,
-            absolute,
-            Some(&lane),
-            Some(auth),
-        )
-        .await;
-        result?;
-        return Ok(None);
-    }
-    let Some(session_id) = session else {
-        write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-        return Ok(None);
-    };
-    if seq.is_none() {
-        // stream-up：单个长 POST 持续上行。
-        if !matches!(
-            xhttp.mode,
-            crate::config::Mode::Auto | crate::config::Mode::StreamUp
-        ) {
-            write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-            return Ok(None);
+        XhttpAction::StreamOne => {
+            timeout_at(env.absolute, write_stream_headers(&mut conn.io, xhttp))
+                .await
+                .map_err(|_| auth_timeout())??;
+            let lane = env.pool.open(unique_session_id())?;
+            let _session = lane.claim(env.pool)?;
+            let (read, write) = tokio::io::split(conn.io);
+            let input = match head.body {
+                BodyKind::Chunked => BodyReader::Chunked(ChunkedReader::new(conn.buffer, read)),
+                _ => BodyReader::Raw(PrefixReader::new(conn.buffer, read)),
+            };
+            let tunnel = Tunnel::new(input, FinishOnDrop::new(ChunkedWriter::new(write)));
+            dispatch_ctx(tunnel, env, Some(&lane), Some(env.auth)).await?;
+            Ok(None)
         }
-        let lane = pool.open(session_id.clone())?;
-        if !lane.attach_upload(auth) {
-            write_status(&mut conn.io, xhttp, "409 Conflict").await?;
-            return Ok(None);
-        }
-        if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
+        XhttpAction::StreamUp(session_id) => {
+            let Some(lane) = open_stream_up_lane(env.pool, session_id, env.auth)? else {
+                write_status(&mut conn.io, xhttp, StatusCode::CONFLICT).await?;
+                return Ok(None);
+            };
             let (read, mut write) = tokio::io::split(conn.io);
             let mut read_conn = Conn {
                 io: read,
                 buffer: conn.buffer,
             };
-            drive_upload(&lane, absolute, async {
+            drive_upload(&lane, env.absolute, async {
                 write_stream_headers(&mut write, xhttp).await?;
-                let keepalive = async {
-                    loop {
-                        let delay = random_stream_up_interval(secs_range)?;
-                        tokio::time::sleep(delay).await;
-                        let pad = random_padding_bytes(xhttp)?;
-                        let mut frame = format!("{:x}\r\n", pad.len()).into_bytes();
-                        frame.extend_from_slice(&pad);
-                        frame.extend_from_slice(b"\r\n");
-                        write.write_all(&frame).await?;
-                        write.flush().await?;
+                if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
+                    tokio::select! {
+                        biased;
+                        result = run_stream_up_keepalive(secs_range, xhttp, &mut write) => result,
+                        result = read_conn.stream_body(&head.body, &lane) => result,
                     }
-                };
-                tokio::select! {
-                    biased;
-                    result = keepalive => result,
-                    result = read_conn.stream_body(&head.body, &lane) => result,
+                } else {
+                    read_conn.stream_body(&head.body, &lane).await
                 }
             })
             .await?;
             timeout_at(
-                Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms),
+                Instant::now() + Duration::from_millis(env.ctx.limits.handshake_timeout_ms),
                 async {
                     write.write_all(b"0\r\n\r\n").await?;
                     write.flush().await
@@ -548,74 +547,41 @@ async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await
             .map_err(|_| auth_timeout())??;
-        } else {
-            drive_upload(&lane, absolute, async {
-                write_stream_headers(&mut conn.io, xhttp).await?;
-                conn.stream_body(&head.body, &lane).await
-            })
-            .await?;
-            timeout_at(
-                Instant::now() + Duration::from_millis(ctx.limits.handshake_timeout_ms),
-                async {
-                    conn.io.write_all(b"0\r\n\r\n").await?;
-                    conn.io.flush().await
-                },
-            )
-            .await
-            .map_err(|_| auth_timeout())??;
+            Ok(None)
         }
-        return Ok(None);
+        XhttpAction::PacketUp { session, seq } => {
+            // packet-up 的正文读取也在认证之前，必须有同一绝对期限。
+            let result = timeout_at(env.absolute, async {
+                let mut packet = PacketBody::new(&env.pool.buffer_bytes, xhttp, &head.headers)?;
+                conn.read_body(&head.body, &mut packet).await?;
+                let lane = env.pool.open(session)?;
+                lane.push_seq(seq, packet.chunk, packet.limit, None).await
+            })
+            .await
+            .map_err(|_| auth_timeout())?;
+            if let Err(error) = result {
+                let status = match error.kind() {
+                    io::ErrorKind::InvalidData => StatusCode::PAYLOAD_TOO_LARGE,
+                    io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+                    _ => return Err(error),
+                };
+                write_status(&mut conn.io, xhttp, status).await?;
+                return Ok(None);
+            }
+            write_status(&mut conn.io, xhttp, StatusCode::OK).await?;
+            Ok(Some(conn))
+        }
     }
-    // packet-up：有界读取后按 seq 入队。
-    if !matches!(
-        xhttp.mode,
-        crate::config::Mode::Auto | crate::config::Mode::PacketUp
-    ) {
-        write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-        return Ok(None);
-    }
-    // packet-up 的正文读取也在认证之前，必须有同一绝对期限。
-    let Some(seq) = seq else {
-        write_status(&mut conn.io, xhttp, "400 Bad Request").await?;
-        return Ok(None);
-    };
-    let result = timeout_at(absolute, async {
-        let mut packet = PacketBody::new(&pool.buffer_bytes, xhttp, &head.headers)?;
-        conn.read_body(&head.body, &mut packet).await?;
-        let lane = pool.open(session_id)?;
-        lane.push_seq(seq, packet.chunk, packet.limit, None).await
-    })
-    .await
-    .map_err(|_| auth_timeout())?;
-    if let Err(error) = result {
-        let status = match error.kind() {
-            io::ErrorKind::InvalidData => "413 Payload Too Large",
-            io::ErrorKind::InvalidInput => "400 Bad Request",
-            _ => return Err(error),
-        };
-        write_status(&mut conn.io, xhttp, status).await?;
-        return Ok(None);
-    }
-    write_status(&mut conn.io, xhttp, "200 OK").await?;
-    Ok(Some(conn))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: S,
-    config: Arc<Inbound>,
-    vmess: Option<Arc<vmess::Prepared>>,
-    ctx: Arc<Context>,
-    pool: Arc<Pool>,
-    absolute: Instant,
-    stop: CancellationToken,
-    force: CancellationToken,
-    auth: crate::admission::AuthSlot,
+    args: ServeConnArgs,
 ) -> io::Result<()> {
-    let head_limit = xhttp_config(&config)?.server_max_header_bytes() as u32;
+    let head_limit = xhttp_config(&args.config)?.server_max_header_bytes() as u32;
     // H2 握手本身也受 `absolute` 约束：此前只有 TLS 握手受期限保护，
     // 之后可以无限期停在 H2 握手或空转不发请求。
-    let mut connection = tokio::time::timeout_at(absolute, async {
+    let mut connection = tokio::time::timeout_at(args.absolute, async {
         h2::server::Builder::new()
             .max_concurrent_streams(64)
             .initial_window_size(2 * 1024 * 1024)
@@ -629,14 +595,14 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "XHTTP h2握手超时"))?
     .map_err(io::Error::other)?;
     let mut streams = JoinSet::new();
-    let duration = Duration::from_millis(ctx.limits.handshake_timeout_ms);
+    let duration = Duration::from_millis(args.ctx.limits.handshake_timeout_ms);
     loop {
         tokio::select! {
             biased;
-            _ = force.cancelled() => break,
-            _ = stop.cancelled() => break,
-            _ = tokio::time::sleep_until(absolute), if auth.pending() => {
-                if auth.pending() { return Err(auth_timeout()); }
+            _ = args.force.cancelled() => break,
+            _ = args.stop.cancelled() => break,
+            _ = tokio::time::sleep_until(args.absolute), if args.auth.pending() => {
+                if args.auth.pending() { return Err(auth_timeout()); }
             }
             Some(_) = streams.join_next() => {}
             accepted = connection.accept() => {
@@ -644,18 +610,26 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let (request, mut respond) = accepted.map_err(io::Error::other)?;
                 if streams.len() >= 64 {
                     respond.send_reset(h2::Reason::REFUSED_STREAM);
-                    metrics_reject(&ctx);
+                    metrics_reject(&args.ctx);
                     continue;
                 }
-                let deadline = if auth.pending() { absolute } else { Instant::now() + duration };
-                let config = config.clone();
-                let vmess = vmess.clone();
-                let ctx = ctx.clone();
-                let pool = pool.clone();
-                let auth = auth.clone();
+                let deadline = if args.auth.pending() { args.absolute } else { Instant::now() + duration };
+                let config = args.config.clone();
+                let vmess = args.vmess.clone();
+                let ctx = args.ctx.clone();
+                let pool = args.pool.clone();
+                let auth = args.auth.clone();
                 let tracker = ctx.children.clone();
                 streams.spawn(tracker.track_future(async move {
-                    if let Err(error) = handle_h2(request, respond, &config, &vmess, &ctx, &pool, deadline, &auth).await {
+                    let env = XhttpServeCtx {
+                        config: &config,
+                        vmess: &vmess,
+                        ctx: &ctx,
+                        pool: &pool,
+                        absolute: deadline,
+                        auth: &auth,
+                    };
+                    if let Err(error) = handle_h2(request, respond, &env).await {
                         metrics_reject(&ctx);
                         let _ = error;
                     }
@@ -664,7 +638,7 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let _ = timeout(
-        Duration::from_millis(ctx.limits.shutdown_timeout_ms),
+        Duration::from_millis(args.ctx.limits.shutdown_timeout_ms),
         async { while streams.join_next().await.is_some() {} },
     )
     .await;
@@ -672,93 +646,60 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn release_h2(body: &mut h2::RecvStream, len: usize) -> io::Result<()> {
+    body.flow_control()
+        .release_capacity(len)
+        .map_err(io::Error::other)
+}
+
 async fn handle_h2(
     request: http::Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
-    config: &Inbound,
-    vmess: &Option<Arc<vmess::Prepared>>,
-    ctx: &Arc<Context>,
-    pool: &Arc<Pool>,
-    absolute: Instant,
-    auth: &crate::admission::AuthSlot,
+    env: &XhttpServeCtx<'_>,
 ) -> io::Result<()> {
-    let xhttp = xhttp_config(config)?;
+    let xhttp = xhttp_config(env.config)?;
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
-    let (session, seq) = extract_meta(xhttp, &path, &query, request.headers())?;
-    validate_host(
+    let authority = request.uri().authority().map(|a| a.as_str());
+    let action = match classify_request(
         xhttp,
+        request.method(),
+        &path,
+        &query,
         request.headers(),
-        request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str()),
-    )?;
-    if is_cors_preflight(request.method(), request.headers()) {
-        let head = cors_preflight_head(xhttp)?;
-        let _ = respond.send_response(head, true);
-        return Ok(());
-    }
-    padding(xhttp, &query, request.headers())?;
-    if !mode_allows(xhttp, request.method(), session.is_some(), seq.is_some()) {
-        reject_h2(&mut respond, xhttp, StatusCode::BAD_REQUEST).await;
-        return Ok(());
-    }
-    if *request.method() == Method::GET {
-        let (Some(session_id), None) = (session, seq) else {
-            reject_h2(&mut respond, xhttp, StatusCode::BAD_REQUEST).await;
+        authority,
+    ) {
+        Ok(action) => action,
+        Err(status) => {
+            metrics_reject(env.ctx);
+            reject_h2(&mut respond, xhttp, status).await;
             return Ok(());
-        };
-        let lane = match pool.get(&session_id) {
-            Some(lane) => lane,
-            None => pool.open(session_id.clone())?,
-        };
-        let Some(rx) = lane.take_reader() else {
-            reject_h2(&mut respond, xhttp, StatusCode::CONFLICT).await;
-            return Ok(());
-        };
-        let _session = lane.claim(pool)?;
-        let send = stream_h2_response(&mut respond, xhttp)?;
-        dispatch_h2(
-            ChannelReader::new(rx, &lane),
-            send,
-            config,
-            vmess,
-            ctx,
-            absolute,
-            Some(&lane),
-            Some(auth),
-        )
-        .await
-    } else if is_uplink_method(request.method(), request.headers()) {
-        if session.is_none() {
-            let send = stream_h2_response(&mut respond, xhttp)?;
-            return dispatch_h2(
-                H2Reader::new(request.into_body()),
-                send,
-                config,
-                vmess,
-                ctx,
-                absolute,
-                None,
-                Some(auth),
-            )
-            .await;
         }
-        let Some(session_id) = session else {
-            reject_h2(&mut respond, xhttp, StatusCode::BAD_REQUEST).await;
-            return Ok(());
-        };
-        if seq.is_none() {
-            let lane = match pool.get(&session_id) {
-                Some(lane) => lane,
-                None => pool.open(session_id.clone())?,
-            };
-            if !lane.attach_upload(auth) {
+    };
+    match action {
+        XhttpAction::CorsPreflight => {
+            let head = cors_preflight_head(xhttp)?;
+            let _ = respond.send_response(head, true);
+            Ok(())
+        }
+        XhttpAction::DownlinkGet(session_id) => {
+            let Some((lane, rx)) = open_downlink_lane(env.pool, session_id)? else {
                 reject_h2(&mut respond, xhttp, StatusCode::CONFLICT).await;
                 return Ok(());
-            }
+            };
+            let _session = lane.claim(env.pool)?;
+            let send = stream_h2_response(&mut respond, xhttp)?;
+            dispatch_h2(ChannelReader::new(rx, &lane), send, env, Some(&lane)).await
+        }
+        XhttpAction::StreamOne => {
+            let send = stream_h2_response(&mut respond, xhttp)?;
+            dispatch_h2(H2Reader::new(request.into_body()), send, env, None).await
+        }
+        XhttpAction::StreamUp(session_id) => {
+            let Some(lane) = open_stream_up_lane(env.pool, session_id, env.auth)? else {
+                reject_h2(&mut respond, xhttp, StatusCode::CONFLICT).await;
+                return Ok(());
+            };
             let mut send = match respond.send_response(
                 Response::builder()
                     .status(StatusCode::OK)
@@ -777,90 +718,62 @@ async fn handle_h2(
                 while let Some(chunk) = body.data().await {
                     let chunk = chunk.map_err(io::Error::other)?;
                     lane.push_with_budget(&chunk).await?;
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .map_err(io::Error::other)?;
+                    release_h2(&mut body, chunk.len())?;
                 }
                 Ok(())
             };
-            if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
-                drive_upload(&lane, absolute, async {
-                    let keepalive = async {
-                        loop {
-                            let delay = random_stream_up_interval(secs_range)?;
-                            let sleep = tokio::time::sleep(delay);
-                            tokio::pin!(sleep);
-                            tokio::select! {
-                                biased;
-                                _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
-                                    return Err(closed());
-                                }
-                                () = &mut sleep => {}
-                            }
-                            let pad = random_padding_bytes(xhttp)?;
-                            send_h2_all(&mut send, &pad).await?;
-                        }
-                    };
+            drive_upload(&lane, env.absolute, async {
+                if let Some(secs_range) = xhttp.sc_stream_up_server_secs {
                     tokio::select! {
                         biased;
-                        result = keepalive => result,
+                        result = run_stream_up_keepalive(secs_range, xhttp, &mut send) => result,
                         result = upload => result,
                     }
-                })
-                .await?;
-            } else {
-                drive_upload(&lane, absolute, async {
+                } else {
                     tokio::select! {
                         biased;
                         _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => Err(closed()),
                         result = upload => result,
                     }
-                })
-                .await?;
-            }
+                }
+            })
+            .await?;
             send.send_data(Bytes::new(), true)
                 .map_err(io::Error::other)?;
-            return Ok(());
+            Ok(())
         }
-        let Some(seq) = seq else {
-            reject_h2(&mut respond, xhttp, StatusCode::BAD_REQUEST).await;
-            return Ok(());
-        };
-        let upload = async {
-            let mut packet = PacketBody::new(&pool.buffer_bytes, xhttp, request.headers())?;
-            let mut body = request.into_body();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.map_err(io::Error::other)?;
-                let len = chunk.len();
-                packet.append(chunk)?;
-                body.flow_control()
-                    .release_capacity(len)
-                    .map_err(io::Error::other)?;
+        XhttpAction::PacketUp { session, seq } => {
+            let upload = async {
+                let mut packet = PacketBody::new(&env.pool.buffer_bytes, xhttp, request.headers())?;
+                let mut body = request.into_body();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.map_err(io::Error::other)?;
+                    let len = chunk.len();
+                    packet.append(chunk)?;
+                    release_h2(&mut body, len)?;
+                }
+                let lane = env.pool.open(session)?;
+                lane.push_seq(seq, packet.chunk, packet.limit, Some(env.auth))
+                    .await
+            };
+            let result = tokio::select! {
+                biased;
+                _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return Err(closed()),
+                result = timeout_at(env.absolute, upload) => result.map_err(|_| auth_timeout())?,
+            };
+            if let Err(error) = result {
+                reject_h2(&mut respond, xhttp, packet_error_status(&error)?).await;
+                return Ok(());
             }
-            let lane = pool.open(session_id)?;
-            lane.push_seq(seq, packet.chunk, packet.limit, Some(auth))
-                .await
-        };
-        let result = tokio::select! {
-            biased;
-            _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return Err(closed()),
-            result = timeout_at(absolute, upload) => result.map_err(|_| auth_timeout())?,
-        };
-        if let Err(error) = result {
-            reject_h2(&mut respond, xhttp, packet_error_status(&error)?).await;
-            return Ok(());
+            let _ = respond.send_response(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .expect("响应头合法"),
+                true,
+            );
+            Ok(())
         }
-        let _ = respond.send_response(
-            Response::builder()
-                .status(StatusCode::OK)
-                .body(())
-                .expect("响应头合法"),
-            true,
-        );
-        Ok(())
-    } else {
-        reject_h2(&mut respond, xhttp, StatusCode::METHOD_NOT_ALLOWED).await;
-        Ok(())
     }
 }
 
@@ -929,16 +842,11 @@ fn metrics_reject(ctx: &Arc<Context>) {
     ctx.stats.reject();
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_h2<R: AsyncRead + Unpin + Send + 'static>(
     read: R,
     send: h2::SendStream<Bytes>,
-    config: &Inbound,
-    vmess: &Option<Arc<vmess::Prepared>>,
-    ctx: &Arc<Context>,
-    deadline: Instant,
+    env: &XhttpServeCtx<'_>,
     lane: Option<&Session>,
-    auth: Option<&AuthSlot>,
 ) -> io::Result<()> {
     let write = CancellableH2Writer {
         inner: Arc::new(Mutex::new(H2Writer::new(send))),
@@ -948,8 +856,29 @@ async fn dispatch_h2<R: AsyncRead + Unpin + Send + 'static>(
     tokio::select! {
         biased;
         _ = write.cancelled() => Err(closed()),
-        result = dispatch(tunnel, config, vmess, ctx, deadline, lane, auth) => result,
+        result = dispatch_ctx(tunnel, env, lane, Some(env.auth)) => result,
     }
+}
+
+pub(super) async fn dispatch_ctx<S>(
+    app: S,
+    env: &XhttpServeCtx<'_>,
+    lane: Option<&Session>,
+    auth: Option<&AuthSlot>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    dispatch(
+        app,
+        env.config,
+        env.vmess,
+        env.ctx,
+        env.absolute,
+        lane,
+        auth,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -961,7 +890,7 @@ pub(super) async fn dispatch<S>(
     ctx: &Arc<Context>,
     deadline: Instant,
     lane: Option<&Session>,
-    auth: Option<&crate::admission::AuthSlot>,
+    auth: Option<&AuthSlot>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
