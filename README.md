@@ -279,7 +279,7 @@ cargo deny check
 
 ### 持续集成覆盖（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）
 
-- **跨平台构建与测试**：`ubuntu-24.04`（x86_64）、`ubuntu-24.04-arm`（aarch64）、`macos-15`（aarch64），运行 9 个集成测试套件及全量单元测试；
+- **跨平台构建与测试**：`ubuntu-24.04`（x86_64）、`ubuntu-24.04-arm`（aarch64）、`macos-15`（aarch64），运行 11 个集成测试套件及全量单元测试；
 - **裁剪矩阵与最新稳定版检查**：`--no-default-features`、`standard`、`fuzzing`、8 个独立工作区 Crate 测试与 `+stable` Clippy；
 - **供应链与脚本审计**：`cargo-deny 0.20.2`（漏洞公告、许可证、禁用依赖与源白名单）与脚本静态守卫；
 - **地理数据、模糊测试与参考客户端互通**：真实 GeoIP/GeoSite 集成测试、20 个 `cargo-fuzz` 协议解析目标（定期/手动触发）以及固定版本 Xray / sing-box / Mihomo 客户端互通验证。

@@ -89,11 +89,14 @@ impl HxClient for H3Client {
     }
 
     async fn recv_chunk(recv: &mut Self::Recv) -> io::Result<Option<Bytes>> {
+        // 放行标准 HTTP/3 >64 KiB DATA 帧（下游 `hx_download` 会按 `MAX_BLOCK` 分片），
+        // 仅保留 4 MiB 单块上界防恶意超大帧 OOM。
+        const MAX_H3_DATA_CHUNK: usize = 4 * 1024 * 1024;
         match recv.recv_data().await.map_err(h3_error)? {
             Some(mut next) => {
                 let size = next.remaining();
-                if size > MAX_BLOCK {
-                    return Err(invalid("XHTTP/3下行块超过64KiB"));
+                if size > MAX_H3_DATA_CHUNK {
+                    return Err(invalid("XHTTP/3下行块过大"));
                 }
                 Ok(Some(next.copy_to_bytes(size)))
             }

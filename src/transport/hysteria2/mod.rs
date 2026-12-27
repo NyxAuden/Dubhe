@@ -647,6 +647,7 @@ async fn run_connection(
             .as_ref()
             .map(|name| ctx.stats.user_counter(&options.tag, name));
         let udp_user = user.clone();
+        let udp_stop = stop.clone();
         tasks.spawn(async move {
             udp_loop(
                 udp_connection,
@@ -655,6 +656,7 @@ async fn run_connection(
                 udp_shared,
                 udp_traffic,
                 udp_user,
+                udp_stop,
             )
             .await;
         });
@@ -663,7 +665,7 @@ async fn run_connection(
         .as_deref()
         .map(|name| ctx.user_sessions.token(&options.tag, name));
     let streams = Arc::new(Semaphore::new(options.max_streams));
-    loop {
+    let draining = loop {
         // 回收已结束的流任务，避免长连接在高 churn 下累积 JoinSet 句柄。
         while let Some(result) = tasks.try_join_next() {
             if result.is_err() {
@@ -672,19 +674,19 @@ async fn run_connection(
         }
         tokio::select! {
             biased;
-            _ = force.cancelled() => break,
-            _ = stop.cancelled() => break,
+            _ = force.cancelled() => break false,
+            _ = stop.cancelled() => break true,
             _ = async {
                 match &user_token {
                     Some(token) => token.cancelled().await,
                     None => std::future::pending().await,
                 }
-            } => break,
-            _ = connection.closed() => break,
+            } => break false,
+            _ = connection.closed() => break false,
             accepted = connection.accept_bi() => {
                 let (send, recv) = match accepted {
                     Ok(pair) => pair,
-                    Err(_) => break,
+                    Err(_) => break false,
                 };
                 let Ok(permit) = streams.clone().try_acquire_owned() else {
                     let mut send = send;
@@ -716,6 +718,28 @@ async fn run_connection(
                     }
                 }));
             }
+        }
+    };
+
+    if draining && !force.is_cancelled() {
+        let shutdown = Duration::from_millis(ctx.limits.shutdown_timeout_ms);
+        tokio::select! {
+            biased;
+            _ = force.cancelled() => {}
+            _ = async {
+                match &user_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            _ = connection.closed() => {}
+            _ = timeout(shutdown, async {
+                while let Some(result) = tasks.join_next().await {
+                    if result.is_err() {
+                        tracing::debug!(event = "hysteria2_task_failed");
+                    }
+                }
+            }) => {}
         }
     }
 
@@ -818,16 +842,25 @@ async fn udp_loop(
     traffic: Option<Arc<crate::telemetry::UserCounters>>,
     // 已认证用户名；准入要按账户判定，而 `traffic` 只是计数器。
     user: Option<String>,
+    stop: CancellationToken,
 ) {
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut reassembler = client_udp::Reassembler::default();
+    let mut draining = false;
     loop {
         // 回收已结束的会话任务句柄。
         while tasks.try_join_next().is_some() {}
-        let datagram = match connection.read_datagram().await {
-            Ok(datagram) => datagram,
-            Err(_) => break,
+        let datagram = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                draining = true;
+                break;
+            }
+            result = connection.read_datagram() => match result {
+                Ok(datagram) => datagram,
+                Err(_) => break,
+            },
         };
         let message = match wire::decode_udp_message(&datagram) {
             Ok(message) => message,
@@ -870,7 +903,13 @@ async fn udp_loop(
             payload,
         );
     }
-    tasks.abort_all();
+    if draining {
+        // 停止接收新 UDP 映射并关闭现有会话通道，让已排队数据包自然排空；
+        // 外层 `run_connection` 会在 `shutdown_timeout_ms` 或 force 后兜底 abort。
+        drop(sessions);
+    } else {
+        tasks.abort_all();
+    }
     while tasks.join_next().await.is_some() {}
 }
 
@@ -1670,5 +1709,112 @@ mod tests {
         client_conn.close(VarInt::from_u32(0), b"");
         server_ep.close(VarInt::from_u32(0), b"");
         client_ep.close(VarInt::from_u32(0), b"");
+    }
+
+    #[tokio::test]
+    async fn run_connection_drains_existing_stream_on_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (server_ep, client_ep, server_conn, client_conn) = loopback_quic_pair().await;
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut socket, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let value = serde_json::json!({
+            "version": 2,
+            "inbounds": [{"type": "socks5", "tag": "hy2", "listen": "127.0.0.1:0"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"default": "direct"},
+            "limits": {
+                "handshake_timeout_ms": 2_000,
+                "shutdown_timeout_ms": 2_000
+            }
+        });
+        let ctx = Arc::new(Context::new(&Config::from_json(&value.to_string()).unwrap()).unwrap());
+        let shared = crate::forward::SharedContext::new();
+        let options = Arc::new(
+            Options::with_bandwidth(
+                "hy2".to_owned(),
+                &[User {
+                    name: "u".to_owned(),
+                    password: "p".to_owned(),
+                }],
+                None,
+                None,
+                true,
+                Bandwidth::default(),
+                false,
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let force = CancellationToken::new();
+
+        let server_conn_task = server_conn.clone();
+        let conn_task = tokio::spawn(run_connection_owned(
+            server_conn_task,
+            options,
+            ctx,
+            shared,
+            stop.clone(),
+            force,
+        ));
+
+        let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
+        let req = wire::encode_tcp_request(&echo_addr.to_string(), &[]).unwrap();
+        send.write_all(&req).await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut chunk = [0u8; 64];
+        let (ok, msg) = loop {
+            let n = recv.read(&mut chunk).await.unwrap().unwrap();
+            resp_buf.extend_from_slice(&chunk[..n]);
+            match wire::decode_tcp_response(&resp_buf) {
+                Ok(parsed) => break parsed,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => continue,
+                Err(error) => panic!("解码 TCP 响应失败: {error}"),
+            }
+        };
+        assert!(ok, "TCP 代理请求应成功建立: {msg}");
+
+        // 触发优雅停机：存量流应继续完成收发并自然排空，不能被立即 abort。
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !conn_task.is_finished(),
+            "优雅停机期间存在活跃流时不应立即结束连接任务"
+        );
+        send.write_all(b"drain-ok").await.unwrap();
+        send.finish().unwrap();
+        let echoed = recv.read_to_end(64).await.unwrap();
+        assert_eq!(echoed, b"drain-ok");
+
+        let result = timeout(Duration::from_secs(1), conn_task)
+            .await
+            .expect("存量流结束后 run_connection 应立即完成排空")
+            .unwrap();
+        assert!(result.is_ok());
+
+        let _ = echo_task.await;
+        server_conn.close(VarInt::from_u32(0), b"");
+        client_conn.close(VarInt::from_u32(0), b"");
+        server_ep.close(VarInt::from_u32(0), b"");
+        client_ep.close(VarInt::from_u32(0), b"");
+    }
+
+    async fn run_connection_owned(
+        connection: Connection,
+        options: Arc<Options>,
+        ctx: Arc<Context>,
+        shared: Arc<crate::forward::SharedContext>,
+        stop: CancellationToken,
+        force: CancellationToken,
+    ) -> io::Result<()> {
+        run_connection(&connection, options, ctx, shared, stop, force, None).await
     }
 }

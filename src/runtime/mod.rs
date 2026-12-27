@@ -358,60 +358,91 @@ impl Server {
             stop: stop.clone(),
             force: force.clone(),
         };
+        let mut failure = None;
+        let mut early_exit = false;
         for service in self.services {
             tracing::debug!(event = "service_starting", service = service.tag());
             tasks.spawn(service.run(self.context.clone(), stop.clone(), force.clone()));
         }
         if let Some((listener, api)) = self.api {
-            tasks.spawn(crate::admin::serve(
-                listener,
-                api,
-                self.context.stats.clone(),
-                self.context.connections.clone(),
-                self.apply.clone(),
-                stop.clone(),
-                force.clone(),
-            ));
+            // 先同步确认 API token 可读取，避免在异步任务首次 poll 前误发 ready。
+            if let Err(error) = api.load_token() {
+                failure = Some(anyhow::anyhow!("API token 加载失败: {error}"));
+            } else {
+                tasks.spawn(crate::admin::serve(
+                    listener,
+                    api,
+                    self.context.stats.clone(),
+                    self.context.connections.clone(),
+                    self.apply.clone(),
+                    stop.clone(),
+                    force.clone(),
+                ));
+            }
         }
-        for inbound in self.inbounds {
-            tracing::debug!(
-                event = "inbound_starting",
-                inbound = inbound.tag(),
-                address = ?inbound.local_addr()
-            );
-            tasks.spawn(inbound.run(run_ctx.clone()));
-        }
-        tracing::info!(event = "ready", listeners = self.addresses.len());
-        // 启动就绪才提交待定终态：把「取得 socket」报成「已启动」会让面板
-        // 在真正可用之前就确认成功。
-        if let Some(apply) = &self.apply {
-            apply.commit_pending();
-        }
-        if let Some(ready) = self.ready {
-            let _ = ready.send(());
-        }
-        let mut tick =
-            tokio::time::interval(Duration::from_millis(self.context.limits.stats_interval_ms));
-        let mut failure = None;
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                result = tasks.join_next(), if !tasks.is_empty() => {
-                    match result {
-                        Some(Ok(Ok(()))) => {},
-                        Some(Ok(Err(error))) => failure = Some(anyhow::anyhow!("监听任务失败: {:?}", error.kind())),
-                        Some(Err(_)) => failure = Some(anyhow::anyhow!("监听任务异常退出")),
-                        None => {},
+        let inbounds = self.inbounds;
+        if failure.is_none() {
+            for inbound in inbounds {
+                tracing::debug!(
+                    event = "inbound_starting",
+                    inbound = inbound.tag(),
+                    address = ?inbound.local_addr()
+                );
+                tasks.spawn(inbound.run(run_ctx.clone()));
+            }
+            // 让刚 spawn 的服务/API/入站任务完成首次 poll，捕获启动即失败的情况。
+            tokio::task::yield_now().await;
+            if let Some(result) = tasks.try_join_next() {
+                early_exit = true;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        failure = Some(anyhow::anyhow!("监听任务失败: {:?}", error.kind()));
                     }
-                    stop.cancel();
-                    break;
-                }
-                _ = tick.tick() => {
-                    let snapshot = self.context.stats.snapshot();
-                    tracing::info!(event="stats", connections=snapshot.connections,tcp_flows=snapshot.tcp_flows,udp_associations=snapshot.udp_associations,grpc_streams=snapshot.grpc_streams,xhttp_sessions=snapshot.xhttp_sessions,uplink=snapshot.uplink,downlink=snapshot.downlink,dropped=snapshot.dropped,rejected=snapshot.rejected);
+                    Err(_) => {
+                        failure = Some(anyhow::anyhow!("监听任务异常退出"));
+                    }
                 }
             }
+        } else {
+            drop(inbounds);
+        }
+        let ready_to_run = failure.is_none() && !early_exit && !stop.is_cancelled();
+        if ready_to_run {
+            tracing::info!(event = "ready", listeners = self.addresses.len());
+            // 启动就绪才提交待定终态：把「取得 socket」报成「已启动」会让面板
+            // 在真正可用之前就确认成功。
+            if let Some(apply) = &self.apply {
+                apply.commit_pending();
+            }
+            if let Some(ready) = self.ready {
+                let _ = ready.send(());
+            }
+            let mut tick =
+                tokio::time::interval(Duration::from_millis(self.context.limits.stats_interval_ms));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    result = tasks.join_next(), if !tasks.is_empty() => {
+                        match result {
+                            Some(Ok(Ok(()))) => {},
+                            Some(Ok(Err(error))) => failure = Some(anyhow::anyhow!("监听任务失败: {:?}", error.kind())),
+                            Some(Err(_)) => failure = Some(anyhow::anyhow!("监听任务异常退出")),
+                            None => {},
+                        }
+                        stop.cancel();
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        let snapshot = self.context.stats.snapshot();
+                        tracing::info!(event="stats", connections=snapshot.connections,tcp_flows=snapshot.tcp_flows,udp_associations=snapshot.udp_associations,grpc_streams=snapshot.grpc_streams,xhttp_sessions=snapshot.xhttp_sessions,uplink=snapshot.uplink,downlink=snapshot.downlink,dropped=snapshot.dropped,rejected=snapshot.rejected);
+                    }
+                }
+            }
+        } else {
+            // 未真正就绪：丢弃 ready sender，让接收端立即收到 Err(RecvError)。
+            drop(self.ready);
         }
         stop.cancel();
         let drained = timeout(
@@ -465,6 +496,46 @@ impl Server {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod ready_barrier_tests {
+    use super::*;
+    use crate::apply::{ApplyMode, ApplyResult, ApplyState};
+
+    #[tokio::test]
+    async fn immediate_startup_failure_drops_ready_without_committing_apply() {
+        let json = serde_json::json!({
+            "version": 2,
+            "inbounds": [
+                {"type": "socks5", "tag": "socks", "listen": "127.0.0.1:0"}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"default": "direct"},
+            "dns": {"servers": ["127.0.0.1:53"]}
+        });
+        let config = Config::from_json(&json.to_string()).expect("测试配置应有效");
+        let apply = ApplyState::new(None);
+        let attempt = apply.begin();
+        apply.stage_commit(attempt, ApplyMode::Rebind, ApplyResult::Applied, None, None);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = Server::bind(config)
+            .await
+            .expect("绑定测试 Server 应成功")
+            .with_apply_state(apply.clone())
+            .with_ready_signal(ready_tx);
+        let stop = CancellationToken::new();
+        let observed_stop = stop.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move { Err(io::Error::other("startup-boom")) });
+
+        let (result, ready) = tokio::join!(server.run_with_tasks(stop, tasks), ready_rx);
+        assert!(result.is_err(), "启动即失败必须返回 Err");
+        assert!(ready.is_err(), "启动即失败必须丢弃 ready_tx 而不误发 ready");
+        assert!(observed_stop.is_cancelled(), "启动即失败必须触发停机令牌");
+        assert!(apply.has_staged(), "未真正就绪时不得提交 staged 终态");
+        assert_eq!(apply.snapshot().active_revision, 1);
     }
 }
 

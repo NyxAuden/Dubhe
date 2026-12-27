@@ -1036,9 +1036,12 @@ pub(super) async fn write_stream_headers<W: AsyncWrite + Unpin>(
 }
 
 pub(super) fn unique_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("s{now:x}{:x}", std::process::id())
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("s{now:x}-{:x}-{seq:x}", std::process::id())
 }

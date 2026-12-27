@@ -249,6 +249,7 @@ impl OutboundReality {
             .map_err(|()| anyhow!("REALITY public_key 必须是 32 字节 base64"))?
             .try_into()
             .map_err(|_| anyhow!("REALITY public_key 必须是 32 字节 base64"))?;
+        ensure!(public_key != [0u8; 32], "REALITY public_key 不能为全零公钥");
         ensure!(
             self.short_id.len() <= 16 && self.short_id.len().is_multiple_of(2),
             "REALITY short_id 必须是最多16个偶数位十六进制字符"
@@ -327,5 +328,35 @@ impl fmt::Debug for OutboundReality {
                 &self.mldsa65_verify.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_reality_rejects_all_zero_public_key() {
+        let zero_std = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        let zero_url = URL_SAFE_NO_PAD.encode([0u8; 32]);
+        for key in [zero_std, zero_url] {
+            let reality = OutboundReality {
+                public_key: key,
+                short_id: String::new(),
+                server_name: "example.com".to_owned(),
+                version: None,
+                mldsa65_verify: None,
+            };
+            assert!(reality.parse_verified().is_err());
+        }
+
+        let valid = OutboundReality {
+            public_key: URL_SAFE_NO_PAD.encode([1u8; 32]),
+            short_id: String::new(),
+            server_name: "example.com".to_owned(),
+            version: None,
+            mldsa65_verify: None,
+        };
+        assert!(valid.parse_verified().is_ok());
     }
 }

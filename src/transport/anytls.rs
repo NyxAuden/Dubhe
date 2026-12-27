@@ -463,6 +463,25 @@ where
     write.shutdown().await
 }
 
+/// 发送控制帧并防止对端停读 TCP 窗口导致 `read_loop` 无限阻塞。
+/// 返回 `false` 表示已触发强制取消、用户吊销、超时或发送通道关闭。
+async fn send_control_frame(
+    frames: &mpsc::Sender<Outgoing>,
+    frame: Outgoing,
+    force: &CancellationToken,
+    user_token: &CancellationToken,
+    send_timeout: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = force.cancelled() => false,
+        _ = user_token.cancelled() => false,
+        result = tokio::time::timeout(send_timeout, frames.send(frame)) => {
+            matches!(result, Ok(Ok(())))
+        }
+    }
+}
+
 async fn read_loop<R>(
     read: &mut BufReader<R>,
     frames: mpsc::Sender<Outgoing>,
@@ -576,16 +595,33 @@ where
                         io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
                     })??;
                 if !settings_received {
-                    let _ = frames
-                        .send(control(COMMAND_ALERT, 0, b"settings required"))
-                        .await;
+                    let _ = send_control_frame(
+                        &frames,
+                        control(COMMAND_ALERT, 0, b"settings required"),
+                        &force,
+                        &user_token,
+                        stream_send_timeout,
+                    )
+                    .await;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "AnyTLS 客户端未先发送 Settings",
                     ));
                 }
                 if stop.is_cancelled() {
-                    let _ = frames.send(control(COMMAND_FIN, id, &[])).await;
+                    if !send_control_frame(
+                        &frames,
+                        control(COMMAND_FIN, id, &[]),
+                        &force,
+                        &user_token,
+                        stream_send_timeout,
+                    )
+                    .await
+                    {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Ok(());
+                    }
                     continue;
                 }
                 if streams.contains_key(&id) {
@@ -593,7 +629,19 @@ where
                 }
                 streams.retain(|_, handle| !handle.data.is_closed());
                 if streams.len() >= MAX_STREAMS {
-                    let _ = frames.send(control(COMMAND_FIN, id, &[])).await;
+                    if !send_control_frame(
+                        &frames,
+                        control(COMMAND_FIN, id, &[]),
+                        &force,
+                        &user_token,
+                        stream_send_timeout,
+                    )
+                    .await
+                    {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Ok(());
+                    }
                     continue;
                 }
                 let (data, incoming) = mpsc::channel(STREAM_BUFFER);
@@ -720,23 +768,38 @@ where
                 // 该键）时，在 ServerSettings 之前原样下发服务端方案。
                 // 未识别的键（例如客户端自造的 padding-scheme）一律不参与比较，
                 // 更不能把其内容当作方案回显。
-                if settings_field(&payload, "padding-md5") != Some(scheme.md5()) {
-                    let _ = frames
-                        .send(control(
-                            COMMAND_UPDATE_PADDING_SCHEME,
-                            0,
-                            scheme.raw().as_bytes(),
-                        ))
-                        .await;
+                if settings_field(&payload, "padding-md5") != Some(scheme.md5())
+                    && !send_control_frame(
+                        &frames,
+                        control(COMMAND_UPDATE_PADDING_SCHEME, 0, scheme.raw().as_bytes()),
+                        &force,
+                        &user_token,
+                        stream_send_timeout,
+                    )
+                    .await
+                {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Ok(());
                 }
                 // 上游 `handleSettings`：解析失败或版本低于 2 时只记录，不回
                 // ServerSettings；达到 2 才更新 peerVersion 并回 `v=2`。
                 let version = settings_version(&payload);
                 if version >= PROTOCOL_VERSION {
                     peer_version = version;
-                    let _ = frames
-                        .send(control(COMMAND_SERVER_SETTINGS, 0, SERVER_SETTINGS))
-                        .await;
+                    if !send_control_frame(
+                        &frames,
+                        control(COMMAND_SERVER_SETTINGS, 0, SERVER_SETTINGS),
+                        &force,
+                        &user_token,
+                        stream_send_timeout,
+                    )
+                    .await
+                    {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Ok(());
+                    }
                 }
             }
             COMMAND_ALERT => {
@@ -776,7 +839,19 @@ where
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "AnyTLS 帧体读取超时")
                     })??;
-                let _ = frames.send(control(COMMAND_HEART_RESPONSE, id, &[])).await;
+                if !send_control_frame(
+                    &frames,
+                    control(COMMAND_HEART_RESPONSE, id, &[]),
+                    &force,
+                    &user_token,
+                    stream_send_timeout,
+                )
+                .await
+                {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Ok(());
+                }
             }
             _ => {
                 tokio::time::timeout(frame_timeout, skip(read, length))

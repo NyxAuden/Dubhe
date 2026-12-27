@@ -438,13 +438,18 @@ async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     args: ServeConnArgs,
 ) -> io::Result<()> {
     let head_limit = xhttp_config(&args.config)?.server_max_header_bytes();
-    let env = args.request_ctx(&args.ctx, args.absolute);
+    let duration = Duration::from_millis(args.ctx.limits.handshake_timeout_ms);
     loop {
+        let deadline = if args.auth.pending() {
+            args.absolute
+        } else {
+            Instant::now() + duration
+        };
         let head = tokio::select! {
             biased;
             _ = args.force.cancelled() => return Ok(()),
             _ = args.stop.cancelled() => return Ok(()),
-            head = conn.read_head(args.absolute, head_limit) => head?,
+            head = conn.read_head(deadline, head_limit) => head?,
         };
         let Some(head) = head else {
             return Ok(());
@@ -454,6 +459,7 @@ async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .get(http::header::CONNECTION)
             .and_then(|v| v.to_str().ok())
             .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
+        let env = args.request_ctx(&args.ctx, deadline);
         match handle_h1(conn, head, &env).await {
             Ok(Some(next)) if keep => conn = next,
             Ok(_) => return Ok(()),
@@ -555,7 +561,8 @@ async fn handle_h1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let mut packet = PacketBody::new(&env.pool.buffer_bytes, xhttp, &head.headers)?;
                 conn.read_body(&head.body, &mut packet).await?;
                 let lane = env.pool.open(session)?;
-                lane.push_seq(seq, packet.chunk, packet.limit, None).await
+                lane.push_seq(seq, packet.chunk, packet.limit, Some(env.auth))
+                    .await
             })
             .await
             .map_err(|_| auth_timeout())?;

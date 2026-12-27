@@ -55,6 +55,9 @@ pub fn parse_endpoint(value: &str) -> Option<(Host, u16)> {
         }
         (Host::parse(host)?, port)
     };
+    if raw_port.is_empty() || !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     let port: u16 = raw_port.parse().ok()?;
     (port != 0).then_some((host, port))
 }
@@ -107,5 +110,16 @@ mod tests {
     fn parse_endpoint_rejects_unbracketed_ipv6() {
         assert!(parse_endpoint("::1:1080").is_none());
         assert!(parse_endpoint("[::1]:1080").is_some());
+    }
+
+    #[test]
+    fn parse_endpoint_rejects_non_digit_port() {
+        assert!(parse_endpoint("example.com:+443").is_none());
+        assert!(parse_endpoint("[::1]:+443").is_none());
+        assert!(parse_endpoint("example.com:0").is_none());
+        assert_eq!(
+            parse_endpoint("example.com:443"),
+            Some((Host::Domain("example.com".to_owned()), 443))
+        );
     }
 }

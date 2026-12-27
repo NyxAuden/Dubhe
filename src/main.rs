@@ -489,16 +489,16 @@ async fn commit_api_transition(
             listener,
             token,
         } => {
-            if let Some(old) = admin.take() {
-                old.shutdown().await;
-            }
-            *admin = Some(PersistentAdmin::start_prepared(
+            let next_admin = PersistentAdmin::start_prepared(
                 listen,
                 listener,
                 token,
                 binding,
                 Some(apply.clone()),
-            )?);
+            )?;
+            if let Some(old) = admin.replace(next_admin) {
+                old.shutdown().await;
+            }
         }
         PendingApi::Disable => {
             if let Some(old) = admin.take() {
@@ -775,22 +775,24 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                             started_ok = ready.is_ok();
                         }
                     }
-                    if started_ok {
-                        current_stats.set_timeouts(
-                            new_config.limits.idle_timeout_ms,
-                            new_config.limits.uplink_only_ms,
-                            new_config.limits.downlink_only_ms,
-                        );
-                        if let Err(error) = commit_api_transition(
+                    if started_ok
+                        && let Err(error) = commit_api_transition(
                             &mut persistent_admin,
                             pending_api,
                             next_binding,
                             &apply,
                         )
                         .await
-                        {
-                            tracing::error!(event = "reload_bind", reason = %error);
-                        }
+                    {
+                        tracing::error!(event = "reload_bind", reason = %error);
+                        started_ok = false;
+                    }
+                    if started_ok {
+                        current_stats.set_timeouts(
+                            new_config.limits.idle_timeout_ms,
+                            new_config.limits.uplink_only_ms,
+                            new_config.limits.downlink_only_ms,
+                        );
                         let old_stop = std::mem::replace(&mut stop, next_stop);
                         let mut old_running = std::mem::replace(&mut running, next_running);
                         old_stop.cancel();
@@ -937,6 +939,7 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                 );
                 // 事件驱动等待新实例 ready（取代 5ms 轮询）；等待期间仍响应退出与启动失败。
                 let mut exit = false;
+                let mut started_ok = false;
                 tokio::select! {
                     biased;
                     result = &mut running => {
@@ -949,10 +952,28 @@ async fn run(path: PathBuf, mut config: Config) -> Result<()> {
                     // 会吞掉这一次信号，进程要等第二次 TERM 才退出。
                     _ = interrupt.recv() => exit = true,
                     _ = terminate.recv() => exit = true,
-                    _ = ready_rx => {}
+                    ready = ready_rx => {
+                        started_ok = ready.is_ok();
+                    }
                 }
                 if exit {
                     break;
+                }
+                if !started_ok {
+                    tracing::error!(
+                        event = "reload_bind",
+                        reason = "候选实例未发送 ready 信号即退出"
+                    );
+                    stop.cancel();
+                    let result = (&mut running).await;
+                    if let Some(admin) = persistent_admin.take() {
+                        admin.shutdown().await;
+                    }
+                    return match result {
+                        Ok(Err(error)) => Err(error),
+                        Ok(Ok(())) => Err(anyhow::anyhow!("候选实例未发送 ready 信号即退出")),
+                        Err(error) => Err(anyhow::anyhow!("服务端任务异常退出: {error}")),
+                    };
                 }
                 continue;
             }

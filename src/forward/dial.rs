@@ -228,6 +228,8 @@ async fn connect_bound(
         use std::os::fd::AsRawFd;
         let enable: libc::c_int = 1;
         // Linux 4.2+ 支持在 SOL_IP 上设置 IP_BIND_ADDRESS_NO_PORT（适用于 IPv4/IPv6）
+        // SAFETY: `socket` 为已创建且有效的 TCP 套接字；`enable` 在本次调用期间有效且按
+        // `libc::c_int` 对齐，传入的指针长度与之严格匹配。
         let rc = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
