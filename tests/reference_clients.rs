@@ -257,7 +257,7 @@ impl Protocol {
             Self::Hysteria2 | Self::Tuic | Self::Snell | Self::SnellV6 | Self::AnyTls
                 if client == "xray" =>
             {
-                Some("Xray v26.11.9 没有该协议出站")
+                Some("Xray v26.12.22 没有该协议出站")
             }
             Self::Naive if client == "mihomo" => Some("Mihomo v1.19.35 没有 naive 代理类型"),
             // sing-box 的 naive 出站通过 cgo 调用 Cronet C API，运行时 dlopen
@@ -267,16 +267,16 @@ impl Protocol {
             Self::Naive if client == "sing-box" => {
                 Some("sing-box 1.14.10 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
             }
-            Self::ShadowTls if client == "xray" => Some("Xray v26.11.9 没有 ShadowTLS"),
+            Self::ShadowTls if client == "xray" => Some("Xray v26.12.22 没有 ShadowTLS"),
             Self::VlessXhttp if client == "sing-box" => {
                 Some("sing-box 1.14.10 的 v2ray transport 无 xhttp")
             }
-            // Xray v26.11.9 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
+            // Xray v26.12.22 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
             Self::VlessHttp if client == "xray" => {
-                Some("Xray v26.11.9 已移除 http transport，改用 XHTTP")
+                Some("Xray v26.12.22 已移除 http transport，改用 XHTTP")
             }
             Self::VlessQuic if client == "xray" => {
-                Some("Xray v26.11.9 已移除旧 QUIC transport，改用 XHTTP H3")
+                Some("Xray v26.12.22 已移除旧 QUIC transport，改用 XHTTP H3")
             }
             // Mihomo v1.19.35 的 VLESS 出站只有 ws/http(h2)/xhttp/grpc 分支，无 kcp/quic。
             Self::VlessKcp | Self::VlessQuic if client == "mihomo" => {
@@ -753,7 +753,7 @@ fn verify_reference_binary(client: &ReferenceClient) -> Result<()> {
     let pinned = match client.name.as_str() {
         "mihomo" => "v1.19.35",
         "sing-box" => "v1.14.10",
-        "xray" => "v26.11.9",
+        "xray" => "v26.12.22",
         _ => bail!("未知参考客户端"),
     };
     ensure!(client.version == pinned, "参考客户端版本不符合固定版本");
@@ -1151,8 +1151,8 @@ fn client_config(
         "xray" => {
             // https://github.com/XTLS/Xray-core/blob/a4a3dff5b20c2faae567b742c172c7b95e75c083/infra/conf/vless.go
             let settings = match protocol {
-                Protocol::Trojan => json!({"servers": [{"address": "127.0.0.1",
-                    "port": server.port(), "password": credential}]}),
+                Protocol::Trojan => json!({"address": "127.0.0.1",
+                    "port": server.port(), "password": credential}),
                 Protocol::Vless
                 | Protocol::VlessXudp
                 | Protocol::VlessVision
@@ -1177,10 +1177,10 @@ fn client_config(
                     }})
                 }
                 Protocol::Vmess => {
-                    // Xray 的 VMess 出站用 vnext/servers 形状，且 security 必填
-                    // （auto/aes-128-gcm/chacha20-poly1305/none/zero）。
-                    json!({"vnext": [{"address": "127.0.0.1", "port": server.port(),
-                        "users": [{"id": credential, "security": "auto", "alterId": 0}]}]})
+                    // Xray v26.12.22 起 VMess 出站统一采用平铺 settings（移除 vnext），
+                    // 且 security 必填（auto/aes-128-gcm/chacha20-poly1305/none/zero）。
+                    json!({"address": "127.0.0.1", "port": server.port(),
+                        "id": credential, "security": "auto"})
                 }
                 // Xray v26.10.31 的协议列表里没有 hysteria2 / tuic；此分支不可达，
                 // 由 Protocol::supported_by 在生成用例前拦下。
@@ -2620,7 +2620,7 @@ fn configuration_generation_trojan_preserves_existing_outbounds() -> Result<()> 
         xray["outbounds"][0],
         json!({
             "tag": "kernel", "protocol": "trojan",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": 1443, "password": PASSWORD}]},
+            "settings": {"address": "127.0.0.1", "port": 1443, "password": PASSWORD},
             "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
                 "serverName": "localhost", "allowInsecure": false, "disableSystemRoot": true,
                 "certificates": [{"certificateFile": trust, "usage": "verify", "oneTimeLoading": true}]}},
@@ -2714,7 +2714,7 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
                     "xray" => {
                         let outbound = &config["outbounds"][0];
                         let identity = match protocol {
-                            Protocol::Trojan => &outbound["settings"]["servers"][0]["password"],
+                            Protocol::Trojan => &outbound["settings"]["password"],
                             Protocol::Vless
                             | Protocol::VlessXudp
                             | Protocol::VlessVision
@@ -2727,8 +2727,8 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
                             | Protocol::VlessQuic
                             | Protocol::VlessEncryption
                             | Protocol::VlessReality => &outbound["settings"]["id"],
-                            // Xray 的 VMess 出站用 vnext[].users[].id。
-                            Protocol::Vmess => &outbound["settings"]["vnext"][0]["users"][0]["id"],
+                            // Xray v26.12.22 起 VMess 出站平铺 settings.id。
+                            Protocol::Vmess => &outbound["settings"]["id"],
                             Protocol::Hysteria2
                             | Protocol::Tuic
                             | Protocol::Snell
@@ -3431,7 +3431,7 @@ async fn sing_box_hysteria2_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.11.9 没有 hysteria2 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.12.22 没有 hysteria2 协议；此用例应显式跳过"]
 async fn xray_hysteria2_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Hysteria2).await
 }
@@ -3449,7 +3449,7 @@ async fn sing_box_tuic_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.11.9 没有 tuic 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.12.22 没有 tuic 协议；此用例应显式跳过"]
 async fn xray_tuic_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Tuic).await
 }
@@ -3479,7 +3479,7 @@ async fn sing_box_snell_v6_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.11.9 没有 snell 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.12.22 没有 snell 协议；此用例应显式跳过"]
 async fn xray_snell_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::Snell).await
 }
@@ -3497,7 +3497,7 @@ async fn sing_box_anytls_tcp_udp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.11.9 没有 anytls 协议；此用例应显式跳过"]
+#[ignore = "Xray v26.12.22 没有 anytls 协议；此用例应显式跳过"]
 async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::AnyTls).await
 }
@@ -3582,7 +3582,7 @@ async fn sing_box_shadowtls_tcp_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Xray v26.11.9 没有 ShadowTLS；此用例应显式跳过"]
+#[ignore = "Xray v26.12.22 没有 ShadowTLS；此用例应显式跳过"]
 async fn xray_shadowtls_is_explicitly_skipped() -> Result<()> {
     real_interop("xray", Protocol::ShadowTls).await
 }

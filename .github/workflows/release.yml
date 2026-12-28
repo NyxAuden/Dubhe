@@ -34,7 +34,7 @@ jobs:
           - os: ubuntu-24.04-arm
             asset: linux-aarch64-gnu
             target: ""
-          - os: macos-15
+          - os: macos-latest
             asset: darwin-arm64
             target: ""
 

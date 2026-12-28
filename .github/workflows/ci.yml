@@ -27,7 +27,7 @@ jobs:
         os:
           - ubuntu-24.04
           - ubuntu-24.04-arm
-          - macos-15
+          - macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,7 +230,7 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-15
+          - macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -252,6 +252,22 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --test reference_clients -- --ignored --test-threads=1 2>&1 | tee interop.log
+      - name: Annotate interop failures
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("interop.log").read_text(errors="replace")
+          blocks = re.findall(r"(---- [^\n]+ stdout ----.*?)(?=\n---- |\nfailures:|\Z)", text, re.S)
+          for b in blocks[:10]:
+              one_line = " | ".join(line.strip() for line in b.strip().splitlines()[:8] if line.strip())
+              print(f"::error::{one_line}")
+          if not blocks:
+              for line in text.splitlines():
+                  if "FAILED" in line or "error[" in line:
+                      print(f"::error::{line.strip()}")
+          PY
       - name: Verify exported client configs against pinned binaries
         shell: bash
         run: |
