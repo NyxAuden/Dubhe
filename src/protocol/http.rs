@@ -118,7 +118,10 @@ async fn handshake_impl<S: AsyncRead + AsyncWrite + Unpin>(
     let uri = target
         .parse::<http::Uri>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "代理请求目标无效"))?;
-    if uri.scheme_str() != Some("http") {
+    if uri
+        .scheme_str()
+        .is_none_or(|s| !s.eq_ignore_ascii_case("http"))
+    {
         return fail(io, 400, "代理请求必须使用 http:// 或 CONNECT").await;
     }
     let authority = uri
@@ -312,4 +315,37 @@ fn make_target(host: &str, port: u16) -> io::Result<Target> {
 
 async fn read_head<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<(Vec<u8>, usize)> {
     crate::util::read_http_head(io, MAX_HEAD, READ_CHUNK, "HTTP 代理").await
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn absolute_uri_scheme_is_case_insensitive_for_http_only() {
+        let mut ok = tokio::io::duplex(512);
+        ok.0.write_all(b"GET HTTP://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let accepted = handshake(&mut ok.1, &[]).await.unwrap();
+        assert_eq!(
+            accepted.request.target.host,
+            Host::Domain("example.com".into())
+        );
+        assert_eq!(accepted.request.target.port, 80);
+        assert!(accepted.rewritten.is_some());
+
+        for bad in [
+            b"GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+            b"GET HTTPS://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+        ] {
+            let mut io = tokio::io::duplex(512);
+            io.0.write_all(bad).await.unwrap();
+            assert!(handshake(&mut io.1, &[]).await.is_err());
+            let mut reply = [0u8; 16];
+            let n = io.0.read(&mut reply).await.unwrap();
+            assert!(reply[..n].starts_with(b"HTTP/1.1 400"));
+        }
+    }
 }

@@ -195,7 +195,7 @@
 | nom | 7.1.3 | 传递 | MIT | 1.48 |
 | notify | 8.2.1 | 传递 | CC0-1.0 | 1.85 |
 | notify-types | 2.2.0 | 传递 | MIT OR Apache-2.0 | 1.88 |
-| nowhere | 3.6.2 | 直接（含开发） | GPL-3.0-only | 未声明 |
+| nowhere | 3.7.1 | 直接（含开发） | GPL-3.0-only | 未声明 |
 | nu-ansi-term | 0.50.3 | 传递 | MIT | 1.62.1 |
 | num-bigint | 0.4.8 | 传递 | MIT OR Apache-2.0 | 1.60 |
 | num-conv | 0.2.0 | 传递 | MIT OR Apache-2.0 | 1.57.0 |

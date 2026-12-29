@@ -483,3 +483,58 @@ fn tls_sni_empty_hostname_is_invalid() {
 
     assert_eq!(tls_server_name(&record), Sniffed::Invalid);
 }
+
+fn quic_v2_long_header(kind: u8, token: Option<&[u8]>, payload: &[u8]) -> Vec<u8> {
+    let dcid = [0x22u8; 8];
+    let mut packet = vec![0xc0u8 | (kind << 4)];
+    packet.extend_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    packet.push(dcid.len() as u8);
+    packet.extend_from_slice(&dcid);
+    packet.push(0); // SCID length
+    if let Some(token) = token {
+        put_varint(&mut packet, token.len());
+        packet.extend_from_slice(token);
+    }
+    put_varint(&mut packet, payload.len());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+#[test]
+fn quic_rejects_zero_fixed_bit() {
+    let mut bad_initial = quic_initial("fixed-bit.example");
+    bad_initial[0] &= !0x40;
+    assert_eq!(quic_server_name(&bad_initial), None);
+
+    let mut bad_zero_rtt = quic_zero_rtt(b"zero");
+    bad_zero_rtt[0] &= !0x40;
+    let mut coalesced = bad_zero_rtt;
+    coalesced.extend_from_slice(&quic_initial("after-bad-fixed.example"));
+    assert_eq!(quic_server_name(&coalesced), None);
+}
+
+#[test]
+fn quic_v2_coalesced_packet_types_and_token() {
+    let trailing = quic_initial("after-v2.example");
+
+    // RFC 9369 §3.2: v2 Handshake 类型为 3，不能误判为 Retry。
+    let mut hs_then_initial = quic_v2_long_header(3, None, b"handshake");
+    hs_then_initial.extend_from_slice(&trailing);
+    assert_eq!(
+        quic_server_name(&hs_then_initial),
+        Some("after-v2.example".into())
+    );
+
+    // RFC 9369 §3.2: v2 Initial 类型为 1，跳过前导包时必须跳过 token。
+    let mut init_then_initial = quic_v2_long_header(1, Some(b"retry-token"), b"bad-init");
+    init_then_initial.extend_from_slice(&trailing);
+    assert_eq!(
+        quic_server_name(&init_then_initial),
+        Some("after-v2.example".into())
+    );
+
+    // RFC 9369 §3.2: v2 Retry 类型为 0，没有 Length 字段，必须停止。
+    let mut retry_then_initial = quic_v2_long_header(0, None, b"retry-body");
+    retry_then_initial.extend_from_slice(&trailing);
+    assert_eq!(quic_server_name(&retry_then_initial), None);
+}

@@ -556,7 +556,11 @@ fn parse_geosite(path: &Path, budget: &mut Budget) -> Result<HashMap<String, Vec
     for entry in list.entry {
         let mut items = Vec::with_capacity(entry.domain.len());
         for domain in entry.domain {
-            let value = domain.value.trim().to_ascii_lowercase();
+            let value = domain
+                .value
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
             if value.is_empty() {
                 continue;
             }
@@ -755,7 +759,7 @@ fn collect_domains(
             out.push(DomainMatcher::Regex(text.to_owned()));
             continue;
         }
-        let value = text.trim().to_ascii_lowercase();
+        let value = text.trim().trim_end_matches('.').to_ascii_lowercase();
         ensure!(!value.is_empty(), "rule-set 的 {key} 含空字符串");
         let item = match key {
             "domain" => DomainMatcher::Full(value),

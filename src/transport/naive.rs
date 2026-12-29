@@ -229,11 +229,11 @@ async fn handle_stream(
     .await
 }
 
-/// 只有正式UoT魔数允许0端口占位；普通HTTP代理目标规则保持不变。
+/// 只有正式UoT魔数（v1/v2）允许0端口占位；普通HTTP代理目标规则保持不变。
 pub(super) fn authority_target(value: &str) -> io::Result<crate::session::Target> {
     if let Ok(authority) = value.parse::<http::uri::Authority>()
         && authority.port_u16() == Some(0)
-        && authority.host() == super::naive_client::UOT_HOST
+        && crate::udp::is_uot_domain(authority.host())
     {
         return Ok(crate::session::Target {
             host: crate::session::Host::Domain(authority.host().to_owned()),
@@ -254,4 +254,20 @@ fn reject(respond: &mut SendResponse<Bytes>, status: StatusCode) -> io::Result<(
         )
         .map(|_| ())
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authority_target;
+    use crate::session::Host;
+
+    #[test]
+    fn authority_target_allows_uot_v1_and_v2_port_zero_only() {
+        for magic in ["sp.udp-over-tcp.arpa", "sp.v2.udp-over-tcp.arpa"] {
+            let target = authority_target(&format!("{magic}:0")).expect("应放行 UoT 魔数");
+            assert_eq!(target.host, Host::Domain(magic.to_owned()));
+            assert_eq!(target.port, 0);
+        }
+        assert!(authority_target("example.com:0").is_err());
+    }
 }

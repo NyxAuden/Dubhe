@@ -3,14 +3,13 @@
 本页只记录**可复核的事实**，以及**由事实直接得出的差距**。每条都标证据等级，
 不写推测。
 
-固定基线（2026-12-18 复核并完成实机互操作验收）：
+固定基线（2026-12-29 复核并完成实机互操作验收）：
 
 | 上游 | 版本 | commit |
 |---|---|---|
-| XTLS/Xray-core | v26.11.9 | `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` |
-| SagerNet/sing-box | v1.14.10 | `b6687472371b340a3eb800beeba34d899c5df659` |
-| SagerNet/sing | `v0.9.7-0.20261215065025-7151e5119da6` | sing-box v1.14.10 的 `go.mod` 指定 |
-| MetaCubeX/mihomo | v1.19.35 | `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` |
+| XTLS/Xray-core | v26.12.22 | `cb0b20ee851d7fd68a903756b0c6ae3cd6486349` |
+| SagerNet/sing-box | v1.14.12 | `68c269c0f816ab3740a29f8531ba544e56694506` |
+| MetaCubeX/mihomo | v1.19.36 | `d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0` |
 
 > 注：初版源码摘录核对自 `Xray-core v26.10.31`（`a4a3dff5...`）与 `sing-box v1.14.4`（`c005f353...`）；2026-12-18 已复核升级至上述最新稳定版（`sing-box v1.14.10` 核心协议实机互操作通过），确认下述协议与路由语义未发生破坏性变化，同时同步吸收了 Mihomo `v1.19.34`/`v1.19.35` 新增的 Snell v6（`mode` + `userkey`）客户端支持（**A** `adapter/outbound/snell.go` 提交 `f1f640b1`、`d569d9eb`，**C** `mihomo_snell_v6_authentication` 实机通过）。
 

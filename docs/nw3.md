@@ -4,7 +4,7 @@
 
 ## 来源与许可
 
-NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES-128-CTR）、UDP Socket Extension、Vector TLS Ember 预热连接池与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.6.2（upstream `main` `557b8e9`）的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
+NW3 线格式、TLS/QUIC 承载、认证、Morph 伪装（含 Core Morph 与 AES-128-CTR）、UDP Socket Extension、Vector TLS Ember 预热连接池与转发逻辑**直接复用** [Nowhere](https://github.com/NodePassProject/Nowhere) 3.7.1（upstream release `v3.7.1` / `00000df`）的源码（`vendor/nowhere`，GPL-3.0-only），本仓库因此整体采用 GPL-3.0-only。本内核只新增配置到 Portal/Egress URL 的适配层（`src/transport/nw3.rs`）与运行生命周期接入。
 
 复用时对 `vendor/nowhere` 做了最小本地适配（含 VectorClient TCP/UDP 公共 API，内部经 `PortalClient::for_service` 自动启用 Vector TLS Ember 预热连接池），见该目录 `KERNEL-ADAPTER.md`；既有生命周期适配包括：
 

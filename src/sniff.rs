@@ -439,15 +439,19 @@ pub(crate) fn quic_server_name(datagram: &[u8]) -> Option<String> {
 /// Initial 含 Token 长度字段；0-RTT/Handshake 不含。Version Negotiation 与
 /// Retry 没有通用 Length 字段，遇到即停止。
 fn long_header_packet_len(packet: &[u8]) -> Option<usize> {
-    if packet.len() < 7 || packet[0] & 0x80 == 0 {
+    if packet.len() < 7 || packet[0] & 0xc0 != 0xc0 {
         return None;
     }
     let version = u32::from_be_bytes(packet[1..5].try_into().ok()?);
-    if version == 0 {
-        return None;
-    }
+    // RFC 9000 §17.2 (v1): Initial=0, 0-RTT=1, Handshake=2, Retry=3。
+    // RFC 9369 §3.2 (v2): Retry=0, Initial=1, 0-RTT=2, Handshake=3。
+    let (initial_kind, retry_kind) = match version {
+        1 => (0, 3),
+        0x6b33_43cf => (1, 0),
+        _ => return None,
+    };
     let kind = (packet[0] >> 4) & 0x03;
-    if kind == 3 {
+    if kind == retry_kind {
         return None;
     }
     let mut offset = 5;
@@ -463,7 +467,7 @@ fn long_header_packet_len(packet: &[u8]) -> Option<usize> {
         return None;
     }
     offset = offset.checked_add(scid_len)?;
-    if kind == 0 {
+    if kind == initial_kind {
         let token_len = usize::try_from(varint(packet, &mut offset)?).ok()?;
         offset = offset.checked_add(token_len)?;
     }
@@ -474,16 +478,23 @@ fn long_header_packet_len(packet: &[u8]) -> Option<usize> {
 
 /// 尝试把一个 v1/v2 Initial 包解密并提取 SNI；失败返回 `None`。
 fn initial_server_name(packet: &[u8]) -> Option<String> {
-    if packet.len() < 7 || packet[0] & 0x80 == 0 {
+    if packet.len() < 7 || packet[0] & 0xc0 != 0xc0 {
         return None;
     }
     let version = u32::from_be_bytes(packet[1..5].try_into().ok()?);
-    // 长首部 0x30 位：v1 Initial = 0，v2 Initial = 1。
-    let (salt, initial_bits) = match version {
-        1 => (&QUIC_V1_SALT, 0x00),
-        0x6b33_43cf => (&QUIC_V2_SALT, 0x10),
-        _ => return None,
-    };
+    // 长首部 0x30 位：v1 Initial = 0，v2 Initial = 1；v2 密钥派生标签遵循 RFC 9369 §3.3。
+    let (salt, initial_bits, key_label, iv_label, hp_label): (&[u8; 20], u8, &[u8], &[u8], &[u8]) =
+        match version {
+            1 => (&QUIC_V1_SALT, 0x00, b"quic key", b"quic iv", b"quic hp"),
+            0x6b33_43cf => (
+                &QUIC_V2_SALT,
+                0x10,
+                b"quicv2 key",
+                b"quicv2 iv",
+                b"quicv2 hp",
+            ),
+            _ => return None,
+        };
     if packet[0] & 0x30 != initial_bits {
         return None;
     }
@@ -516,9 +527,9 @@ fn initial_server_name(packet: &[u8]) -> Option<String> {
 
     let initial_secret = hkdf_extract(salt, dcid);
     let client_secret = hkdf_expand_label(&initial_secret, b"client in", 32);
-    let key = hkdf_expand_label(&client_secret, b"quic key", 16);
-    let iv = hkdf_expand_label(&client_secret, b"quic iv", 12);
-    let hp = hkdf_expand_label(&client_secret, b"quic hp", 16);
+    let key = hkdf_expand_label(&client_secret, key_label, 16);
+    let iv = hkdf_expand_label(&client_secret, iv_label, 12);
+    let hp = hkdf_expand_label(&client_secret, hp_label, 16);
 
     let mut mask: [u8; 16] = sample.try_into().ok()?;
     let block = aes::Aes128::new_from_slice(&hp).ok()?;

@@ -38,8 +38,8 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const NEGATIVE_DEADLINE: Duration = Duration::from_secs(20);
 const WRONG_PASSWORD: &str = "deliberately-wrong-reference-test-password";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-/// Snell v4 与 v6 的 psk / userkey。Mihomo v1.19.35 支持 v1–v6（v6 含 mode/userkey）；
-/// sing-box 1.14.10 支持 v4 与 v6（含 mode/userkey）。
+/// Snell v4 与 v6 的 psk / userkey。Mihomo v1.19.36 支持 v1–v6（v6 含 mode/userkey）；
+/// sing-box 1.14.12 支持 v4 与 v6（含 mode/userkey）。
 const SNELL_PSK: &str = "snell-reference-test-psk";
 const WRONG_PSK: &str = "deliberately-wrong-snell-psk";
 const SNELL_V6_PSK: &str = "0123456789abcdef0123456789abcdef";
@@ -220,6 +220,8 @@ impl Protocol {
             // 这是该承载的客户端行为，只验收 TCP。
             (Self::VlessReality, _) => false,
 
+            // Mihomo v1.19.36 原生 naive 出站支持 udp + udp-over-tcp。
+            (Self::Naive, "mihomo") => true,
             // sing-box 实机报 "UDP is not supported by outbound: kernel"；
             // naive 出站只能 TCP CONNECT。
             (Self::Naive, _) => false,
@@ -259,17 +261,17 @@ impl Protocol {
             {
                 Some("Xray v26.12.22 没有该协议出站")
             }
-            Self::Naive if client == "mihomo" => Some("Mihomo v1.19.35 没有 naive 代理类型"),
+            Self::Naive if client == "xray" => Some("Xray v26.12.22 没有 naive 协议"),
             // sing-box 的 naive 出站通过 cgo 调用 Cronet C API，运行时 dlopen
             // libcronet.so；官方 release 二进制不带该库，启动即
             // `FATAL create service: initialize outbound[0]: cronet: library not found`，
             // 从未发起连接。实测 3/3 稳定复现，与 Dubhe 服务端行为无关。
             Self::Naive if client == "sing-box" => {
-                Some("sing-box 1.14.10 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
+                Some("sing-box 1.14.12 官方二进制的 naive 出站需运行时 libcronet.so，发行版未附带")
             }
             Self::ShadowTls if client == "xray" => Some("Xray v26.12.22 没有 ShadowTLS"),
             Self::VlessXhttp if client == "sing-box" => {
-                Some("sing-box 1.14.10 的 v2ray transport 无 xhttp")
+                Some("sing-box 1.14.12 的 v2ray transport 无 xhttp")
             }
             // Xray v26.12.22 已移除 http / 旧 quic transport（实测报错并指向 XHTTP）。
             Self::VlessHttp if client == "xray" => {
@@ -278,13 +280,13 @@ impl Protocol {
             Self::VlessQuic if client == "xray" => {
                 Some("Xray v26.12.22 已移除旧 QUIC transport，改用 XHTTP H3")
             }
-            // Mihomo v1.19.35 的 VLESS 出站只有 ws/http(h2)/xhttp/grpc 分支，无 kcp/quic。
+            // Mihomo v1.19.36 的 VLESS 出站只有 ws/http(h2)/xhttp/grpc 分支，无 kcp/quic。
             Self::VlessKcp | Self::VlessQuic if client == "mihomo" => {
-                Some("Mihomo v1.19.35 的 VLESS 出站无 kcp/quic 分支")
+                Some("Mihomo v1.19.36 的 VLESS 出站无 kcp/quic 分支")
             }
-            // sing-box 1.14.10 的 v2ray transport 无 kcp。
+            // sing-box 1.14.12 的 v2ray transport 无 kcp。
             Self::VlessKcp if client == "sing-box" => {
-                Some("sing-box 1.14.10 的 v2ray transport 无 kcp")
+                Some("sing-box 1.14.12 的 v2ray transport 无 kcp")
             }
             // sing-box 与 Mihomo 的 VLESS 出站没有 encryption 字段的实现
             // （sing-box option/vless.go 无该字段；Mihomo VlessOption 无该字段），
@@ -751,8 +753,8 @@ fn reference_client(name: &str) -> Result<ReferenceClient> {
 
 fn verify_reference_binary(client: &ReferenceClient) -> Result<()> {
     let pinned = match client.name.as_str() {
-        "mihomo" => "v1.19.35",
-        "sing-box" => "v1.14.10",
+        "mihomo" => "v1.19.36",
+        "sing-box" => "v1.14.12",
         "xray" => "v26.12.22",
         _ => bail!("未知参考客户端"),
     };
@@ -995,7 +997,24 @@ fn client_config(
                     proxy["password"] = json!(credential);
                     proxy["sni"] = json!("localhost");
                 }
-                Protocol::Naive => unreachable!("Mihomo v1.19.33 无 naive 代理类型"),
+                Protocol::Naive => {
+                    // Mihomo v1.19.36 的 NaiveOption 不含 fingerprint/skip-cert-verify，
+                    // 仅接受内联 PEM `ca` 作为信任锚。
+                    proxy = json!({
+                        "name": "kernel",
+                        "type": "naive",
+                        "server": "127.0.0.1",
+                        "port": server.port(),
+                        "username": "test",
+                        "password": credential,
+                        "protocol": "https",
+                        "sni": "localhost",
+                        "ca": pem,
+                        "udp": true,
+                        "udp-over-tcp": true,
+                        "udp-over-tcp-version": 2,
+                    });
+                }
                 Protocol::ShadowTls => unreachable!("由 shadowtls_client_config 处理"),
             }
             json!({
@@ -2649,7 +2668,12 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
         Scenario::WrongCredential.name(Protocol::Trojan),
         "wrong-password"
     );
-    for protocol in [Protocol::Trojan, Protocol::Vless, Protocol::VlessXudp] {
+    for protocol in [
+        Protocol::Trojan,
+        Protocol::Vless,
+        Protocol::VlessXudp,
+        Protocol::Naive,
+    ] {
         for scenario in [
             Scenario::Valid,
             Scenario::WrongCredential,
@@ -2695,14 +2719,24 @@ fn configuration_generation_scenarios_keep_identity_and_trust_separate() -> Resu
             server_config["inbounds"] = json!([inbound]);
             dubhe::Config::from_json(&server_config.to_string())?;
             for client in ["mihomo", "sing-box", "xray"] {
+                if !protocol.supported_by(client) {
+                    continue;
+                }
                 let config = client_config(
                     client, protocol, listen, server, &trust, credential, "AA:BB",
                 )?;
                 let (actual_credential, actual_trust) = match client {
-                    "mihomo" => (
-                        config["proxies"][0][key].clone(),
-                        config["tls"]["custom-certifactes"][0].clone(),
-                    ),
+                    "mihomo" => {
+                        let proxy = &config["proxies"][0];
+                        let trust_anchor = if matches!(protocol, Protocol::Naive) {
+                            assert!(proxy.get("skip-cert-verify").is_none());
+                            assert!(proxy.get("fingerprint").is_none());
+                            proxy["ca"].clone()
+                        } else {
+                            config["tls"]["custom-certifactes"][0].clone()
+                        };
+                        (proxy[key].clone(), trust_anchor)
+                    }
                     "sing-box" => (
                         config["outbounds"][0][key].clone(),
                         json!(fs::read_to_string(
@@ -2813,7 +2847,12 @@ fn configuration_generation_xudp_enables_udp_without_tcp_mux() -> Result<()> {
 
 #[test]
 fn configuration_generation_xray_disables_implicit_xudp() {
-    for protocol in [Protocol::Trojan, Protocol::Vless, Protocol::VlessXudp] {
+    for protocol in [
+        Protocol::Trojan,
+        Protocol::Vless,
+        Protocol::VlessXudp,
+        Protocol::Naive,
+    ] {
         for client in ["mihomo", "sing-box", "xray"] {
             // 仅检查命令环境，不调用 spawn/status/output，也不访问下载的二进制。
             let mut command = Command::new("never-executed");
@@ -3461,7 +3500,7 @@ async fn mihomo_snell_v4_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "需要已校验官方客户端和执行许可；Mihomo v1.19.35 Snell v6 + mode + userkey"]
+#[ignore = "需要已校验官方客户端和执行许可；Mihomo v1.19.36 Snell v6 + mode + userkey"]
 async fn mihomo_snell_v6_authentication() -> Result<()> {
     real_interop("mihomo", Protocol::SnellV6).await
 }
@@ -3473,7 +3512,7 @@ async fn sing_box_snell_v4_authentication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "需要已校验官方客户端和执行许可；sing-box 1.14.10 Snell v6 + mode + userkey"]
+#[ignore = "需要已校验官方客户端和执行许可；sing-box 1.14.12 Snell v6 + mode + userkey"]
 async fn sing_box_snell_v6_authentication() -> Result<()> {
     real_interop("sing-box", Protocol::SnellV6).await
 }
@@ -3531,14 +3570,14 @@ async fn xray_anytls_is_explicitly_skipped() -> Result<()> {
 /// 这不是 dubhe 服务端行为的结论；若改用带 libcronet.so 的构建，应恢复
 /// 该用例对这一组合的验证。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "sing-box 1.14.10 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
+#[ignore = "sing-box 1.14.12 官方二进制缺 libcronet.so，naive 出站无法启动；此用例应显式跳过"]
 async fn sing_box_naive_is_explicitly_skipped() -> Result<()> {
     real_interop("sing-box", Protocol::Naive).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Mihomo v1.19.35 没有 naive 代理类型；此用例应显式跳过"]
-async fn mihomo_naive_is_explicitly_skipped() -> Result<()> {
+#[ignore = "需要已校验官方客户端和执行许可"]
+async fn mihomo_naive_tcp_udp_authentication() -> Result<()> {
     real_interop("mihomo", Protocol::Naive).await
 }
 

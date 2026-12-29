@@ -28,11 +28,11 @@ ARTIFACTS = ROOT / ".test-artifacts"
 API = "https://api.github.com"
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_EXTRACTED = 512 * 1024 * 1024
-# Mihomo / sing-box / Xray pinned to latest stable releases on 2026-12-18.
+# Mihomo / sing-box / Xray pinned to latest stable releases on 2026-12-29.
 # 资源文件名按平台展开：`{platform}` 由 detect_platform() 给出。
 CLIENTS = (
-    ("mihomo", "MetaCubeX/mihomo", "v1.19.35", "mihomo-{platform}-v1.19.35.gz", "mihomo", "-v"),
-    ("sing-box", "SagerNet/sing-box", "v1.14.10", "sing-box-1.14.10-{platform}.tar.gz", "sing-box", "version"),
+    ("mihomo", "MetaCubeX/mihomo", "v1.19.36", "mihomo-{platform}-v1.19.36.gz", "mihomo", "-v"),
+    ("sing-box", "SagerNet/sing-box", "v1.14.12", "sing-box-1.14.12-{platform}.tar.gz", "sing-box", "version"),
     ("xray", "XTLS/Xray-core", "v26.12.22", "Xray-{xray_platform}.zip", "xray", "version"),
 )
 
@@ -334,7 +334,7 @@ def main():
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "platform": platform_label, "run_directory": str(run_dir),
         "execution_scope": "version commands only; no proxy listener, service installation, or system proxy changes",
-        "mihomo_selection": "v1.19.35 was latest stable on 2026-12-14; pinned for this run",
+        "mihomo_selection": "v1.19.36 was latest stable on 2026-12-29; pinned for this run",
         "clients": [],
     }
     for spec in CLIENTS:

@@ -394,3 +394,71 @@ fn plain_values_are_left_alone() {
     assert!(expanded.mmdb_codes.is_empty());
     assert!(!expanded.domain_used && !expanded.ip_used);
 }
+
+#[test]
+fn trailing_dots_are_normalized_in_geosite_and_rule_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let geosite_path = dir.path().join("geosite.dat");
+    std::fs::write(
+        &geosite_path,
+        encode_geosite(&[(
+            "TEST",
+            &[
+                (DomainType::Full, "Exact.Example."),
+                (DomainType::Domain, "Suffix.Example.."),
+                (DomainType::Full, "."),
+            ],
+        )]),
+    )
+    .unwrap();
+    let sites = parse_geosite(&geosite_path, &mut Budget::default()).unwrap();
+    let items = sites.get("test").unwrap();
+    assert_eq!(
+        items,
+        &[
+            DomainMatcher::Full("exact.example".into()),
+            DomainMatcher::Suffix("suffix.example".into()),
+        ]
+    );
+    assert!(items[0].matches("exact.example"));
+    assert!(items[1].matches("sub.suffix.example"));
+
+    let rule_set_path = dir.path().join("rules.json");
+    std::fs::write(
+        &rule_set_path,
+        serde_json::json!({
+            "version": 3,
+            "rules": [{
+                "domain": ["Exact.Example."],
+                "domain_suffix": ["Suffix.Example.", ".Sub.Example."]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let parsed = parse_rule_set(&rule_set_path, &mut Budget::default()).unwrap();
+    assert_eq!(
+        parsed.domains,
+        vec![
+            DomainMatcher::Full("exact.example".into()),
+            DomainMatcher::Suffix("suffix.example".into()),
+            DomainMatcher::Subdomain("sub.example".into()),
+        ]
+    );
+    assert!(parsed.domains[0].matches("exact.example"));
+    assert!(parsed.domains[1].matches("suffix.example"));
+    assert!(parsed.domains[2].matches("a.sub.example"));
+    assert!(!parsed.domains[2].matches("sub.example"));
+
+    let empty_dot_path = dir.path().join("empty_dot.json");
+    std::fs::write(
+        &empty_dot_path,
+        serde_json::json!({
+            "version": 3,
+            "rules": [{"domain": ["."]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(parse_rule_set(&empty_dot_path, &mut Budget::default()).is_err());
+}

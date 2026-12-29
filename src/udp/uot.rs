@@ -30,8 +30,8 @@ pub(crate) enum UotVersion {
     Legacy,
 }
 
-/// 识别 VLESS/VMess 目标是否为 UoT 魔数地址（与 sing-box 一致，精确匹配）。
-#[cfg_attr(not(feature = "anytls"), allow(dead_code))]
+/// 识别 VLESS/VMess/AnyTLS/Naive 目标是否为 UoT 魔数地址（与 sing-box 一致，精确匹配）。
+#[cfg_attr(not(any(feature = "anytls", feature = "naive")), allow(dead_code))]
 pub(crate) fn is_uot_domain(name: &str) -> bool {
     name == UOT_V2_MAGIC || name == UOT_LEGACY_MAGIC
 }
